@@ -443,6 +443,7 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString beautyStatus READ beautyStatus NOTIFY mediaStateChanged)
     // Targeted face-swap packs installed under userData/face-swap ([{id,label}]).
     Q_PROPERTY(QVariantList faceSwapPacks READ faceSwapPacks NOTIFY beautyChanged)
+    Q_PROPERTY(QString faceSwapEnrollStatus READ faceSwapEnrollStatus NOTIFY beautyChanged)
     Q_PROPERTY(bool beautyAnyEnabled READ beautyAnyEnabled NOTIFY beautyChanged)
     Q_PROPERTY(bool videoDenoiseEnabled READ videoDenoiseEnabled WRITE setVideoDenoiseEnabled NOTIFY videoDenoiseChanged)
     Q_PROPERTY(QVariantMap videoDenoiseParams READ videoDenoiseParams NOTIFY videoDenoiseChanged)
@@ -1289,6 +1290,9 @@ public:
     Q_INVOKABLE bool setBeautyDetection(const QString& key, double value);
     QVariantList faceSwapPacks() const;
     Q_INVOKABLE bool setFaceSwapPack(const QString& name);
+    QString faceSwapEnrollStatus() const;
+    Q_INVOKABLE QString pickFaceSwapFolder(const QString& title);
+    Q_INVOKABLE bool enrollFaceSwapPack(const QString& targetDir, const QString& sourceDir, const QString& packName);
     bool beautyAnyEnabled() const;
     // List group switch: every layer off, and on again the layers that were on.
     Q_INVOKABLE bool setAllBeautyEnabled(bool enabled);

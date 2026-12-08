@@ -1,5 +1,10 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.12
+
+- Build face-swap packs from the app: the face-detection group gains target/source folder pickers, a pack-name field and a Build button that runs the shipped enroll.py and selects the new pack. Python/model resolution: VEYRA_ENROLL_PYTHON, the dev venv next to the install, then py/python; models from the install or runtime_local.
+- Packaging fix (critical): the patch ZIP now stages the fork-built Beauty*.dxil shader set, including BeautySwap.dxil which does not exist in the donor. Installs built before this fix lacked it, so beauty creation failed at runtime ("Waiting for samples", backend-switch rollbacks) while GPU tests passed from the build tree.
+
 ## 2.2.11
 
 - UniFace detail transfer: the target crop's high-frequency skin texture (pores, freckles, grain) is added back over the generated face in the swapper worker, so the swapped face keeps the scene's skin texture instead of the model's airbrushed finish (local vision A/B: clearly better close-up, slightly better at distance, no ghosting).

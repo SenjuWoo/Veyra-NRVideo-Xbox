@@ -1,6 +1,8 @@
 // QML bridge: Enhancement responsibilities.
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/sink/AudioGain.h"
+#include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <optional>
 
 namespace veyra::ui {
@@ -1099,6 +1101,107 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     emitParameterChanged(&QmlPlayerBridge::beautyChanged, wasValid);
     return true;
 }
+namespace {
+// Interpreter that can run scripts/face-swap/enroll.py (OpenCV/NumPy/
+// MediaPipe). Explicit env first, then the dev venv next to a Source
+// checkout or build tree, then py/python on PATH.
+bool faceSwapEnrollPython(QString& program, QStringList& prefix) {
+    prefix.clear();
+    const QString env = qEnvironmentVariable("VEYRA_ENROLL_PYTHON");
+    if (!env.isEmpty()) { program = env; return true; }
+    const QDir exeDir(QCoreApplication::applicationDirPath());
+    const QStringList candidates = {
+        exeDir.filePath("../Source/out/verify/fs-venv/Scripts/python.exe"),
+        exeDir.filePath("../verify/fs-venv/Scripts/python.exe"),
+    };
+    for (const auto& c : candidates)
+        if (QFileInfo::exists(c)) { program = QDir::cleanPath(c); return true; }
+    program = "py"; prefix << "-3"; return true;
+}
+QString faceSwapEnrollFirst(const QStringList& candidates) {
+    for (const auto& c : candidates)
+        if (QFileInfo::exists(c)) return QDir::cleanPath(c);
+    return {};
+}
+} // namespace
+
+QString QmlPlayerBridge::faceSwapEnrollStatus() const { return impl_->faceSwapEnrollStatus; }
+
+QString QmlPlayerBridge::pickFaceSwapFolder(const QString& title) {
+    return QFileDialog::getExistingDirectory(nullptr, title);
+}
+
+bool QmlPlayerBridge::enrollFaceSwapPack(const QString& targetDir, const QString& sourceDir, const QString& packName) {
+    auto setStatus = [this](const QString& s) { impl_->faceSwapEnrollStatus = s; emit beautyChanged(); };
+    if (impl_->faceSwapEnrollProcess) { setStatus(tr("上一次生成还在进行中")); return false; }
+    static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9_-]{1,64}$"));
+    if (!validName.match(packName).hasMatch()) { setStatus(tr("资源包名称只能包含字母、数字、下划线和连字符")); return false; }
+    if (!QFileInfo(targetDir).isDir() || !QFileInfo(sourceDir).isDir()) { setStatus(tr("请先选择目标脸和换脸源图片文件夹")); return false; }
+    const QDir exeDir(QCoreApplication::applicationDirPath());
+    QDir installRoot = exeDir;
+    installRoot.cdUp();
+    const QString script = faceSwapEnrollFirst({
+        exeDir.filePath("face-swap/enroll.py"),
+        exeDir.filePath("../fork/scripts/face-swap/enroll.py"),
+        exeDir.filePath("../Source/out/fork/scripts/face-swap/enroll.py"),
+    });
+    if (script.isEmpty()) { setStatus(tr("未找到 enroll.py，无法生成资源包")); return false; }
+    const QString recModel = faceSwapEnrollFirst({
+        installRoot.filePath("runtime_local/models/face_recognition_w600k_r50.onnx"),
+        exeDir.filePath("runtime/models/face_recognition_w600k_r50.onnx"),
+        exeDir.filePath("runtime/models/face_recognition_w600k_mbf.onnx"),
+        installRoot.filePath("runtime_local/models/face_recognition_w600k_mbf.onnx"),
+    });
+    if (recModel.isEmpty()) { setStatus(tr("未找到人脸识别模型，无法生成资源包")); return false; }
+    const QString meshModel = faceSwapEnrollFirst({
+        exeDir.filePath("runtime/models/face_landmarker.task"),
+        installRoot.filePath("Source/out/verify/fs-venv/face_landmarker.task"),
+        QFileInfo(script).dir().filePath("face_landmarker.task"),
+    });
+    if (meshModel.isEmpty()) { setStatus(tr("未找到人脸地标模型，无法生成资源包")); return false; }
+    QString python; QStringList prefix;
+    faceSwapEnrollPython(python, prefix);
+    const auto outPath = runtime::userDataDirectory() / "face-swap" / packName.toStdString();
+    std::error_code ec;
+    std::filesystem::create_directories(outPath, ec);
+    auto* process = new QProcess(this);
+    impl_->faceSwapEnrollProcess = process;
+    QStringList args = prefix;
+    args << script << "--target-dir" << targetDir << "--source-dir" << sourceDir
+         << "--out" << QString::fromStdString(outPath.string())
+         << "--rec-model" << recModel << "--mesh-model" << meshModel;
+    const QString yuNet = exeDir.filePath("runtime/models/face_detection_yunet_2023mar.onnx");
+    if (QFileInfo::exists(yuNet)) args << "--model" << yuNet;
+    process->setProgram(python);
+    process->setArguments(args);
+    setStatus(tr("正在生成换脸资源包…"));
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, packName, outPath](int code, QProcess::ExitStatus) {
+        const QStringList lines = QString::fromUtf8(process->readAllStandardError()).split('\n', Qt::SkipEmptyParts);
+        const QString detail = lines.isEmpty() ? QString{} : lines.last().trimmed().left(200);
+        impl_->faceSwapEnrollProcess = nullptr;
+        process->deleteLater();
+        std::error_code ec2;
+        if (code == 0 && std::filesystem::is_regular_file(outPath / "pack.txt", ec2)) {
+            impl_->faceSwapEnrollStatus = tr("换脸资源包已生成：%1").arg(packName);
+            setFaceSwapPack(packName);
+            emit beautyChanged();
+        } else {
+            impl_->faceSwapEnrollStatus = detail.isEmpty() ? tr("资源包生成失败") : tr("资源包生成失败：%1").arg(detail);
+            emit beautyChanged();
+        }
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart || impl_->faceSwapEnrollProcess != process) return;
+        impl_->faceSwapEnrollProcess = nullptr;
+        process->deleteLater();
+        impl_->faceSwapEnrollStatus = tr("资源包生成失败：未找到可用的 Python 环境");
+        emit beautyChanged();
+    });
+    process->start();
+    return true;
+}
+
 QVariantMap QmlPlayerBridge::beautyParamsAt(int index) const {
     const auto& c = impl_->chain;
     if (index < 0 || uint32_t(index) >= c.nodeCount || c.nodes[index].type != engine::EffectType::Beauty) return beautyMap(nullptr, -1, -1);

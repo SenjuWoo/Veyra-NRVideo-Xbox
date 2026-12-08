@@ -4887,6 +4887,20 @@
    "tr": "Sınırlı = 16–235, Tam = 0–255. Görüntü soluk görünüyorsa Sınırlı'yı seçin; gölgeler siyaha gömülüp parlak alanlar patlıyorsa Tam'ı seçin"
   },
   {
+   "zh": "Lucia 等目标角色的照片文件夹（可多张角度）",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "Lucia 等目標角色的照片資料夾（可多張角度）",
+   "en": "Folder of photos of the target character (Lucia, etc.); multiple angles welcome",
+   "ja": "Lucia などの対象キャラクターの写真フォルダ（複数の角度でOK）",
+   "ko": "Lucia 등 대상 캐릭터 사진 폴더(여러 각도 가능)",
+   "es": "Carpeta de fotos del personaje objetivo (Lucia, etc.); varios ángulos",
+   "fr": "Dossier de photos du personnage cible (Lucia, etc.) ; plusieurs angles bienvenus",
+   "de": "Ordner mit Fotos der Zielperson (Lucia usw.), mehrere Winkel möglich",
+   "pt-BR": "Pasta de fotos do personagem-alvo (Lucia etc.); vários ângulos, sem problema",
+   "ru": "Папка с фото целевого персонажа (Lucia и др.); можно несколько ракурсов",
+   "tr": "Hedef karakterin (Lucia vb.) fotoğraf klasörü; birden çok açı olabilir"
+  },
+  {
    "zh": "MJPEG 采集的输入色彩跟随码流，可在下方单独调整色彩范围。",
    "src": "qml/CaptureSourceDialog.qml",
    "zh-TW": "MJPEG 擷取的輸入色彩依照位元流，可在下方單獨調整色彩範圍。",
@@ -9715,6 +9729,20 @@
    "pt-BR": "O lote anterior ainda está em execução ou a ser limpo",
    "ru": "Предыдущая партия все еще работает или очищается.",
    "tr": "Önceki toplu iş hâlâ çalışıyor ya da temizleniyor"
+  },
+  {
+   "zh": "上一次生成还在进行中",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "上一次生成還在進行中",
+   "en": "Previous generation still in progress",
+   "ja": "前回の生成がまだ進行中です",
+   "ko": "이전 생성이 아직 진행 중입니다",
+   "es": "La generación anterior aún está en curso",
+   "fr": "La génération précédente est toujours en cours",
+   "de": "Die vorherige Erstellung läuft noch",
+   "pt-BR": "A geração anterior ainda está em andamento",
+   "ru": "Предыдущая генерация ещё выполняется",
+   "tr": "Önceki oluşturma hâlâ sürüyor"
   },
   {
    "zh": "上一步",
@@ -34625,6 +34653,20 @@
    "tr": "Takas şiddeti"
   },
   {
+   "zh": "换脸源图片",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "換臉源圖片",
+   "en": "Swap source images",
+   "ja": "スワップ元画像",
+   "ko": "스왑 소스 이미지",
+   "es": "Imágenes fuente del cambio",
+   "fr": "Images source de l'échange",
+   "de": "Tausch-Quellbilder",
+   "pt-BR": "Imagens fonte da troca",
+   "ru": "Исходные изображения замены",
+   "tr": "Takas kaynak görselleri"
+  },
+  {
    "zh": "换脸资源包",
    "src": "qml/BeautyEditor.qml",
    "zh-TW": "換臉資源包",
@@ -34637,6 +34679,20 @@
    "pt-BR": "Pacote de troca de rosto",
    "ru": "Пакет замены лица",
    "tr": "Yüz takas paketi"
+  },
+  {
+   "zh": "换脸资源包已生成：%1",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "換臉資源包已生成：%1",
+   "en": "Face-swap pack created: %1",
+   "ja": "顔スワップパックを作成しました：%1",
+   "ko": "얼굴 스왑 팩이 생성되었습니다: %1",
+   "es": "Paquete de cambio de cara creado: %1",
+   "fr": "Pack d'échange de visage créé : %1",
+   "de": "Gesichtstausch-Paket erstellt: %1",
+   "pt-BR": "Pacote de troca de rosto criado: %1",
+   "ru": "Пакет замены лица создан: %1",
+   "tr": "Yüz takas paketi oluşturuldu: %1"
   },
   {
    "zh": "排序",
@@ -36667,6 +36723,20 @@
    "pt-BR": "Falha ao salvar o arquivo criptografado da nova conta; a conta não foi alterada. Verifique as permissões da pasta e faça login novamente.",
    "ru": "Не удалось сохранить зашифрованные данные нового аккаунта; аккаунт не переключён. Проверьте права доступа к папке и войдите снова.",
    "tr": "Yeni hesabın şifreli kayıt dosyası kaydedilemedi; hesap değiştirilmedi. Klasör izinlerini kontrol edip tekrar oturum açın."
+  },
+  {
+   "zh": "新资源包名称",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "新資源包名稱",
+   "en": "New pack name",
+   "ja": "新しいパック名",
+   "ko": "새 팩 이름",
+   "es": "Nombre del paquete nuevo",
+   "fr": "Nom du nouveau pack",
+   "de": "Name des neuen Pakets",
+   "pt-BR": "Nome do novo pacote",
+   "ru": "Имя нового пакета",
+   "tr": "Yeni paket adı"
   },
   {
    "zh": "新预设名称",
@@ -39987,6 +40057,20 @@
    "tr": "Diğer Ses Ayarları…"
   },
   {
+   "zh": "更换文件夹",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "更換資料夾",
+   "en": "Change folder",
+   "ja": "フォルダを変更",
+   "ko": "폴더 변경",
+   "es": "Cambiar carpeta",
+   "fr": "Changer de dossier",
+   "de": "Ordner ändern",
+   "pt-BR": "Trocar pasta",
+   "ru": "Сменить папку",
+   "tr": "Klasörü değiştir"
+  },
+  {
    "zh": "更改…",
    "src": "qml/SettingsPage.qml",
    "zh-TW": "更改…",
@@ -40587,6 +40671,48 @@
    "pt-BR": "Não executado",
    "ru": "Не запущено",
    "tr": "Çalıştırılmadı"
+  },
+  {
+   "zh": "未找到 enroll.py，无法生成资源包",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "未找到 enroll.py，無法生成資源包",
+   "en": "enroll.py not found; cannot build a pack",
+   "ja": "enroll.py が見つかりません。パックを作成できません",
+   "ko": "enroll.py를 찾을 수 없어 팩을 생성할 수 없습니다",
+   "es": "No se encontró enroll.py; no se puede crear el paquete",
+   "fr": "enroll.py introuvable ; impossible de créer le pack",
+   "de": "enroll.py nicht gefunden; Paket kann nicht erstellt werden",
+   "pt-BR": "enroll.py não encontrado; não é possível criar o pacote",
+   "ru": "enroll.py не найден; пакет создать нельзя",
+   "tr": "enroll.py bulunamadı; paket oluşturulamıyor"
+  },
+  {
+   "zh": "未找到人脸地标模型，无法生成资源包",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "未找到人臉地標模型，無法生成資源包",
+   "en": "Face-landmark model not found; cannot build a pack",
+   "ja": "顔ランドマークモデルが見つかりません。パックを作成できません",
+   "ko": "얼굴 랜드마크 모델을 찾을 수 없어 팩을 생성할 수 없습니다",
+   "es": "No se encontró el modelo de puntos faciales; no se puede crear el paquete",
+   "fr": "Modèle de repères faciaux introuvable ; impossible de créer le pack",
+   "de": "Gesichtslandmarken-Modell nicht gefunden; Paket kann nicht erstellt werden",
+   "pt-BR": "Modelo de pontos faciais não encontrado; não é possível criar o pacote",
+   "ru": "Модель лицевых точек не найдена; пакет создать нельзя",
+   "tr": "Yüz işaret modeli bulunamadı; paket oluşturulamıyor"
+  },
+  {
+   "zh": "未找到人脸识别模型，无法生成资源包",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "未找到人臉識別模型，無法生成資源包",
+   "en": "Face-recognition model not found; cannot build a pack",
+   "ja": "顔認識モデルが見つかりません。パックを作成できません",
+   "ko": "얼굴 인식 모델을 찾을 수 없어 팩을 생성할 수 없습니다",
+   "es": "No se encontró el modelo de reconocimiento facial; no se puede crear el paquete",
+   "fr": "Modèle de reconnaissance faciale introuvable ; impossible de créer le pack",
+   "de": "Gesichtserkennungsmodell nicht gefunden; Paket kann nicht erstellt werden",
+   "pt-BR": "Modelo de reconhecimento facial não encontrado; não é possível criar o pacote",
+   "ru": "Модель распознавания лиц не найдена; пакет создать нельзя",
+   "tr": "Yüz tanıma modeli bulunamadı; paket oluşturulamıyor"
   },
   {
    "zh": "未找到分析器 veyra_frame_analyzer.exe，原始数据已保存",
@@ -44075,6 +44201,20 @@
    "tr": "Video tepkisi ölçülüyor %1% · Esc iptal eder"
   },
   {
+   "zh": "正在生成换脸资源包…",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "正在生成換臉資源包…",
+   "en": "Building face-swap pack…",
+   "ja": "顔スワップパックを生成中…",
+   "ko": "얼굴 스왑 팩 생성 중…",
+   "es": "Creando paquete de cambio de cara…",
+   "fr": "Création du pack d'échange de visage…",
+   "de": "Gesichtstausch-Paket wird erstellt…",
+   "pt-BR": "Criando pacote de troca de rosto…",
+   "ru": "Создание пакета замены лица…",
+   "tr": "Yüz takas paketi oluşturuluyor…"
+  },
+  {
    "zh": "正在登录 Xbox 串流服务…",
    "src": "src/source/XboxSessionSource.cpp",
    "zh-TW": "正在登入 Xbox 串流服務…",
@@ -47281,6 +47421,20 @@
    "tr": "Üretilen kareler atlandı ya da atıldı (kare üretimi geride kaldı)"
   },
   {
+   "zh": "生成资源包",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "生成資源包",
+   "en": "Build pack",
+   "ja": "パックを生成",
+   "ko": "팩 생성",
+   "es": "Crear paquete",
+   "fr": "Créer le pack",
+   "de": "Paket erstellen",
+   "pt-BR": "Criar pacote",
+   "ru": "Создать пакет",
+   "tr": "Paket oluştur"
+  },
+  {
    "zh": "生效中",
    "src": "src/ui/bridge/FrameGeneration.cpp",
    "zh-TW": "生效中",
@@ -48945,6 +49099,20 @@
    "pt-BR": "Taxa de bits alvo: 1–300 Mbps. Taxa de bits média VBR real varia com a complexidade da cena.",
    "ru": "Целевой битрейт: 1-300 Мбит/с. Фактический средний битрейт VBR варьируется в зависимости от сложности сцены.",
    "tr": "Hedef bit hızı: 1–300 Mbps. Gerçek VBR ortalama bit hızı sahne karmaşıklığına göre değişir."
+  },
+  {
+   "zh": "目标脸图片",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "目標臉圖片",
+   "en": "Target face images",
+   "ja": "対象の顔画像",
+   "ko": "대상 얼굴 이미지",
+   "es": "Imágenes del rostro objetivo",
+   "fr": "Images du visage cible",
+   "de": "Zielgesicht-Bilder",
+   "pt-BR": "Imagens do rosto-alvo",
+   "ru": "Изображения целевого лица",
+   "tr": "Hedef yüz görselleri"
   },
   {
    "zh": "目标行数",
@@ -55611,6 +55779,20 @@
    "tr": "Kırpma (piksel)"
   },
   {
+   "zh": "要换上的脸的照片文件夹，正脸清晰为佳",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "要換上的臉的照片資料夾，正臉清晰為佳",
+   "en": "Folder of photos of the face to swap in; a clear frontal shot works best",
+   "ja": "置き換える顔の写真フォルダ。正面で鮮明なものが最適です",
+   "ko": "교체할 얼굴 사진 폴더. 정면의 선명한 사진이 가장 좋습니다",
+   "es": "Carpeta de fotos del rostro a intercambiar; mejor una frontal y nítida",
+   "fr": "Dossier des photos du visage à échanger ; un frontal net est idéal",
+   "de": "Ordner mit Fotos des zu tauschenden Gesichts; am besten eine klare Frontalaufnahme",
+   "pt-BR": "Pasta de fotos do rosto a ser colocado; uma frontal nítida é ideal",
+   "ru": "Папка с фото лица для замены; лучше всего чёткий фронтальный снимок",
+   "tr": "Takas edilecek yüzün fotoğraf klasörü; net bir önden çekim en iyisidir"
+  },
+  {
    "zh": "覆盖",
    "src": "qml/ColourPanel.qml",
    "zh-TW": "覆蓋",
@@ -57893,6 +58075,20 @@
    "tr": "Önce bir çözünürlük ve piksel formatı seçin"
   },
   {
+   "zh": "请先选择目标脸和换脸源图片文件夹",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "請先選擇目標臉和換臉源圖片資料夾",
+   "en": "Pick the target and source image folders first",
+   "ja": "先に対象顔とスワップ元の画像フォルダを選択してください",
+   "ko": "먼저 대상 얼굴과 교체 소스 이미지 폴더를 선택하세요",
+   "es": "Primero elige las carpetas de imágenes del rostro objetivo y fuente",
+   "fr": "Choisissez d'abord les dossiers d'images du visage cible et source",
+   "de": "Bitte zuerst Ziel- und Quellbild-Ordner wählen",
+   "pt-BR": "Escolha primeiro as pastas de imagens do rosto-alvo e da fonte",
+   "ru": "Сначала выберите папки с изображениями целевого лица и источника",
+   "tr": "Önce hedef yüz ve kaynak görsel klasörlerini seçin"
+  },
+  {
    "zh": "请先选择设备并等待查询完成",
    "src": "src/ui/bridge/Capture.cpp",
    "zh-TW": "請先選擇裝置並等待查詢完成",
@@ -59067,6 +59263,62 @@
    "pt-BR": "recursos insuficientes",
    "ru": "недостаточно ресурсов",
    "tr": "yetersiz kaynak"
+  },
+  {
+   "zh": "资源包名称只能包含字母、数字、下划线和连字符",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "資源包名稱只能包含字母、數字、下劃線和連字符",
+   "en": "Pack name may only contain letters, digits, underscores and hyphens",
+   "ja": "パック名には英字、数字、アンダースコア、ハイフンのみ使用できます",
+   "ko": "팩 이름에는 영문, 숫자, 밑줄, 하이픈만 사용할 수 있습니다",
+   "es": "El nombre del paquete solo puede contener letras, dígitos, guiones bajos y guiones",
+   "fr": "Le nom du pack ne peut contenir que des lettres, chiffres, tirets bas et traits d'union",
+   "de": "Paketname darf nur Buchstaben, Ziffern, Unterstriche und Bindestriche enthalten",
+   "pt-BR": "O nome do pacote só pode conter letras, dígitos, sublinhados e hífens",
+   "ru": "Имя пакета может содержать только буквы, цифры, подчёркивания и дефисы",
+   "tr": "Paket adı yalnızca harf, rakam, alt çizgi ve kısa çizgi içerebilir"
+  },
+  {
+   "zh": "资源包生成失败",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "資源包生成失敗",
+   "en": "Pack creation failed",
+   "ja": "パックの生成に失敗しました",
+   "ko": "팩 생성에 실패했습니다",
+   "es": "Error al crear el paquete",
+   "fr": "Échec de la création du pack",
+   "de": "Paketerstellung fehlgeschlagen",
+   "pt-BR": "Falha ao criar o pacote",
+   "ru": "Не удалось создать пакет",
+   "tr": "Paket oluşturma başarısız"
+  },
+  {
+   "zh": "资源包生成失败：%1",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "資源包生成失敗：%1",
+   "en": "Pack creation failed: %1",
+   "ja": "パックの生成に失敗しました：%1",
+   "ko": "팩 생성 실패: %1",
+   "es": "Error al crear el paquete: %1",
+   "fr": "Échec de la création du pack : %1",
+   "de": "Paketerstellung fehlgeschlagen: %1",
+   "pt-BR": "Falha ao criar o pacote: %1",
+   "ru": "Не удалось создать пакет: %1",
+   "tr": "Paket oluşturma başarısız: %1"
+  },
+  {
+   "zh": "资源包生成失败：未找到可用的 Python 环境",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "資源包生成失敗：未找到可用的 Python 環境",
+   "en": "Pack creation failed: no usable Python environment found",
+   "ja": "パックの生成に失敗しました：使用可能な Python 環境が見つかりません",
+   "ko": "팩 생성 실패: 사용 가능한 Python 환경을 찾을 수 없습니다",
+   "es": "Error al crear el paquete: no se encontró un entorno Python utilizable",
+   "fr": "Échec de la création du pack : aucun environnement Python utilisable trouvé",
+   "de": "Paketerstellung fehlgeschlagen: keine verwendbare Python-Umgebung gefunden",
+   "pt-BR": "Falha ao criar o pacote: nenhum ambiente Python utilizável encontrado",
+   "ru": "Не удалось создать пакет: не найдена пригодная среда Python",
+   "tr": "Paket oluşturma başarısız: kullanılabilir Python ortamı bulunamadı"
   },
   {
    "zh": "资源文件",
@@ -62415,6 +62667,20 @@
    "tr": "Ekran görüntüsü klasörü seç"
   },
   {
+   "zh": "选择换脸源图片文件夹",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇換臉源圖片資料夾",
+   "en": "Select swap-source image folder",
+   "ja": "スワップ元画像フォルダを選択",
+   "ko": "스왑 소스 이미지 폴더 선택",
+   "es": "Seleccionar carpeta de imágenes fuente",
+   "fr": "Choisir le dossier d'images source",
+   "de": "Quellbild-Ordner wählen",
+   "pt-BR": "Selecionar pasta de imagens fonte",
+   "ru": "Выберите папку исходных изображений",
+   "tr": "Takas kaynak görsel klasörünü seçin"
+  },
+  {
    "zh": "选择播放设备、强制立体声下混或 HDMI 直通",
    "src": "qml/ProAudioPanel.qml",
    "zh-TW": "選擇播放裝置、強制立體聲下混或 HDMI 直通",
@@ -62427,6 +62693,20 @@
    "pt-BR": "Escolha o dispositivo, downmix estéreo ou passthrough HDMI",
    "ru": "Выбор устройства, принудительное стерео или HDMI passthrough",
    "tr": "Ses aygıtını seçin, stereo indirgemeyi zorlayın veya HDMI doğrudan geçişini kullanın"
+  },
+  {
+   "zh": "选择文件夹",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇資料夾",
+   "en": "Select folder",
+   "ja": "フォルダを選択",
+   "ko": "폴더 선택",
+   "es": "Seleccionar carpeta",
+   "fr": "Choisir un dossier",
+   "de": "Ordner wählen",
+   "pt-BR": "Selecionar pasta",
+   "ru": "Выбрать папку",
+   "tr": "Klasör seçin"
   },
   {
    "zh": "选择方向后回到游戏，镜头刚开始移动时按空格保存。",
@@ -62483,6 +62763,20 @@
    "pt-BR": "Escolha onde exibir legendas de rádio, podcast e NPC evitando automaticamente as legendas nativas do jogo; na parte superior também evita o painel policial.",
    "ru": "Выберите положение субтитров радио, подкастов и NPC — они автоматически не перекрывают встроенные субтитры игры, а вверху также обходят полицейскую панель.",
    "tr": "Radyo, podcast ve NPC altyazılarının konumunu seçin; oyunun yerleşik altyazılarıyla çakışmaz ve üst konumda polis panelinden de kaçınır."
+  },
+  {
+   "zh": "选择目标脸图片文件夹",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇目標臉圖片資料夾",
+   "en": "Select target face image folder",
+   "ja": "対象顔の画像フォルダを選択",
+   "ko": "대상 얼굴 이미지 폴더 선택",
+   "es": "Seleccionar carpeta de imágenes del rostro objetivo",
+   "fr": "Choisir le dossier d'images du visage cible",
+   "de": "Zielgesicht-Bilderordner wählen",
+   "pt-BR": "Selecionar pasta de imagens do rosto-alvo",
+   "ru": "Выберите папку изображений целевого лица",
+   "tr": "Hedef yüz görsel klasörünü seçin"
   },
   {
    "zh": "选择要处理的图片",

@@ -39,6 +39,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileDialog>
+#include <QProcess>
 #include <QFileInfo>
 #include <QDesktopServices>
 #include <QStandardPaths>
@@ -262,6 +263,8 @@ struct QmlPlayerBridge::Impl {
     // Once-per-session hint that the source looks like an undeclared HLG feed.
     // Same pattern as tearingNoticeSession above.
     uint64_t iptvHlgHintSession = 0;
+    QString faceSwapEnrollStatus;
+    QProcess* faceSwapEnrollProcess = nullptr;
 
     // The chain the UI edits, kept in step with the facade's pending settings.
     engine::EffectChain chain;
