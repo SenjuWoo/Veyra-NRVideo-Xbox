@@ -1128,6 +1128,24 @@ QString faceSwapEnrollFirst(const QStringList& candidates) {
 } // namespace
 
 QString QmlPlayerBridge::faceSwapEnrollStatus() const { return impl_->faceSwapEnrollStatus; }
+QString QmlPlayerBridge::faceSwapTargetDir() const { return impl_->faceSwapTargetDir; }
+void QmlPlayerBridge::setFaceSwapTargetDir(const QString& dir) {
+    if (impl_->faceSwapTargetDir == dir) return;
+    impl_->faceSwapTargetDir = dir;
+    emit beautyChanged();
+}
+QString QmlPlayerBridge::faceSwapSourceDir() const { return impl_->faceSwapSourceDir; }
+void QmlPlayerBridge::setFaceSwapSourceDir(const QString& dir) {
+    if (impl_->faceSwapSourceDir == dir) return;
+    impl_->faceSwapSourceDir = dir;
+    emit beautyChanged();
+}
+QString QmlPlayerBridge::faceSwapPackName() const { return impl_->faceSwapPackName; }
+void QmlPlayerBridge::setFaceSwapPackName(const QString& packName) {
+    if (impl_->faceSwapPackName == packName) return;
+    impl_->faceSwapPackName = packName;
+    emit beautyChanged();
+}
 
 QString QmlPlayerBridge::pickFaceSwapFolder(const QString& title) {
     return QFileDialog::getExistingDirectory(nullptr, title);

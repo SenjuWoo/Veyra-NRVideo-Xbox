@@ -209,7 +209,16 @@ void main(uint t : SV_GroupIndex) {
         }
         tracks[kept++] = f;
     }
-    header.meta = uint4(kept, nextId, header.meta.z + 1u, n);
+    // The reported count (UI + downstream passes) only includes faces at
+    // least half present; fading ghosts below that stay in the state array
+    // but do not count as detected (no stale "1 face" after turning away).
+    uint counted = 0;
+    for (uint m = 0; m < kept; ++m) {
+        if (tracks[m].shape.w < 0.5) continue;
+        const BeautyFace f = tracks[m];
+        tracks[counted++] = f;
+    }
+    header.meta = uint4(counted, nextId, header.meta.z + 1u, n);
     Faces[0] = header;
     for (uint w = 0; w < kBeautyMaxFaces; ++w) {
         BeautyFace f = tracks[w];

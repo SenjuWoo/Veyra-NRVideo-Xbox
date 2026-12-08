@@ -444,6 +444,9 @@ class QmlPlayerBridge : public QObject {
     // Targeted face-swap packs installed under userData/face-swap ([{id,label}]).
     Q_PROPERTY(QVariantList faceSwapPacks READ faceSwapPacks NOTIFY beautyChanged)
     Q_PROPERTY(QString faceSwapEnrollStatus READ faceSwapEnrollStatus NOTIFY beautyChanged)
+    Q_PROPERTY(QString faceSwapTargetDir READ faceSwapTargetDir WRITE setFaceSwapTargetDir NOTIFY beautyChanged)
+    Q_PROPERTY(QString faceSwapSourceDir READ faceSwapSourceDir WRITE setFaceSwapSourceDir NOTIFY beautyChanged)
+    Q_PROPERTY(QString faceSwapPackName READ faceSwapPackName WRITE setFaceSwapPackName NOTIFY beautyChanged)
     Q_PROPERTY(bool beautyAnyEnabled READ beautyAnyEnabled NOTIFY beautyChanged)
     Q_PROPERTY(bool videoDenoiseEnabled READ videoDenoiseEnabled WRITE setVideoDenoiseEnabled NOTIFY videoDenoiseChanged)
     Q_PROPERTY(QVariantMap videoDenoiseParams READ videoDenoiseParams NOTIFY videoDenoiseChanged)
@@ -1291,6 +1294,12 @@ public:
     QVariantList faceSwapPacks() const;
     Q_INVOKABLE bool setFaceSwapPack(const QString& name);
     QString faceSwapEnrollStatus() const;
+    QString faceSwapTargetDir() const;
+    void setFaceSwapTargetDir(const QString& dir);
+    QString faceSwapSourceDir() const;
+    void setFaceSwapSourceDir(const QString& dir);
+    QString faceSwapPackName() const;
+    void setFaceSwapPackName(const QString& packName);
     Q_INVOKABLE QString pickFaceSwapFolder(const QString& title);
     Q_INVOKABLE bool enrollFaceSwapPack(const QString& targetDir, const QString& sourceDir, const QString& packName);
     bool beautyAnyEnabled() const;

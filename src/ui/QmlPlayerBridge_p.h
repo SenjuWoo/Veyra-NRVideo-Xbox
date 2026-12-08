@@ -264,6 +264,9 @@ struct QmlPlayerBridge::Impl {
     // Same pattern as tearingNoticeSession above.
     uint64_t iptvHlgHintSession = 0;
     QString faceSwapEnrollStatus;
+    QString faceSwapTargetDir;
+    QString faceSwapSourceDir;
+    QString faceSwapPackName = QStringLiteral("lucia-custom");
     QProcess* faceSwapEnrollProcess = nullptr;
 
     // The chain the UI edits, kept in step with the facade's pending settings.

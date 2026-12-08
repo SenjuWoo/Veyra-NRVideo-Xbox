@@ -20,8 +20,6 @@ ColumnLayout {
     property bool showDetection: true
     property bool detectionOnly: false
     property string namePrefix: "beauty"
-    property string swapTargetDir: ""
-    property string swapSourceDir: ""
     signal edited(string key, double amount)
     signal presetPicked(string preset)
     signal detectionEdited(string key, double amount)
@@ -251,15 +249,15 @@ ColumnLayout {
             hint: qsTr("Lucia 等目标角色的照片文件夹（可多张角度）")
             VButton {
                 objectName: editor.namePrefix + "-swapTargetPick"
-                text: editor.swapTargetDir.length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
+                text: (veyra.faceSwapTargetDir ?? "").length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
                 ghost: true
-                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择目标脸图片文件夹")); if (p) editor.swapTargetDir = p; }
+                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择目标脸图片文件夹")); if (p) veyra.faceSwapTargetDir = p; }
             }
         }
         Text {
-            visible: editor.swapTargetDir.length > 0
+            visible: (veyra.faceSwapTargetDir ?? "").length > 0
             Layout.fillWidth: true
-            text: editor.swapTargetDir
+            text: veyra.faceSwapTargetDir ?? ""
             color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11
             elide: Text.ElideMiddle
         }
@@ -268,15 +266,15 @@ ColumnLayout {
             hint: qsTr("要换上的脸的照片文件夹，正脸清晰为佳")
             VButton {
                 objectName: editor.namePrefix + "-swapSourcePick"
-                text: editor.swapSourceDir.length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
+                text: (veyra.faceSwapSourceDir ?? "").length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
                 ghost: true
-                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择换脸源图片文件夹")); if (p) editor.swapSourceDir = p; }
+                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择换脸源图片文件夹")); if (p) veyra.faceSwapSourceDir = p; }
             }
         }
         Text {
-            visible: editor.swapSourceDir.length > 0
+            visible: (veyra.faceSwapSourceDir ?? "").length > 0
             Layout.fillWidth: true
-            text: editor.swapSourceDir
+            text: veyra.faceSwapSourceDir ?? ""
             color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11
             elide: Text.ElideMiddle
         }
@@ -287,6 +285,8 @@ ColumnLayout {
                 objectName: editor.namePrefix + "-swapPackName"
                 implicitWidth: 150
                 text: "lucia-custom"
+                Component.onCompleted: text = veyra.faceSwapPackName ?? "lucia-custom"
+                onTextEdited: veyra.faceSwapPackName = text
                 color: Theme.t1
                 font.family: Theme.fontUi; font.pixelSize: 12
                 background: Rectangle { color: Theme.tint(0.05); radius: 8; border.color: Theme.stroke }
@@ -294,9 +294,9 @@ ColumnLayout {
             VButton {
                 objectName: editor.namePrefix + "-swapEnroll"
                 text: qsTr("生成资源包")
-                property bool ready: editor.swapTargetDir.length > 0 && editor.swapSourceDir.length > 0
+                property bool ready: (veyra.faceSwapTargetDir ?? "").length > 0 && (veyra.faceSwapSourceDir ?? "").length > 0
                 enabled: ready
-                onClicked: if (ready) veyra.enrollFaceSwapPack(editor.swapTargetDir, editor.swapSourceDir, swapPackNameField.text)
+                onClicked: if (ready) veyra.enrollFaceSwapPack(veyra.faceSwapTargetDir, veyra.faceSwapSourceDir, swapPackNameField.text)
             }
         }
         Text {

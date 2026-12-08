@@ -1,5 +1,11 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.14
+
+- Detection no longer depends on beauty functions being on: with no function enabled the tracker threshold floors at 0.6 instead of 0.95, so the UI reports faces correctly (a large frontal face previously read as "no face detected").
+- Reported face count only includes tracks at least half present; fading ghosts no longer linger as a stale "1 face" after turning away.
+- Pack-builder folder/name state now lives in the bridge, so choosing presets or other chain changes no longer wipes the selected folders or typed pack name.
+
 ## 2.2.13
 
 - Face-swap gate diagnostics and wider scoring poses: identity ROIs are now scored for poses up to 0.85 rad (was 0.45, presence 0.8→0.5), so angled cutscene faces get scored instead of silently never locking. The beauty status line shows the best identity score while unlocked, and the log records gate score/threshold/pose per evaluation, so live tuning is visible instead of guesswork.

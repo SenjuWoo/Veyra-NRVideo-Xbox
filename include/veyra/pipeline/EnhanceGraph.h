@@ -1380,9 +1380,12 @@ private:
         return false;
     }
     float beautyMinConfidence() const {
-        float value=0.95f;
-        for(const auto& b:desc_.beauty)if(b.enabled)value=std::min(value,b.minConfidence);
-        return value;
+        float value=0.95f; bool any=false;
+        for(const auto& b:desc_.beauty)if(b.enabled){any=true;value=std::min(value,b.minConfidence);}
+        // No function on: keep detection/reporting alive at a normal threshold
+        // instead of the 0.95 ceiling (which made the UI claim "no face" for a
+        // face filling the frame, and decoupled detection from node toggles).
+        return any?value:0.6f;
     }
     // Re-points one slot pass at a new input (chainSlotViews, NR bypass).
     void bindSlotPassInput(const SlotPass& pass,ID3D12Resource* input);
