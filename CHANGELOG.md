@@ -1,5 +1,9 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.16
+
+- Critical live fix: hot settings changes (picking a pack or toggling swap after the graph was created) never built the swap pack, so the gate never ran and the swap silently did nothing until a graph recreation. The pack is now ensured lazily per frame while swap is active (memoized; pack changes hot-swap too).
+
 ## 2.2.15
 
 - Picking a face-swap pack now turns the swap function on for enabled beauty layers (previously the layer toggle alone left every function off and the swap silently never ran). Applies also when the already-selected pack is re-picked.

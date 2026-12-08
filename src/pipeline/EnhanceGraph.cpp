@@ -5711,7 +5711,16 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 if(!beautyDetectFailureLogged_)veyra::log::error("beauty-detect","face tracking could not be recorded; beauty nodes keep the last faces");
                 beautyDetectFailureLogged_=true;
             }
-            if(swapArray_&&swapAnyActive())updateSwapGate(list,faces,srcW_,srcH_,ptsMs,frameFaces.slot);
+            if (swapAnyActive() && faceTracker_) {
+                // Hot settings updates (pack picked / swap toggled / pack changed
+                // after graph creation) never re-run createBeautyShared, so
+                // ensure the pack lazily here (memoized fast path once loaded):
+                // without this the gate never runs and the swap silently does
+                // nothing until the next graph recreation.
+                faceTracker_->setSwapReadback(true);
+                if (!ensureSwapPack()) faceTracker_->setSwapReadback(false);
+                else updateSwapGate(list, faces, srcW_, srcH_, ptsMs, frameFaces.slot);
+            }
             gpuTimer_.mark(list,GpuStage::BeautyDetect,true);
             if (desc_.stageMark) desc_.stageMark("beauty-faces");
         }
