@@ -5246,7 +5246,9 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                         sf.lockedId = swapLockedId_; sf.reset = reset || swapLockedId_ != swapEngineLockedId_;
                         sf.maxPose = settings ? settings->swapMaxPose : 0.6f;
                         sf.minConfidence = beautyMinConfidence(); sf.slot = slot;
-                        sf.async = desc_.realtimePreview && !desc_.stillImage;
+                        // Realtime preview only: the paused / image refresh is a
+                        // same-frame evaluation like an export.
+                        sf.async = desc_.realtimePreview && !desc_.stillImage && !pausedResidualRefresh;
                         swapEngineLockedId_ = swapLockedId_;
                         if (swapEngine_.recordPre(list, tracker_, sf)) {
                             if (!submitGraph(slot)) return false;

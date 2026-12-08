@@ -1261,7 +1261,9 @@ int swapMotionCase() {
         const sink::RgbaImage image = moved(base, scale, angle, dx, dy, exposure, warm);
         AVFrame* frame = rgbaFrame(image);
         const auto t0 = std::chrono::steady_clock::now();
-        ok = frame && gpu->render(frame, false, out);
+        // Frame 149 (a checkpoint) is a reset (seek / cut with the same face):
+        // the swap must be on that very frame, realtime or not.
+        ok = frame && gpu->render(frame, i == 149, out);
         frameMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         if (ok && i % 30 == 29) {
             ++checkpoints;
@@ -1292,6 +1294,13 @@ int swapMotionCase() {
         const auto pct = [&](double q) { return sorted[std::min(sorted.size() - 1, size_t(q * double(sorted.size() - 1) + 0.5))]; };
         const auto& eng = gpu->graph->beautySwapRuntime();
         const uint64_t runs = eng.networkRuns() - runsBefore;
+        std::vector<int> worst(frameMs.size());
+        for (size_t k = 0; k < worst.size(); ++k) worst[k] = int(k);
+        std::partial_sort(worst.begin(), worst.begin() + std::min<size_t>(5, worst.size()), worst.end(),
+                          [&](int a, int b) { return frameMs[size_t(a)] > frameMs[size_t(b)]; });
+        std::printf("METRIC case=swap-motion slowest=");
+        for (size_t k = 0; k < std::min<size_t>(5, worst.size()); ++k) std::printf("%s%d:%.1f", k ? "," : "", worst[k], frameMs[size_t(worst[k])]);
+        std::printf("\n");
         std::printf("METRIC case=swap-motion frameMs p50=%.2f p99=%.2f max=%.2f networkRuns=%llu networkGpuMs=%.2f asyncQueue=%d\n",
                     pct(0.5), pct(0.99), sorted.back(), static_cast<unsigned long long>(runs), eng.networkGpuMs(), eng.asyncQueue() ? 1 : 0);
         char delayText[32] = {};

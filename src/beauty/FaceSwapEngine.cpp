@@ -374,6 +374,18 @@ FaceSwapEngine::~FaceSwapEngine() { shutdown(); }
 
 void FaceSwapEngine::shutdown() {
     if (worker_.joinable()) worker_.join();
+    if (netThread_.joinable()) {
+        // Queued launches still run (their fence values are already promised
+        // to the graph queue), then the thread exits.
+        {
+            std::lock_guard lock(netMutex_);
+            netStop_ = true;
+        }
+        netCv_.notify_all();
+        netThread_.join();
+    }
+    netStop_ = false;
+    netJobs_.clear();
     // The network queue may still run the last launch on this engine's buffers.
     if (doneFence_ && doneFence_->GetCompletedValue() < doneValue_) {
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -434,6 +446,7 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
                   SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&delayFence_)));
         if (ok) {
             netQueue_->SetName(L"Veyra face swap network");
+            netThread_ = std::thread([this] { launchLoop(); });
             // GPU time of each run (two timestamps, read back after its fence).
             netQueryReadback_ = makeBuffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
             bool timed = netQueryReadback_ && SUCCEEDED(device->CreateQueryHeap(&hd, IID_PPV_ARGS(&netQueries_))) &&
@@ -1113,28 +1126,32 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
     // none is in flight, every runEvery_ frames, and within the duty cap
     // (measured GPU time / maxDuty between starts, so a slow network leaves
     // the frame its GPU share).
-    const bool async = netQueue_ && !forceSync_ && (frame.async || forceAsync_);
-    launchAsync_ = async;
+    bool async = netQueue_ && !forceSync_ && (frame.async || forceAsync_);
     if (frame.reset) frameCounterSinceRun_ = 0;
     ++frameCounterSinceRun_;
+    // The first run of a generation (new lock, seek, cut) is same-frame even
+    // in realtime: no frame of the new target goes out without a swap. A run
+    // of the previous generation still in flight is taken first (GPU-side).
+    const bool fresh = latestOutput_ < 0 || latestGen_ != gen_;
+    if (async && fresh) async = false;
+    launchAsync_ = async;
     if (async) {
         if (inflight_) return false;
-        const bool fresh = latestOutput_ < 0 || latestGen_ != gen_;
-        if (!fresh) {
-            if (frameCounterSinceRun_ < runEvery_) return false;
-            const double sinceMs = std::chrono::duration<double, std::milli>(Clock::now() - lastLaunch_).count();
-            if (netGpuEma_ > 0.0 && sinceMs < netGpuEma_ / maxDuty_) return false;
-        }
+        if (frameCounterSinceRun_ < runEvery_) return false;
+        const double sinceMs = std::chrono::duration<double, std::milli>(Clock::now() - lastLaunch_).count();
+        if (netGpuEma_ > 0.0 && sinceMs < netGpuEma_ / maxDuty_) return false;
         launchOutput_ = latestOutput_ == 0 ? 1u : 0u;
     } else {
         if (inflight_) {
-            // Switched from realtime: take the run in flight (GPU-side wait).
+            // A realtime run still in flight: take it first (GPU-side wait) so
+            // the two outputs never overlap.
             queue_->Wait(doneFence_.Get(), inflightDone_);
             inflight_ = false;
             latestOutput_ = int(inflightOutput_);
             latestGen_ = inflightGen_;
+            ++netRuns_;
         }
-        launchOutput_ = 0;
+        launchOutput_ = latestOutput_ == 0 ? 1u : 0u;
     }
     // The network reads its own input buffer: the crop goes there only when a
     // run starts (a run in flight keeps reading a stable input).
@@ -1147,6 +1164,50 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
     frameCounterSinceRun_ = 0;
     launchPending_ = true;
     return true;
+}
+
+void FaceSwapEngine::launchLoop() {
+#if VEYRA_BEAUTY_HAS_ORT
+    for (;;) {
+        NetJob job;
+        {
+            std::unique_lock lock(netMutex_);
+            netCv_.wait(lock, [&] { return netStop_ || !netJobs_.empty(); });
+            if (netJobs_.empty()) return;   // stop requested and nothing left
+            job = std::move(netJobs_.front());
+            netJobs_.pop_front();
+        }
+        const auto started = Clock::now();
+        netQueue_->Wait(launchFence_.Get(), job.launchValue);
+        if (job.timed) launchTimestamps(true);
+        std::string error;
+        if (!ort::check(ort::runtime().api->RunWithBinding(job.instance->session, nullptr, job.instance->binding[job.output]),
+                        "RunWithBinding", &error)) {
+            static int failures = 0;
+            if (failures++ < 3) log::error("beauty-swap", "swap network run failed: " + error);
+        }
+        if (job.timed) launchTimestamps(false);
+        if (testDelayMs_) {
+            // Test hook: a network this much slower (the frame must not notice).
+            const uint64_t v = ++delayValue_;
+            netQueue_->Wait(delayFence_.Get(), v);
+            std::thread([fence = delayFence_, v, ms = testDelayMs_] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                fence->Signal(v);
+            }).detach();
+        }
+        // Signalled even after a failed run: the graph queue may wait for it.
+        netQueue_->Signal(doneFence_.Get(), job.doneValue);
+        const double ms = msSince(started);
+        lastRunMs_ = ms;
+        if (ms > 30.0) {
+            // Recording a DirectML run normally takes about a millisecond; a long
+            // one is ONNX Runtime waiting on the GPU (only the network waits).
+            static int slowLogs = 0;
+            if (slowLogs++ < 4) log::info("beauty-swap", std::format("network launch thread waited {:.1f} ms inside the run ({})", ms, job.realtime ? "realtime" : "same frame"));
+        }
+    }
+#endif
 }
 
 bool FaceSwapEngine::run() {
@@ -1170,33 +1231,26 @@ bool FaceSwapEngine::run() {
         lastRunMs_ = msSince(started);
         return true;
     }
-    // Graph work so far (the crop -> input copy) before the network starts.
+    // Graph work so far (the crop -> input copy) before the network starts;
+    // the launch thread makes the network queue wait for it.
     queue_->Signal(launchFence_.Get(), ++launchValue_);
-    netQueue_->Wait(launchFence_.Get(), launchValue_);
-    // Timestamps only when the previous run (and its lists) finished.
-    const bool timed = netQueries_ && doneFence_->GetCompletedValue() >= doneValue_;
-    if (timed) launchTimestamps(true);
-    if (!ort::check(ort::runtime().api->RunWithBinding(inst->session, nullptr, binding), "RunWithBinding", &error)) {
-        static int failures = 0;
-        if (failures++ < 3) log::error("beauty-swap", "swap network run failed: " + error);
-        netQueue_->Signal(doneFence_.Get(), ++doneValue_);   // keep the fence sequence whole
-        return false;
-    }
-    if (timed) launchTimestamps(false);
-    if (testDelayMs_) {
-        // Test hook: a network this much slower (the frame must not notice).
-        const uint64_t v = ++delayValue_;
-        netQueue_->Wait(delayFence_.Get(), v);
-        std::thread([fence = delayFence_, v, ms = testDelayMs_] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-            fence->Signal(v);
-        }).detach();
-    }
-    netQueue_->Signal(doneFence_.Get(), ++doneValue_);
-    inst->lastDone = doneValue_;
-    if (timed) timedDone_ = doneValue_;
+    NetJob job;
+    job.instance = current_;
+    job.output = launchOutput_;
+    job.launchValue = launchValue_;
+    job.doneValue = ++doneValue_;
+    job.realtime = launchAsync_;
+    // Timestamps only when the previous timed run was read and every earlier
+    // run (and its lists) finished.
+    job.timed = netQueries_ && !timedDone_ && doneFence_->GetCompletedValue() + 1 >= job.doneValue;
+    if (job.timed) timedDone_ = job.doneValue;
+    inst->lastDone = job.doneValue;
     lastLaunch_ = Clock::now();
-    lastRunMs_ = msSince(started);
+    {
+        std::lock_guard lock(netMutex_);
+        netJobs_.push_back(std::move(job));
+    }
+    netCv_.notify_one();
     if (launchAsync_) {
         inflight_ = true;
         inflightOutput_ = launchOutput_;
@@ -1261,7 +1315,7 @@ bool FaceSwapEngine::recordPost(ID3D12GraphicsCommandList* list) {
         if (!loggedFirst_) {
             loggedFirst_ = true;
             log::info("beauty-swap", std::format("first swap frame: {} ({}, cpu-run {:.2f} ms)", inst->label,
-                                                 !inst->model ? "static" : launchAsync_ ? "network queue, asynchronous" : netQueue_ ? "network queue, same frame" : "graph queue", lastRunMs_));
+                                                 !inst->model ? "static" : launchAsync_ ? "network queue, asynchronous" : netQueue_ ? "network queue, same frame" : "graph queue", lastRunMs_.load()));
         }
     }
     transition(list, face_.Get(), faceState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

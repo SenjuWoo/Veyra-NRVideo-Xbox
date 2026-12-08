@@ -5,6 +5,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <initializer_list>
 #include <cstdint>
 #include <memory>
@@ -109,7 +111,7 @@ public:
     // Diagnostics.
     std::string describe() const;
     const std::string& error() const { return error_; }
-    double lastRunMs() const { return lastRunMs_; }
+    double lastRunMs() const { return lastRunMs_.load(); }
     double networkGpuMs() const { return netGpuMs_; }      // last measured network GPU time
     uint64_t networkRuns() const { return netRuns_; }       // finished runs since the engine was created
     bool asyncQueue() const { return netQueue_ != nullptr; }
@@ -190,7 +192,24 @@ private:
     std::unique_ptr<Prepared> prepared_;
     std::string configKey_;
     std::string error_;
-    double lastRunMs_ = 0.0;
+    std::atomic<double> lastRunMs_{0.0};   // CPU time of the last RunWithBinding (launch thread)
+    // Launch thread: RunWithBinding can wait on the GPU inside ONNX Runtime's
+    // DirectML provider (seen at 40-160 ms under contention), so the network
+    // is launched from its own thread; the frame only signals the launch
+    // fence and queues the job. Queue order on the network queue comes from
+    // the fences, not from the thread.
+    struct NetJob {
+        std::shared_ptr<Instance> instance;
+        uint32_t output = 0;
+        uint64_t launchValue = 0, doneValue = 0;
+        bool timed = false, realtime = false;
+    };
+    void launchLoop();
+    std::thread netThread_;
+    std::mutex netMutex_;
+    std::condition_variable netCv_;
+    std::deque<NetJob> netJobs_;
+    bool netStop_ = false;
     uint32_t runEvery_ = 1;
     float ema_ = 0.25f, relight_ = 1.0f, edge_ = 0.12f;
     bool useMask_ = false;
