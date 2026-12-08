@@ -838,6 +838,9 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                 prevSnap.applied.revision != s.applied.revision || prevSnap.desired.revision != s.desired.revision ||
                 prevSnap.rejectedRevision != s.rejectedRevision || prevSnap.remotePlay != s.remotePlay ||
                 prevSnap.status != s.status || prevSnap.backendWarning != s.backendWarning ||
+                prevSnap.beautyActive != s.beautyActive || prevSnap.beautyFaces != s.beautyFaces ||
+                prevSnap.beautySwapLocked != s.beautySwapLocked || prevSnap.beautySwapScore != s.beautySwapScore ||
+                prevSnap.beautyNotice != s.beautyNotice ||
                 prevSnap.colorStatus != s.colorStatus || prevSnap.videoHdrStatus != s.videoHdrStatus ||
                 prevSnap.posterWidth != s.posterWidth || prevSnap.posterHeight != s.posterHeight ||
                 prevSnap.metrics.resolution.output.width != s.metrics.resolution.output.width ||

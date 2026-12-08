@@ -1093,11 +1093,25 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     auto next = c.beautyDetection;
     next.setSwapPackName(name.toStdString());
     if (!next.validate().empty()) return false;
-    if (next == c.beautyDetection) return true;
-    const auto before = c.beautyDetection; const bool wasValid = chainValid();
+    if (next == c.beautyDetection) {
+        bool needsSwap = false;
+        if (!name.isEmpty())
+            for (uint32_t i = 0; i < c.nodeCount; ++i)
+                if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled && !c.nodes[i].beauty.swap) needsSwap = true;
+        if (!needsSwap) return true;
+    }
+    const auto before = c; const bool wasValid = chainValid();
     c.beautyDetection = next;
+    // Picking a pack means the user wants the swap: turn the swap function on
+    // for enabled beauty layers (previously the layer toggle alone left every
+    // function off and the swap silently never ran). Clearing the pack ("无")
+    // leaves toggles untouched.
+    if (!name.isEmpty())
+        for (uint32_t i = 0; i < c.nodeCount; ++i)
+            if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled)
+                c.nodes[i].beauty.swap = true;
     if (!impl_->revalidate(true)) {
-        const auto error = impl_->validation.message; c.beautyDetection = before; impl_->revalidate(); emit notice(uiText(error), true); return false;
+        const auto error = impl_->validation.message; c = before; impl_->revalidate(); emit notice(uiText(error), true); return false;
     }
     emit settingsChanged();
     emitParameterChanged(&QmlPlayerBridge::beautyChanged, wasValid);

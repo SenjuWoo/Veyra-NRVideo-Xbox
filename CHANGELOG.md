@@ -1,5 +1,10 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.15
+
+- Picking a face-swap pack now turns the swap function on for enabled beauty layers (previously the layer toggle alone left every function off and the swap silently never ran). Applies also when the already-selected pack is re-picked.
+- Beauty status line now updates live: face count and swap identity score changes are included in the snapshot change detection, so the status no longer freezes on a stale "no face detected" while the header reports faces.
+
 ## 2.2.14
 
 - Detection no longer depends on beauty functions being on: with no function enabled the tracker threshold floors at 0.6 instead of 0.95, so the UI reports faces correctly (a large frontal face previously read as "no face detected").
