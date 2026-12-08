@@ -14,6 +14,18 @@ constexpr UINT kFullArgs = 0, kLowArgs = 12;
 constexpr uint32_t kRestore = 1, kSmooth = 2, kRestoreSkin = 4, kAllSkin = 8, kShowMask = 16, kOriginal = 32;
 constexpr uint32_t kSwap = 64, kOnlyTarget = 128;   // shaders/Beauty.hlsli
 uint32_t bitsOf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+// IEEE half (round to nearest) for the packed shape bins; values are ratios near 1.
+uint32_t halfOf(float f) {
+    uint32_t x = bitsOf(f);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int exponent = int((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mantissa = x & 0x7fffffu;
+    if (exponent <= 0) return sign;
+    if (exponent >= 31) return sign | 0x7c00u;
+    mantissa += 0x1000u;   // rounding
+    if (mantissa & 0x800000u) { mantissa = 0; if (exponent + 1 >= 31) return sign | 0x7c00u; return sign | (uint32_t(exponent + 1) << 10); }
+    return sign | (uint32_t(exponent) << 10) | (mantissa >> 13);
+}
 }
 
 bool BeautyPass::createStage(ID3D12Device* device, Stage& stage, const char* shader, UINT sets)
@@ -113,7 +125,9 @@ void BeautyPass::createViews(ID3D12Device* device, DescriptorStager& stager, ID3
         state.Buffer.NumElements = swapState_ ? UINT(swapState_->GetDesc().Width / 4) : 1;
         stager.stageSrv(swapState_, &state, swap_.pass.heap.Get(), 0);
     }
-    tex(swap_, 0, 1, nullptr); common(swap_, 0); tex(swap_, 0, 4, nullptr); tex(swap_, 0, 6, nullptr);
+    // The head-shape warp reads the pre-swap output from its own copy (t1).
+    if (swapFace && !warp_) warp_ = makeTexture(device, width_, height_, kColorFormat, false);
+    tex(swap_, 0, 1, swapFace ? warp_.Get() : nullptr); common(swap_, 0); tex(swap_, 0, 4, nullptr); tex(swap_, 0, 6, nullptr);
     tex(swap_, 0, 7, swapFace); uav(swap_, 0, output);
 }
 
@@ -158,6 +172,14 @@ void BeautyPass::constants(uint32_t* c, bool hdrWorking, bool originalValid) con
     c[34] = bitsOf(s.swapStrength); c[35] = bitsOf(1.0f);
     for (int i = 36; i < 56; ++i) c[i] = 0;
     c[47] = bitsOf(0.0f);   // bSwapExpand: contour growth of the blend region
+    // Head-shape transfer block (BeautySwap.hlsl, BeautyRoi.hlsl).
+    const auto& shape = swapShape_;
+    const bool shapeOn = (flags & kSwap) != 0 && shape.valid && shape.strength > 0.0f && warp_;
+    for (int i = 0; i < 8; ++i) c[36 + i] = halfOf(shape.width[size_t(i * 2)]) | (halfOf(shape.width[size_t(i * 2 + 1)]) << 16);
+    c[44] = bitsOf(shape.chin);
+    c[45] = bitsOf(shapeOn ? shape.strength : 0.0f);
+    c[46] = bitsOf(shape.cx);
+    c[48] = bitsOf(shape.eyeY); c[49] = bitsOf(shape.mouthY); c[50] = bitsOf(shape.y0); c[51] = bitsOf(shape.y1);
 }
 
 bool BeautyPass::dispatch(ID3D12GraphicsCommandList* list, StateTracker& tracker, bool hdrWorking, bool originalValid)
@@ -223,6 +245,15 @@ bool BeautyPass::dispatch(ID3D12GraphicsCommandList* list, StateTracker& tracker
     list->ExecuteIndirect(signature_.Get(), 1, region_.Get(), kFullArgs, nullptr, 0);
     tracker.transition(list, output_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (swap) {
+        // The head-shape warp reads displaced pixels: from a copy of the output
+        // as the apply left it (the swap writes the output in place).
+        if (c[45] != 0u) {
+            tracker.queueTransition(list, output_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tracker.queueTransition(list, warp_.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            tracker.flushBarriers(list);
+            list->CopyResource(warp_.Get(), output_);
+            tracker.queueTransition(list, warp_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         // The swap reads and writes the output in place, then hands it back as
         // the shader resource the next pass expects.
         tracker.queueTransition(list, output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

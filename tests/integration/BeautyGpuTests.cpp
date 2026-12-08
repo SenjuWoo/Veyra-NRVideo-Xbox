@@ -413,7 +413,7 @@ void save(const std::string& name, const sink::RgbaImage& image) {
 }
 
 // 8-bit picture statistics.
-struct Diff { size_t pixels = 0, differing = 0; int maxDiff = 0; };
+struct Diff { size_t pixels = 0, differing = 0; int maxDiff = 0; double meanAbs = 0.0; };   // meanAbs: of the per-pixel max channel difference
 template <typename Pred> Diff compare(const sink::RgbaImage& a, const sink::RgbaImage& b, Pred where) {
     Diff d;
     for (unsigned y = 0; y < a.height; ++y)
@@ -423,7 +423,9 @@ template <typename Pred> Diff compare(const sink::RgbaImage& a, const sink::Rgba
             int m = 0;
             for (int c = 0; c < 3; ++c) m = std::max(m, std::abs(int(a.pixels[(size_t(y) * a.width + x) * 4 + c]) - int(b.pixels[(size_t(y) * a.width + x) * 4 + c])));
             d.differing += m > 0; d.maxDiff = std::max(d.maxDiff, m);
+            d.meanAbs += m;
         }
+    if (d.pixels) d.meanAbs /= double(d.pixels);
     return d;
 }
 // Mean absolute difference of the luma from its 3x3 mean: the fine texture.
@@ -1616,6 +1618,56 @@ int swapLooksCase() {
     return finish(*gpu, "swap-looks");
 }
 
+
+// Head-shape transfer: the main Lucia picture with the outline warp off and on.
+// On, the target's jaw / cheek outline moves toward the donor's (the parser
+// calibrates the target reference from the picture itself); the inner face
+// (eyes, nose, mouth) stays where it was, and far outside the face nothing
+// changes.
+int swapShapeCase() {
+    if (!swapInputs("swap-shape")) return finish(*std::make_unique<Gpu>(), "swap-shape");
+    auto gpu = std::make_unique<Gpu>();
+    const fs::path mainImage = std::getenv("VEYRA_SWAP_TEST_IMAGE") ? fs::path(std::getenv("VEYRA_SWAP_TEST_IMAGE")) : swapTestDir() / "lucia" / "images.jpg";
+    sink::RgbaImage image = loadSwapImage(mainImage);
+    check(image.width > 0, "swap-shape: main picture loads");
+    if (!image.width) return finish(*gpu, "swap-shape");
+    AVFrame* frame = rgbaFrame(image);
+    sink::RgbaImage flat, shaped;
+    bool ok = frame && gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
+    if (ok) gpu->graph->setBeautySwapShapeStrength(0.0f);
+    ok = ok && renderUntilSwapped(*gpu, frame, flat, 20, 400, true) > 0;
+    const SwapRegion face = ok ? firstFace(*gpu, image.width, image.height) : SwapRegion{};
+    check(ok && gpu->graph->beautySwapApplied() && !gpu->graph->beautySwapShapeActive(), "swap-shape: swapped with the outline warp off");
+    int frames = 0;
+    if (ok) {
+        // VEYRA_SWAP_SHAPE_TEST_STRENGTH renders the "on" picture at another
+        // strength (for comparing looks); the checks hold for any strength > 0.
+        const char* s = std::getenv("VEYRA_SWAP_SHAPE_TEST_STRENGTH");
+        gpu->graph->setBeautySwapShapeStrength(s ? float(std::atof(s)) : 1.0f);
+        int active = 0;
+        for (; frames < 300 && active < 10; ++frames) {
+            if (!gpu->render(frame, false, shaped)) { ok = false; break; }
+            active = gpu->graph->beautySwapShapeActive() ? active + 1 : 0;
+        }
+    }
+    const bool active = ok && gpu->graph->beautySwapShapeActive();
+    to8bit(flat); to8bit(shaped);
+    const auto dist = [&](unsigned x, unsigned y) { return std::hypot((x + 0.5 - face.cx) / std::max(face.hw, 1.0), (y + 0.5 - face.cy) / std::max(face.hh, 1.0)); };
+    const Diff inner = active && face.ok ? compare(shaped, flat, [&](unsigned x, unsigned y) { return dist(x, y) < 0.30; }) : Diff{};
+    const Diff ring = active && face.ok ? compare(shaped, flat, [&](unsigned x, unsigned y) { const double d = dist(x, y); return d > 0.75 && d < 1.35; }) : Diff{};
+    const Diff outer = active && face.ok ? compare(shaped, flat, [&](unsigned x, unsigned y) { return dist(x, y) > 2.2; }) : Diff{};
+    std::printf("METRIC case=swap-shape frames=%d active=%d inner=%zu/%zu (mean %.2f) ring=%zu/%zu (mean %.2f) outer=%zu/%zu\n", frames, active ? 1 : 0,
+                inner.differing, inner.pixels, inner.meanAbs, ring.differing, ring.pixels, ring.meanAbs, outer.differing, outer.pixels);
+    save("swap-shape-off", flat);
+    save("swap-shape-on", shaped);
+    check(active, "swap-shape: the donor outline calibrated and the warp runs");
+    check(inner.pixels > 300 && inner.meanAbs < 3.0, "swap-shape: eyes, nose and mouth stay put");
+    check(ring.pixels > 300 && ring.differing * 10 > ring.pixels, "swap-shape: the jaw and cheek outline moves");
+    check(outer.pixels > 1000 && outer.differing == 0, "swap-shape: far outside the face nothing changes");
+    av_frame_free(&frame);
+    return finish(*gpu, "swap-shape");
+}
+
 int swapDumpCase() {
     if (!swapInputs("swap-dump")) return finish(*std::make_unique<Gpu>(), "swap-dump");
     auto gpu = std::make_unique<Gpu>();
@@ -1803,6 +1855,7 @@ std::vector<Case> cases() {
     c.push_back({"swap-dump", [] { return swapDumpCase(); }});
     c.push_back({"swap-occlusion", [] { return swapOcclusionCase(); }});
     c.push_back({"swap-looks", [] { return swapLooksCase(); }});
+    c.push_back({"swap-shape", [] { return swapShapeCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

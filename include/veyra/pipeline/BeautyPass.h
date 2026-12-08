@@ -30,6 +30,16 @@ public:
     // Per frame: whether the swap engine produced this frame's face (`on`) and the
     // locked face's slot as last read back (-1 none; "only the target" masks).
     void setSwapTarget(int slot, bool on) { swapSlot_ = slot; swapOn_ = on; }
+    // Per frame: the head-shape transfer for the swap paste (FaceSwapEngine::
+    // shapeTransfer); strength 0 or !valid leaves the outline as it is.
+    struct SwapShape {
+        std::array<float, 16> width{};   // donor / target outline width per template row bin
+        float chin = 1.0f;               // donor / target mouth-to-chin length
+        float strength = 0.0f;           // 0 .. 1.5
+        float cx = 0.5f, eyeY = 0.45f, mouthY = 0.7f, y0 = 0.30f, y1 = 1.0f;   // template uv
+        bool valid = false;
+    };
+    void setSwapShape(const SwapShape& shape) { swapShape_ = shape; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     // `originalValid`: the original texture holds this frame (face restore needs it).
@@ -47,6 +57,8 @@ private:
     uint32_t width_ = 0, height_ = 0, sourceWidth_ = 0, sourceHeight_ = 0, lowWidth_ = 0, lowHeight_ = 0, scale_ = 1;
     Stage roi_, stats_, blur_, apply_, swap_;
     ComPtr<ID3D12Resource> region_, lowA_, lowB_;
+    ComPtr<ID3D12Resource> warp_;           // copy of the output before the swap (head-shape warp source)
+    SwapShape swapShape_{};
     ComPtr<ID3D12CommandSignature> signature_;
     ID3D12Resource* input_ = nullptr;
     ID3D12Resource* output_ = nullptr;

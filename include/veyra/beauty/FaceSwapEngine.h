@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "veyra/beauty/FaceSwapModels.h"
+#include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapPack.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 
@@ -135,6 +136,19 @@ public:
     // of the newest swap output: 1 = nothing in front of the face, low = a
     // mask, hands or hair cover it. -1 without masks or before an output.
     float faceVisibility() const;
+    // Head-shape transfer for the paste: donor / target outline width per
+    // template row bin and the mouth-to-chin ratio (FaceSwapLooks.h), plus the
+    // template rows the paste needs. The target reference calibrates from the
+    // parser outline of uncovered frontal runs (60 of them, then frozen until
+    // the pack or model changes). Call once per frame; false while there is no
+    // donor outline or too few target samples.
+    struct ShapeTransfer {
+        std::array<float, kShapeBins> width{};
+        float chin = 1.0f;
+        float cx = 0.5f, eyeY = 0.45f, mouthY = 0.7f;
+        bool valid = false;
+    };
+    bool shapeTransfer(ShapeTransfer& out);
 
     // Diagnostics.
     std::string describe() const;
@@ -196,7 +210,17 @@ private:
     int latestOutput_ = -1;          // -1: none usable
     uint64_t latestGen_ = 0, gen_ = 1;
     uint32_t launchOutput_ = 0;      // output the pending run() writes
-    uint64_t outputDone_[2] = {};    // done value of the run that last wrote each output
+    static constexpr uint32_t kVisStride = 1024;   // visibility readback bytes per output slot (+ outline profile)
+    FaceSwapShapeReference shapeRef_;
+    FaceSwapShapeRatios shapeRatios_;
+    uint64_t shapeSeenDone_ = 0;
+    std::atomic<bool> shapeFrozen_{false};      // read by the launch thread (mode 4 stops)
+    bool shapeLogged_ = false;
+    int shapeRejects_ = 0;   // diagnostics: first rejected reference samples
+    std::atomic<bool> idFailed_{false};   // the launch thread's identity request failed (no results)
+    uint64_t outputDone_[2] = {};
+    uint64_t outputGen_[2] = {};     // lock generation of the run that last wrote each output
+    int newestReadableOutput(uint64_t after, bool currentGeneration) const;    // done value of the run that last wrote each output
     bool launchPending_ = false, launchAsync_ = true;
     bool faceReady_ = false;
     uint32_t lastLockedId_ = 0;

@@ -267,6 +267,18 @@ static void testSettingsRoundTrip() {
     BeautySettings legacy;
     CHECK(readBeauty(backPlain, legacy, false));
     CHECK(!legacy.swap && near(legacy.swapMatch, 0.45f));
+    // v36 adds the head-shape gain after the swap fields; a v35 block keeps the default.
+    in.swapShape = 0.6f;
+    std::ostringstream shaped;
+    writeBeauty(shaped, in, true, true);
+    std::istringstream backShaped(shaped.str());
+    BeautySettings withShape;
+    CHECK(readBeauty(backShaped, withShape, true, true) && withShape == in);
+    std::ostringstream v35;
+    writeBeauty(v35, in, true, false);
+    std::istringstream backV35(v35.str());
+    BeautySettings noShape;
+    CHECK(readBeauty(backV35, noShape, true, false) && noShape.swapShape == BeautySettings::kDefaultSwapShape);
     // Detection pack name round-trips; an invalid name fails validation.
     BeautyDetection detection;
     detection.setSwapPackName("lucia-default");
@@ -322,6 +334,72 @@ static void testLooks() {
     CHECK(loaded.load(dir / "missing.bin", error));            // nothing learned yet is fine
 }
 
+
+// Head-shape transfer: outline profiles of synthetic faces (ellipses in the
+// template) and the donor / target ratios.
+static void testShape() {
+    const float cx = 0.5f, mouthY = 0.72f;
+    const auto ellipse = [](float halfW, float top, float chin) {
+        return [=](int x, int y) {
+            const float u = (float(x) + 0.5f) / 512.0f - 0.5f, v = (float(y) + 0.5f) / 512.0f;
+            const float centre = 0.5f * (top + chin), ry = 0.5f * (chin - top);
+            const float d = (u * u) / (halfW * halfW) + (v - centre) * (v - centre) / (ry * ry);
+            return d <= 1.0f;
+        };
+    };
+    const auto target = faceSwapShapeProfile(ellipse(0.32f, 0.20f, 0.95f), 512, cx, mouthY);
+    const auto donor = faceSwapShapeProfile(ellipse(0.26f, 0.20f, 0.90f), 512, cx, mouthY);
+    int rows = 0;
+    for (auto v : target.valid) rows += v;
+    CHECK(rows > 40);
+    // Row through the ellipse centre: the full width.
+    const int mid = int((0.575f - kShapeY0) / (kShapeY1 - kShapeY0) * kShapeRows);
+    CHECK(target.valid[size_t(mid)] && std::fabs((target.right[size_t(mid)] - target.left[size_t(mid)]) - 0.64f) < 0.02f);
+    CHECK(std::fabs(target.chin - 0.95f) < 0.01f && std::fabs(donor.chin - 0.90f) < 0.01f);
+    CHECK(faceSwapShapeFrontal(target, cx));
+    // An off-centre face is not frontal (no reference sample).
+    const auto shifted = faceSwapShapeProfile([&](int x, int y) { return ellipse(0.32f, 0.20f, 0.95f)(x - 40, y); }, 512, cx, mouthY);
+    CHECK(!faceSwapShapeFrontal(shifted, cx));
+    FaceSwapShapeReference ref;
+    CHECK(!faceSwapShapeRatios(donor, ref, mouthY).valid);   // no reference yet
+    for (int i = 0; i < 6; ++i) CHECK(ref.add(target));
+    CHECK(ref.ready());
+    // A narrower donor face of the same outline: the ratios carry the outline
+    // relative to the cheekbones, so the rows stay ~1; the same chin length on
+    // a narrower face reads as a longer chin (0.26 vs 0.32: 1.23, clamped).
+    const auto ratios = faceSwapShapeRatios(faceSwapShapeProfile(ellipse(0.26f, 0.20f, 0.95f), 512, cx, mouthY), ref, mouthY);
+    CHECK(ratios.valid);
+    for (int b = 2; b < 14; ++b) CHECK(std::fabs(ratios.width[size_t(b)] - 1.0f) < 0.04f);
+    CHECK(std::fabs(ratios.chin - 1.20f) < 1e-4f);
+    // Every bin stays in [0.70, 1.03], also for a differently shaped donor.
+    const auto other = faceSwapShapeRatios(donor, ref, mouthY);
+    CHECK(other.valid);
+    for (float w : other.width) CHECK(w >= 0.70f && w <= 1.03f);
+    // A tapered donor jaw (same cheeks, lower half 0.24 wide instead of
+    // 0.32): the jaw rows narrow to ~0.75, the cheek rows stay.
+    const auto vJaw = [&](int x, int y) {
+        const float v = (float(y) + 0.5f) / 512.0f;
+        return v <= 0.575f ? ellipse(0.32f, 0.20f, 0.95f)(x, y) : ellipse(0.24f, 0.20f, 0.95f)(x, y);
+    };
+    const auto tapered = faceSwapShapeRatios(faceSwapShapeProfile(vJaw, 512, cx, mouthY), ref, mouthY);
+    CHECK(tapered.valid);
+    CHECK(std::fabs(tapered.width[4] - 1.0f) < 0.05f);    // y ~0.49: cheeks
+    CHECK(std::fabs(tapered.width[11] - 0.75f) < 0.05f);  // y ~0.80: jaw
+    CHECK(std::fabs(tapered.chin - 1.0f) < 0.03f);
+    // A longer donor chin (relative to its cheeks) lengthens the target's.
+    const auto longChin = faceSwapShapeRatios(faceSwapShapeProfile(ellipse(0.30f, 0.20f, 0.98f), 512, cx, mouthY), ref, mouthY);
+    CHECK(longChin.valid && longChin.chin > 1.05f);
+    // Same face both sides: no change.
+    const auto same = faceSwapShapeRatios(target, ref, mouthY);
+    for (float w : same.width) CHECK(std::fabs(w - 1.0f) < 0.01f);
+    CHECK(std::fabs(same.chin - 1.0f) < 0.01f);
+    // The reference freezes after kMaxSamples.
+    while (ref.add(target)) {}
+    CHECK(ref.samples == FaceSwapShapeReference::kMaxSamples);
+    ref.clear();
+    CHECK(!ref.ready());
+}
+
 static void testIdentityStep() {
     // References: the pack knows person 0 (one look).
     const auto pack = [](const FaceSwapEmbedding& e) { return e[0] > 0 ? e[0] : 0.0f; };
@@ -355,12 +433,15 @@ static void testIdentityStep() {
         CHECK(!s.handoff);
     }
     // The tracker hands the id to someone else (an NPC walks through): the
-    // embedding jumps and matches nothing -> handoff on the second result.
+    // embedding jumps and matches nothing. Visible share unknown (no occlusion
+    // models): it takes a third result, since an unseen mask looks the same.
     FaceSwapIdentityTrack handed = lk;
     s = faceSwapIdentityStep(handed, identity(7), pack, 0.0f, -1.0f, threshold, -1.0f, 4000.0, 2000.0);
     CHECK(!s.handoff);
     s = faceSwapIdentityStep(handed, identity(7, 8, 0.1f), pack, 0.0f, -1.0f, threshold, -1.0f, 4250.0, 2250.0);
-    CHECK(s.handoff);    // the break, confirmed by a second result matching nothing
+    CHECK(!s.handoff);
+    s = faceSwapIdentityStep(handed, identity(7, 8, 0.12f), pack, 0.0f, -1.0f, threshold, -1.0f, 4500.0, 2500.0);
+    CHECK(s.handoff);    // the break, confirmed twice by results matching nothing
     CHECK(handed.bestPack <= 0.01f && handed.effective < threshold);   // the old face's evidence is dropped
     // Same NPC seen uncovered (visible share known): the same two results.
     FaceSwapIdentityTrack handed2 = lk;
@@ -395,6 +476,7 @@ int main() {
     testSettingsRoundTrip();
     testLooks();
     testIdentityStep();
+    testShape();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

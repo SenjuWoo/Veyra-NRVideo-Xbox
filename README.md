@@ -32,7 +32,9 @@ The swap replaces only the character you enroll; every other face stays untouche
 2. In the Beauty layer, build a pack: a target folder with screenshots of the character to replace, a source folder with photos of the replacement face, and a pack name.
 3. Pick the pack (this turns the swap on) and adjust the identity match if the character does not lock. The status line shows the live identity score.
 
-While the character stays locked through a look change, the swap learns that look and saves it with the pack as `learned-looks.bin`. Delete that file to forget the learned looks, or set the environment variable `VEYRA_FACE_SWAP_LEARN=0` to turn learning off. In the live preview the swap network runs on its own GPU queue and never holds up a frame; exports and stills render the swap in the same frame.
+While the character stays locked through a look change, the swap learns that look and saves it with the pack as `learned-looks.bin`. Delete that file to forget the learned looks, or set the environment variable `VEYRA_FACE_SWAP_LEARN=0` to turn learning off (stored looks are then ignored too).
+
+The swap also carries the replacement face's head shape: its jaw, chin and cheek outline replace the character's, measured by the face parser (`bisenet_resnet_34.onnx`) and scaled to the character's face, so a heavier or thinner character keeps the new proportions. The **Head shape** slider sets how strongly (0 off, 100% the measured outline, default 115%, up to 200%); lower it if a donor face looks too warped, raise it if the character's jaw still shows through. The environment variable `VEYRA_FACE_SWAP_SHAPE` (0 to 2) overrides the slider on every layer. In the live preview the swap network runs on its own GPU queue and never holds up a frame; exports and stills render the swap in the same frame.
 
 ## Get started
 

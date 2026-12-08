@@ -1044,6 +1044,10 @@ public:
     uint32_t beautySwapHandoffs() const { return swapHandoffs_; }
     uint64_t beautySwapIdentityResults() const { return swapIdentityResults_; }
     bool beautySwapIdentityGpu() const { return swapEngine_.identityReady(); }
+    // Head-shape transfer: strength (default VEYRA_FACE_SWAP_SHAPE or 1; tests set it)
+    // and whether the last frame's paste warped the outline.
+    void setBeautySwapShapeStrength(float strength) { swapShapeStrength_ = std::clamp(strength, 0.0f, 2.0f); }
+    bool beautySwapShapeActive() const { return swapShapeActive_; }
     bool beautySwapReady() const { return swapPackOk_ && swapEngine_.ready(); }
     // The swap engine blended a face into the last frame / its model and timing.
     bool beautySwapApplied() const { return swapEngineOn_; }
@@ -1469,6 +1473,9 @@ private:
     bool ensureSwapPack();
     void updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs, uint32_t slot);
     void applySwapTarget(BeautyPass& pass);
+    float swapShapeStrength_ = -1.0f;   // test override of the head-shape gain (< 0: none)
+    float swapShapeEnv_ = -2.0f;        // VEYRA_FACE_SWAP_SHAPE (-2 unread, -1 unset)
+    bool swapShapeActive_ = false;
     ID3D12Resource* beautyOriginalSource_=nullptr;
     bool beautyNodesActive_=false,beautyOriginalValid_=false,beautyDetectFailureLogged_=false;
     std::wstring beautyNotice_;

@@ -34,6 +34,10 @@ constexpr int kHdrProtectionSessionVersion = 29;
 // BeautyDetection swapPack).
 constexpr int kFaceSwapPresetVersion = 35;
 constexpr int kFaceSwapSessionVersion = 30;
+// v36 and session v31 add the head-shape gain (BeautySettings::swapShape);
+// written only when a node moves it off its default, so other files stay v35.
+constexpr int kHeadShapePresetVersion = 36;
+constexpr int kHeadShapeSessionVersion = 31;
 
 bool hasHdrProtection(const EffectChain& chain) {
     return std::any_of(chain.nodes.begin(), chain.nodes.begin() + chain.nodeCount, [](const auto& node) {
@@ -56,6 +60,16 @@ bool hasFaceSwap(const EffectChain& chain) {
 
 bool configurationHasFaceSwap(const ChainConfiguration& config) {
     return hasFaceSwap(config.chain) || (config.editor && hasFaceSwap(config.editor->nodes));
+}
+
+bool hasHeadShape(const EffectChain& chain) {
+    return std::any_of(chain.nodes.begin(), chain.nodes.begin() + chain.nodeCount, [](const auto& node) {
+        return node.type == EffectType::Beauty && node.beauty.swapShape != BeautySettings::kDefaultSwapShape;
+    });
+}
+
+bool configurationHasHeadShape(const ChainConfiguration& config) {
+    return hasHeadShape(config.chain) || (config.editor && hasHeadShape(config.editor->nodes));
 }
 
 bool hasNrLayerEditing(const EffectChain& chain) {
@@ -232,6 +246,10 @@ static std::filesystem::path faceSwapSidecar(const std::filesystem::path& base) 
     return std::filesystem::path(base).concat(L".face-swap");
 }
 
+static std::filesystem::path headShapeSidecar(const std::filesystem::path& base) {
+    return std::filesystem::path(base).concat(L".head-shape");
+}
+
 static std::filesystem::path hdrProtectionSidecar(const std::filesystem::path& base) {
     return std::filesystem::path(base).concat(L".hdr-highlight-protection");
 }
@@ -359,6 +377,7 @@ bool PresetLibrary::load() {
     if(const auto fsrSrVer=fsrSrVerSidecar(base_);std::filesystem::exists(fsrSrVer))path_=fsrSrVer;
     if(const auto hdr=hdrProtectionSidecar(base_);std::filesystem::exists(hdr))path_=hdr;
     if(const auto faceSwap=faceSwapSidecar(base_);std::filesystem::exists(faceSwap))path_=faceSwap;
+    if(const auto headShape=headShapeSidecar(base_);std::filesystem::exists(headShape))path_=headShape;
     if(const auto compact=compactSidecar(base_);std::filesystem::exists(compact))path_=compact;
     if (!std::filesystem::exists(path_)) return true;
     std::error_code ec;
@@ -456,11 +475,13 @@ bool PresetLibrary::save() {
     const auto fsrSrVerPath = fsrSrVerSidecar(base_);
     const bool compactFile=path_==compactSidecar(base_);
     const bool hdrSidecar=path_==hdrProtectionSidecar(base_);
-    const bool faceSwapSidecarActive=path_==faceSwapSidecar(base_);
+    const bool headShapeSidecarActive=path_==headShapeSidecar(base_);
+    const bool faceSwapSidecarActive=headShapeSidecarActive||path_==faceSwapSidecar(base_);
     const bool fsrSrVerSidecarActive=faceSwapSidecarActive||hdrSidecar||path_==fsrSrVerPath;
     const bool amdVfgSidecar=fsrSrVerSidecarActive||path_==amdVfgPath_;
     const bool nrEditingSidecar=amdVfgSidecar||path_==nrEditingPath_;
     const bool smartSidecar=nrEditingSidecar||path_==smartSrPath_;
+    const bool upgradeHeadShape=!compactFile&&!headShapeSidecarActive&&data.starts_with("VEYRA_PRESET_LIBRARY 36\n");
     const bool upgradeFaceSwap=!compactFile&&!faceSwapSidecarActive&&data.starts_with("VEYRA_PRESET_LIBRARY 35\n");
     const bool upgradeHdr=!compactFile&&!hdrSidecar&&!faceSwapSidecarActive&&data.starts_with("VEYRA_PRESET_LIBRARY 34\n");
     const bool upgradeFsrSrVer=!compactFile&&!fsrSrVerSidecarActive&&data.starts_with("VEYRA_PRESET_LIBRARY 33\n");
@@ -475,7 +496,7 @@ bool PresetLibrary::save() {
     const bool upgradeDenoise=!compactFile&&!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 26\n");
     const bool separate=srSidecar||denoiseSidecar||path_.wstring().ends_with(L".fg-options");
     const bool upgrade=!compactFile&&!separate&&data.starts_with("VEYRA_PRESET_LIBRARY 25\n");
-    if(!compactFile&&!separate&&!upgradeFaceSwap&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
+    if(!compactFile&&!separate&&!upgradeHeadShape&&!upgradeFaceSwap&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
        !path_.wstring().ends_with(L".half-rate-variants")){
     if(data.starts_with("VEYRA_PRESET_LIBRARY 22")&&!path_.wstring().ends_with(L".auto-fg"))path_=std::filesystem::path(path_).concat(L".auto-fg");
     if(data.starts_with("VEYRA_PRESET_LIBRARY 21")&&!path_.wstring().ends_with(L".output-controls"))path_=std::filesystem::path(path_).concat(L".output-controls");
@@ -526,7 +547,8 @@ bool PresetLibrary::save() {
     }
     auto destination=path_;
     if(!compactFile){
-        if(upgradeFaceSwap)destination=faceSwapSidecar(base_);
+        if(upgradeHeadShape)destination=headShapeSidecar(base_);
+        else if(upgradeFaceSwap)destination=faceSwapSidecar(base_);
         else if(upgradeHdr)destination=hdrProtectionSidecar(base_);
         else if(upgradeFsrSrVer)destination=fsrSrVerPath;
         else if(upgradeAmdVfg)destination=amdVfgPath_;
@@ -975,7 +997,8 @@ bool PresetLibrary::importLegacy(const std::vector<PresetEntry>& incoming) {
 std::string PresetLibrary::serialize() const {
     const auto fsrSrVerPath = fsrSrVerSidecar(base_);
     const bool hasNrSidecar=path_==legacyNrStackPath_||path_==nrEditingPath_;
-    const int minimumVersion = path_ == faceSwapSidecar(base_) ? kFaceSwapPresetVersion
+    const int minimumVersion = path_ == headShapeSidecar(base_) ? kHeadShapePresetVersion
+        : path_ == faceSwapSidecar(base_) ? kFaceSwapPresetVersion
         : path_ == hdrProtectionSidecar(base_) ? kHdrProtectionPresetVersion
         : path_ == fsrSrVerPath ? kFsrSrVersionPresetVersion
         : path_ == amdVfgPath_ ? kAmdVfgPresetVersion
@@ -1129,7 +1152,10 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
     const bool faceSwap=std::any_of(entries_.begin(),entries_.end(),[](const auto& entry){
         return hasFaceSwap(entry.chain)||(entry.nodeConfiguration&&configurationHasFaceSwap(*entry.nodeConfiguration));
     });
-    const int version=std::max(minimumVersion, faceSwap?kFaceSwapPresetVersion:hdrProtection?kHdrProtectionPresetVersion:fsrSrVer?kFsrSrVersionPresetVersion:amdVfg?kAmdVfgPresetVersion:nrEditing?kNrEditingPresetVersion:smart?29:rcas?28:xessSr?27:denoise?26:(individualModes||originalHalfRate||rife)?25:outputControls?21:dlaa?20:anySr?19:videoAi?18:dual?17:srStage?16:beauty?15:effects?14:nrModel?13:dlss?12:tuning?11:flow?10:correctionExtended?9:correction?8:vfg?7:rendering?6:globals?5:editor?4:layerSizes?3:multi?2:1);
+    const bool headShape=std::any_of(entries_.begin(),entries_.end(),[](const auto& entry){
+        return hasHeadShape(entry.chain)||(entry.nodeConfiguration&&configurationHasHeadShape(*entry.nodeConfiguration));
+    });
+    const int version=std::max(minimumVersion, headShape?kHeadShapePresetVersion:faceSwap?kFaceSwapPresetVersion:hdrProtection?kHdrProtectionPresetVersion:fsrSrVer?kFsrSrVersionPresetVersion:amdVfg?kAmdVfgPresetVersion:nrEditing?kNrEditingPresetVersion:smart?29:rcas?28:xessSr?27:denoise?26:(individualModes||originalHalfRate||rife)?25:outputControls?21:dlaa?20:anySr?19:videoAi?18:dual?17:srStage?16:beauty?15:effects?14:nrModel?13:dlss?12:tuning?11:flow?10:correctionExtended?9:correction?8:vfg?7:rendering?6:globals?5:editor?4:layerSizes?3:multi?2:1);
     o << "VEYRA_PRESET_LIBRARY " << version << '\n' << std::quoted(utf8(defaultName_)) << ' ' << entries_.size() << '\n';
     for (const auto& e : entries_) {
         o << std::quoted(utf8(e.name)) << ' ' << std::quoted(utf8(e.note)) << ' '
@@ -1175,7 +1201,7 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
             if (version>=26 && n.type == EffectType::VideoDenoise)
                 o << n.videoDenoise.luma << ' ' << n.videoDenoise.chroma << ' ';
             if (version>=15 && n.type == EffectType::Beauty) {
-                writeBeauty(o, n.beauty, version>=kFaceSwapPresetVersion);
+                writeBeauty(o, n.beauty, version>=kFaceSwapPresetVersion, version>=kHeadShapePresetVersion);
                 o << ' ';
             }
         }
@@ -1219,7 +1245,7 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
     size_t count = 0;
     // v23 adds region modes and the standalone v24 adds cadence value 6.
     // v25 combines both layouts and adds RIFE as a provider.
-    const int allowedVersion=maxVersion>0?std::min(maxVersion,kFaceSwapPresetVersion):kFaceSwapPresetVersion;
+    const int allowedVersion=maxVersion>0?std::min(maxVersion,kHeadShapePresetVersion):kHeadShapePresetVersion;
     if (!(in >> magic >> version) || magic != "VEYRA_PRESET_LIBRARY" || version < 1 || version > allowedVersion) {
         error = L"预设库格式或版本不支持"; return false;
     }
@@ -1334,7 +1360,7 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
                 (!(in >> node.videoDenoise.luma >> node.videoDenoise.chroma) || !node.videoDenoise.valid())) {
                 error = L"预设库视频降噪参数损坏"; return false;
             }
-            if (version >= 15 && node.type == EffectType::Beauty && !readBeauty(in, node.beauty, version>=kFaceSwapPresetVersion)) {
+            if (version >= 15 && node.type == EffectType::Beauty && !readBeauty(in, node.beauty, version>=kFaceSwapPresetVersion, version>=kHeadShapePresetVersion)) {
                 error = L"预设库节点美颜参数损坏"; return false;
             }
         }
@@ -1411,7 +1437,7 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
     return true;
 }
 
-std::string ChainSessionStore::encode(const ChainSession& session, bool forceNrEditing, bool forceHdrProtection, bool forceFaceSwap) {
+std::string ChainSessionStore::encode(const ChainSession& session, bool forceNrEditing, bool forceHdrProtection, bool forceFaceSwap, bool forceHeadShape) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     const auto& editor = session.configurations[1].editor;
@@ -1483,7 +1509,8 @@ std::string ChainSessionStore::encode(const ChainSession& session, bool forceNrE
     const bool nrEditing=forceNrEditing||std::any_of(session.configurations.begin(),session.configurations.end(),hasNrEditing);
     const bool hdrProtection=forceHdrProtection||std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasHdrProtection);
     const bool faceSwap=forceFaceSwap||std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasFaceSwap);
-    const int version = faceSwap?kFaceSwapSessionVersion:hdrProtection?kHdrProtectionSessionVersion:fsrSrVer?kFsrSrVersionSessionVersion:amdVfg?kAmdVfgSessionVersion:nrEditing?kNrEditingSessionVersion:smart?24:rcas?23:xessSr?22:denoise?21:(individualModes||session.originalHalfRate||rife)?20:outputControls?16:dlaa?15:anySr?14:videoAi?13:dual?12:srStage?11:beauty?10:effects?9:nrModel?8:dlss?7:tuning?6:vfg?5:rendering?4:editor ? (editor->globals ? 3 : 2) : 1;
+    const bool headShape=forceHeadShape||std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasHeadShape);
+    const int version = headShape?kHeadShapeSessionVersion:faceSwap?kFaceSwapSessionVersion:hdrProtection?kHdrProtectionSessionVersion:fsrSrVer?kFsrSrVersionSessionVersion:amdVfg?kAmdVfgSessionVersion:nrEditing?kNrEditingSessionVersion:smart?24:rcas?23:xessSr?22:denoise?21:(individualModes||session.originalHalfRate||rife)?20:outputControls?16:dlaa?15:anySr?14:videoAi?13:dual?12:srStage?11:beauty?10:effects?9:nrModel?8:dlss?7:tuning?6:vfg?5:rendering?4:editor ? (editor->globals ? 3 : 2) : 1;
     out << "VEYRA_CHAIN_SESSION " << version << '\n' << int(session.active) << ' ' << session.initialized[0] << ' ' << session.initialized[1];
     if(version>=4)out<<' '<<bool(editor);
     if(version>=20)out<<' '<<session.originalHalfRate;
@@ -1539,14 +1566,14 @@ bool ChainSessionStore::decode(const std::string& data, ChainSession& session, b
     std::istringstream in(data); in.imbue(std::locale::classic());
     std::string magic, body; int version = 0, active = 0, list = 0, node = 0;
     if (!(in >> magic >> version >> active >> list >> node) || magic != "VEYRA_CHAIN_SESSION" ||
-        (version < 1 || version > kFaceSwapSessionVersion) || active < 0 || active > 1 || list != 1 || node < 0 || node > 1) return false;
+        (version < 1 || version > kHeadShapeSessionVersion) || active < 0 || active > 1 || list != 1 || node < 0 || node > 1) return false;
     int hasEditor=version>=2?1:0;
     if(version>=4&&(!(in>>hasEditor)||hasEditor<0||hasEditor>1))return false;
     ChainSession parsed; parsed.active = ChainMode(active); parsed.initialized = {true, node != 0};
     int original=version==19;
     if(version>=20&&(!(in>>original)||original<0||original>1))return false;
     parsed.originalHalfRate=original!=0;
-    const int presetVersion=version>=kFaceSwapSessionVersion?kFaceSwapPresetVersion:version>=kHdrProtectionSessionVersion?kHdrProtectionPresetVersion:version>=kFsrSrVersionSessionVersion?kFsrSrVersionPresetVersion:version>=kAmdVfgSessionVersion?kAmdVfgPresetVersion:version>=kNrEditingSessionVersion?kNrEditingPresetVersion:version==25?30:version>=24?29:version>=23?28:version>=22?27:version>=21?26:version>=20?25:version==18?23:version>=17?22:
+    const int presetVersion=version>=kHeadShapeSessionVersion?kHeadShapePresetVersion:version>=kFaceSwapSessionVersion?kFaceSwapPresetVersion:version>=kHdrProtectionSessionVersion?kHdrProtectionPresetVersion:version>=kFsrSrVersionSessionVersion?kFsrSrVersionPresetVersion:version>=kAmdVfgSessionVersion?kAmdVfgPresetVersion:version>=kNrEditingSessionVersion?kNrEditingPresetVersion:version==25?30:version>=24?29:version>=23?28:version>=22?27:version>=21?26:version>=20?25:version==18?23:version>=17?22:
         version>=16?21:version>=15?20:version>=13?18:version>=10?15:version>=9?14:version>=8?13:11;
     for (auto& c : parsed.configurations) {
         int target, backend, flow, optical, half, policy;
@@ -1716,6 +1743,7 @@ bool ChainSessionStore::load(ChainSession& session) {
     if(const auto fsrSrVer=fsrSrVerSidecar(base_);std::filesystem::exists(fsrSrVer,ec))path_=fsrSrVer;
     if(const auto hdr=hdrProtectionSidecar(base_);std::filesystem::exists(hdr,ec))path_=hdr;
     if(const auto faceSwap=faceSwapSidecar(base_);std::filesystem::exists(faceSwap,ec))path_=faceSwap;
+    if(const auto headShape=headShapeSidecar(base_);std::filesystem::exists(headShape,ec))path_=headShape;
     if(const auto compact=compactSidecar(base_);std::filesystem::exists(compact,ec))path_=compact;
     const bool exists = std::filesystem::exists(path_, ec);
     if (!exists && !ec) return true;
@@ -1740,17 +1768,19 @@ bool ChainSessionStore::save(const ChainSession& session) {
     if (!session.valid()) { error_ = L"模式会话包含无效链或参数，未保存"; return false; }
     const auto fsrSrVerPath = fsrSrVerSidecar(base_);
     const auto data = encode(session,path_==legacyNrStackPath_||path_==nrEditingPath_||path_==amdVfgPath_||path_==fsrSrVerPath,
-        path_==hdrProtectionSidecar(base_), path_==faceSwapSidecar(base_));
+        path_==hdrProtectionSidecar(base_), path_==faceSwapSidecar(base_), path_==headShapeSidecar(base_));
     ChainSession checked;
     if (!decode(data, checked)) { error_ = L"模式会话编码校验失败，未保存"; return false; }
     // Once in the compact file, stay there: no further tags or upgrade copies.
     const bool compactFile=path_==compactSidecar(base_);
     const bool hdrSidecar=path_==hdrProtectionSidecar(base_);
-    const bool faceSwapSidecarActive=path_==faceSwapSidecar(base_);
+    const bool headShapeSidecarActive=path_==headShapeSidecar(base_);
+    const bool faceSwapSidecarActive=headShapeSidecarActive||path_==faceSwapSidecar(base_);
     const bool fsrSrVerSidecarActive=faceSwapSidecarActive||hdrSidecar||path_==fsrSrVerPath;
     const bool amdVfgSidecar=fsrSrVerSidecarActive||path_==amdVfgPath_;
     const bool nrEditingSidecar=amdVfgSidecar||path_==nrEditingPath_;
     const bool smartSidecar=nrEditingSidecar||path_==smartSrPath_;
+    const bool upgradeHeadShape=!compactFile&&!headShapeSidecarActive&&data.starts_with("VEYRA_CHAIN_SESSION 31\n");
     const bool upgradeFaceSwap=!compactFile&&!faceSwapSidecarActive&&data.starts_with("VEYRA_CHAIN_SESSION 30\n");
     const bool upgradeHdr=!compactFile&&!hdrSidecar&&!faceSwapSidecarActive&&data.starts_with("VEYRA_CHAIN_SESSION 29\n");
     const bool upgradeFsrSrVer=!compactFile&&!fsrSrVerSidecarActive&&data.starts_with("VEYRA_CHAIN_SESSION 28\n");
@@ -1765,7 +1795,7 @@ bool ChainSessionStore::save(const ChainSession& session) {
     const bool upgradeDenoise=!compactFile&&!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 21\n");
     const bool separate=srSidecar||denoiseSidecar||path_.wstring().ends_with(L".fg-options");
     const bool upgrade=!compactFile&&!separate&&data.starts_with("VEYRA_CHAIN_SESSION 20\n");
-    if(!compactFile&&!separate&&!upgradeFaceSwap&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
+    if(!compactFile&&!separate&&!upgradeHeadShape&&!upgradeFaceSwap&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
        !path_.wstring().ends_with(L".half-rate-variants")){
     // v17 (「自动」倍率标记) gets its own file like library v22, so a v16 build
     // never finds a version it cannot read in its .output-controls session.
@@ -1820,7 +1850,8 @@ bool ChainSessionStore::save(const ChainSession& session) {
 
     auto destination=path_;
     if(!compactFile){
-        if(upgradeFaceSwap)destination=faceSwapSidecar(base_);
+        if(upgradeHeadShape)destination=headShapeSidecar(base_);
+        else if(upgradeFaceSwap)destination=faceSwapSidecar(base_);
         else if(upgradeHdr)destination=hdrProtectionSidecar(base_);
         else if(upgradeFsrSrVer)destination=fsrSrVerPath;
         else if(upgradeAmdVfg)destination=amdVfgPath_;

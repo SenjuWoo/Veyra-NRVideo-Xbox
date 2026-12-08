@@ -482,7 +482,7 @@ namespace {
 // fusion, then gives the model up (the paste works without it).
 bool loadMaskModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* queue, const std::filesystem::path& path,
                    const std::vector<std::vector<float>>& probes, bool parser, bool selfCheck, FaceSwapEngine::MaskModels::Model& model,
-                   std::string& notes) {
+                   std::string& notes, std::vector<float>* firstReference = nullptr) {
     const auto& rt = ort::runtime();
     std::string error;
     model.label = runtime::pathUtf8(path.filename());
@@ -519,6 +519,7 @@ bool loadMaskModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* qu
     }
     rt.api->ReleaseSession(cpu);
     if (reference.size() != probes.size() || reference.empty()) { notes += std::format(", {} CPU run failed ({})", model.label, error); return false; }
+    if (firstReference) *firstReference = reference[0];
     const size_t outCount = reference[0].size();
     if (parser) {
         model.outShape = {1, int64_t(outCount / size_t(side * side)), side, side};
@@ -729,6 +730,7 @@ struct FaceSwapEngine::Prepared {
 #endif
     std::shared_ptr<MaskModels> masks;   // occluder / parser (optional)
     std::shared_ptr<IdentityModel> identity;   // gate recognizer on DirectML (optional)
+    std::shared_ptr<FaceSwapShapeProfile> donorShape;   // donor outline in the swap template (parser, CPU)
     std::string notes;
     std::string error;
     ~Prepared() {
@@ -769,8 +771,10 @@ struct FaceSwapEngine::Instance {
     uint64_t maskUse[2] = {};   // done value of the last job that recorded slot o's lists
     // Visible inner-face share per output slot (written by the mask resolve,
     // copied here on the network queue; persistently mapped).
-    ComPtr<ID3D12Resource> visReadback;
+    ComPtr<ID3D12Resource> visReadback;   // per output slot (kVisStride bytes): visibility, then the outline profile
     const float* visMapped = nullptr;
+    std::shared_ptr<FaceSwapShapeProfile> donorShape;   // head-shape transfer (null: no parser / no donor outline)
+    float shapeCx = 0.5f, shapeMouthY = 0.7f, shapeEyeY = 0.45f;   // template uv of the centre column, mouth and eye rows
     // Gate recognizer: crops written on the graph queue, embeddings copied to
     // the readback on the network queue (one request at a time).
     std::shared_ptr<IdentityModel> identity;
@@ -838,6 +842,12 @@ void FaceSwapEngine::shutdown() {
         if (event && SUCCEEDED(idDoneFence_->SetEventOnCompletion(idDoneValue_, event))) WaitForSingleObject(event, 5000);
         if (event) CloseHandle(event);
     }
+    shapeRef_.clear();
+    shapeRatios_ = {};
+    shapeSeenDone_ = 0;
+    shapeFrozen_ = false;
+    shapeLogged_ = false;
+    shapeRejects_ = 0;
     idInstance_.reset();
     idTracks_.clear();
     idRecorded_ = idInflight_ = false;
@@ -858,7 +868,13 @@ void FaceSwapEngine::shutdown() {
     for (auto& a : netAllocators_) a.Reset();
     netQueries_.Reset(); netQueryReadback_.Reset();
     launchFence_.Reset(); doneFence_.Reset(); delayFence_.Reset(); idDoneFence_.Reset();
+    // The fences are recreated at 0: every value compared with them restarts too,
+    // or the next shutdown waits out the timeout on a value never signalled.
     idDoneValue_ = idInflightDone_ = 0;
+    launchValue_ = doneValue_ = delayValue_ = inflightDone_ = 0;
+    outputDone_[0] = outputDone_[1] = 0;
+    outputGen_[0] = outputGen_[1] = 0;
+    idFailed_ = false;
     netQueue_.Reset();
     inflight_ = launchPending_ = faceReady_ = false;
     timedDone_ = 0;
@@ -933,7 +949,7 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     // Occlusion masks (network queue): optional, the swap runs without them.
     masksEnabled_ = faceSwapEnv("VEYRA_SWAP_OCCLUSION") != "0";
     if (masksEnabled_ && (!netQueue_ || !maskPrep_.loadShader("BeautySwapMaskPrep.dxil", cs) || !maskPrep_.create(device, cs, 3, 1, 2, 12) ||
-                          !maskResolve_.loadShader("BeautySwapMaskResolve.dxil", cs) || !maskResolve_.create(device, cs, 6, 1, 5, 12))) {
+                          !maskResolve_.loadShader("BeautySwapMaskResolve.dxil", cs) || !maskResolve_.create(device, cs, 6, 1, 5, 16))) {
         log::warn("beauty-swap", netQueue_ ? "occlusion mask shaders failed to load; box mask only" : "occlusion masks need the network queue; box mask only");
         masksEnabled_ = false;
         maskPrep_ = {}; maskResolve_ = {};
@@ -1336,8 +1352,29 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
                     parserProbes.push_back(std::move(nchw));
                 }
                 if (!occPath.empty()) loadMaskModel(prepared->dmlDevice.Get(), device, queue, occPath, occProbes, false, selfCheck_, masks->occluder, masks->notes);
-                if (!parserPath.empty() && loadMaskModel(prepared->dmlDevice.Get(), device, queue, parserPath, parserProbes, true, selfCheck_, masks->parser, masks->notes))
+                std::vector<float> donorLogits;
+                if (!parserPath.empty() && loadMaskModel(prepared->dmlDevice.Get(), device, queue, parserPath, parserProbes, true, selfCheck_, masks->parser,
+                                                         masks->notes, &donorLogits)) {
                     masks->parserClasses = uint32_t(masks->parser.outShape[1]);
+                    // The donor's outline for the head-shape transfer: probe 0 is
+                    // the frontal donor crop in the swap template.
+                    const size_t side = 512, parserPlane = side * side, classes = masks->parserClasses;
+                    if (donorLogits.size() == parserPlane * classes) {
+                        const auto tpl = templateUv(contract->alignment);
+                        const auto isFace = [&](int x, int y) {
+                            const size_t i = size_t(y) * side + size_t(x);
+                            size_t best = 0;
+                            for (size_t c = 1; c < classes; ++c) if (donorLogits[c * parserPlane + i] > donorLogits[best * parserPlane + i]) best = c;
+                            return best == 1 || best == 2 || best == 3 || best == 4 || best == 5 || (best >= 10 && best <= 13);
+                        };
+                        auto shape = std::make_shared<FaceSwapShapeProfile>(
+                            faceSwapShapeProfile(isFace, int(side), 0.5f * (tpl[6] + tpl[8]), 0.5f * (tpl[7] + tpl[9])));
+                        int rows = 0;
+                        for (auto v : shape->valid) rows += v;
+                        if (rows >= kShapeRows / 4) prepared->donorShape = std::move(shape);
+                        masks->notes += std::format(", donor outline {} rows chin {:.3f}", rows, prepared->donorShape ? prepared->donorShape->chin : -1.0f);
+                    }
+                }
             } else if (occPath.empty() && parserPath.empty()) {
                 masks->notes = ", no occlusion models (xseg / bisenet) in the model folders: box mask only";
             }
@@ -1413,6 +1450,9 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     inst->label = inst->contract.label;
     inst->tpl = templateUv(inst->contract.alignment);
     inst->ellipse = statsEllipse(inst->contract.alignment);
+    inst->shapeCx = 0.5f * (inst->tpl[6] + inst->tpl[8]);
+    inst->shapeMouthY = 0.5f * (inst->tpl[7] + inst->tpl[9]);
+    inst->shapeEyeY = 0.5f * (inst->tpl[1] + inst->tpl[3]);
     const uint64_t planeBytes = uint64_t(inst->size) * inst->size * 4;
     inst->input.buffer = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
     inst->crop = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
@@ -1530,9 +1570,10 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
                 }
                 inst->masks = prepared->masks;
                 inst->masksReady = true;
-                inst->visReadback = makeBuffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                inst->donorShape = prepared->donorShape;
+                inst->visReadback = makeBuffer(device, kVisStride * 2, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
                 void* mapped = nullptr;
-                D3D12_RANGE all{0, 512};
+                D3D12_RANGE all{0, kVisStride * 2};
                 if (inst->visReadback && SUCCEEDED(inst->visReadback->Map(0, &all, &mapped))) inst->visMapped = static_cast<const float*>(mapped);
             } else {
                 log::warn("beauty-swap", "occlusion masks disabled: tensor or descriptor setup failed (" + error + ")");
@@ -1603,6 +1644,13 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     }
     retire(std::move(current_));
     current_ = std::move(inst);
+    // A new pack or model: the head-shape reference starts over.
+    shapeRef_.clear();
+    shapeRatios_ = {};
+    shapeSeenDone_ = 0;
+    shapeFrozen_ = false;
+    shapeLogged_ = false;
+    shapeRejects_ = 0;
     // The previous instance's outputs are not this model's: nothing usable
     // until a run of this instance finishes (the static face is ready at once).
     inflight_ = launchPending_ = false;
@@ -1918,11 +1966,13 @@ void FaceSwapEngine::runIdentityJob(const NetJob& job) {
     auto& inst = *job.instance;
     netQueue_->Wait(launchFence_.Get(), job.launchValue);
     std::string error;
-    if (!ort::check(ort::runtime().api->RunWithBinding(inst.identity->session, nullptr, inst.idBinding), "identity run", &error)) {
+    bool ok = ort::check(ort::runtime().api->RunWithBinding(inst.identity->session, nullptr, inst.idBinding), "identity run", &error);
+    if (!ok) {
         static int failures = 0;
         if (failures++ < 3) log::error("beauty-swap", "identity scorer run failed: " + error);
     }
-    if (SUCCEEDED(inst.idAllocator->Reset()) && SUCCEEDED(inst.idList->Reset(inst.idAllocator.Get(), nullptr))) {
+    bool copied = false;
+    if (ok && SUCCEEDED(inst.idAllocator->Reset()) && SUCCEEDED(inst.idList->Reset(inst.idAllocator.Get(), nullptr))) {
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {inst.idOut.buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1934,8 +1984,12 @@ void FaceSwapEngine::runIdentityJob(const NetJob& job) {
         if (SUCCEEDED(inst.idList->Close())) {
             ID3D12CommandList* lists[] = {inst.idList.Get()};
             netQueue_->ExecuteCommandLists(1, lists);
+            copied = true;
         }
     }
+    // Always signal (the frame never waits on a request that cannot finish), but
+    // a failed request yields no results: the readback still holds the last ones.
+    if (!copied) idFailed_ = true;
     netQueue_->Signal(idDoneFence_.Get(), job.doneValue);
 #else
     (void)job;
@@ -1948,7 +2002,7 @@ bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
     idInflight_ = false;
     ++idRuns_;
     auto inst = std::move(idInstance_);
-    if (!inst || !inst->idReadback) return false;
+    if (idFailed_.exchange(false) || !inst || !inst->idReadback) return false;
     const uint32_t rows = std::min<uint32_t>(uint32_t(idTracks_.size()), inst->identity->batch);
     const float* data = nullptr;
     D3D12_RANGE range{0, SIZE_T(rows) * 512 * 4}, none{0, 0};
@@ -1962,14 +2016,103 @@ bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
     return true;
 }
 
+int FaceSwapEngine::newestReadableOutput(uint64_t after, bool currentGeneration) const {
+    // Same-frame runs are only GPU-ordered, and the newest one has usually not
+    // finished when the next frame records: the newest slot whose run's done
+    // fence passed on the CPU side.
+    if (!doneFence_) return -1;
+    const uint64_t completed = doneFence_->GetCompletedValue();
+    int best = -1;
+    for (int o = 0; o < 2; ++o) {
+        const uint64_t done = outputDone_[o];
+        if (done == 0 || done <= after || done > completed) continue;
+        if (currentGeneration && outputGen_[o] != gen_) continue;
+        if (best < 0 || done > outputDone_[best]) best = o;
+    }
+    return best;
+}
+
 float FaceSwapEngine::faceVisibility() const {
     const auto* inst = current_.get();
-    if (!inst || !inst->masksReady || !inst->visMapped || latestOutput_ < 0 || latestGen_ != gen_) return -1.0f;
-    // Same-frame runs are only GPU-ordered: the slot is readable once its
-    // run's done fence passed on the CPU side too.
-    if (!doneFence_ || doneFence_->GetCompletedValue() < outputDone_[latestOutput_ & 1]) return -1.0f;
-    const float* v = inst->visMapped + size_t(latestOutput_) * 64;
+    if (!inst || !inst->masksReady || !inst->visMapped) return -1.0f;
+    const int o = newestReadableOutput(0, true);
+    if (o < 0) return -1.0f;
+    const float* v = inst->visMapped + size_t(o) * (kVisStride / 4);
     return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
+}
+
+bool FaceSwapEngine::shapeTransfer(ShapeTransfer& out) {
+    out = ShapeTransfer{};
+    const auto* inst = current_.get();
+    if (!inst || !inst->donorShape) return false;
+    out.cx = inst->shapeCx;
+    out.eyeY = inst->shapeEyeY;
+    out.mouthY = inst->shapeMouthY;
+    const int slot = !shapeFrozen_ && inst->visMapped ? newestReadableOutput(shapeSeenDone_, false) : -1;
+    if (slot >= 0) {
+        {
+            shapeSeenDone_ = outputDone_[slot];
+            const float* v = inst->visMapped + size_t(slot) * (kVisStride / 4);
+            const float visible = v[1] > 0.0f ? v[0] / v[1] : -1.0f;
+            if (visible < 0.85f && shapeRejects_ < 4) {
+                ++shapeRejects_;
+                log::info("beauty-swap", std::format("head shape sample skipped: visible {:.2f}", visible));
+            }
+            // Only an uncovered, frontal target calibrates the reference.
+            if (visible >= 0.85f) {
+                FaceSwapShapeProfile p;
+                p.cx = inst->shapeCx;
+                for (int r = 0; r < kShapeRows; ++r) {
+                    const float l = v[64 + r], rr = v[128 + r];
+                    p.left[size_t(r)] = l;
+                    p.right[size_t(r)] = rr;
+                    p.valid[size_t(r)] = std::isfinite(l) && std::isfinite(rr) && l >= 0.0f && rr - l >= 0.05f && rr <= 1.0f ? 1 : 0;
+                }
+                p.chin = std::isfinite(v[192]) ? v[192] : -1.0f;
+                const bool frontal = faceSwapShapeFrontal(p, inst->shapeCx);
+                if (shapeRejects_ < 4 && (!frontal || shapeRef_.samples == 0)) {
+                    ++shapeRejects_;
+                    int rows = 0;
+                    double off = 0.0;
+                    for (int r = 0; r < kShapeRows; ++r)
+                        if (p.valid[size_t(r)]) { ++rows; off += 0.5 * (p.left[size_t(r)] + p.right[size_t(r)]) - inst->shapeCx; }
+                    log::info("beauty-swap", std::format("head shape sample: visible {:.2f}, {} rows, mean centre offset {:.3f}, chin {:.3f}, frontal {}",
+                                                         visible, rows, rows ? off / rows : 0.0, p.chin, frontal));
+                }
+                if (frontal && shapeRef_.add(p)) {
+                    shapeRatios_ = faceSwapShapeRatios(*inst->donorShape, shapeRef_, inst->shapeMouthY);
+                    if (shapeRef_.samples >= FaceSwapShapeReference::kMaxSamples) shapeFrozen_ = true;
+                    if (shapeRatios_.valid && (!shapeLogged_ || shapeFrozen_)) {
+                        shapeLogged_ = true;
+                        std::string bins;
+                        for (float w : shapeRatios_.width) bins += std::format(" {:.2f}", w);
+                        // Both outlines per 4th row, relative to their widest row (diagnostics).
+                        std::string donorRows, targetRows;
+                        float dMax = 0.0f, tMax = 0.0f;
+                        const auto& ds = *inst->donorShape;
+                        for (int r = 0; r < kShapeRows; ++r) {
+                            const auto i = size_t(r);
+                            if (ds.valid[i]) dMax = std::max(dMax, faceSwapShapeWidth(ds, r));
+                            if (shapeRef_.count[i]) tMax = std::max(tMax, float(shapeRef_.width[i] / shapeRef_.count[i]));
+                        }
+                        for (int r = 2; r < kShapeRows; r += 4) {
+                            const auto i = size_t(r);
+                            donorRows += ds.valid[i] && dMax > 0.0f ? std::format(" {:.2f}", faceSwapShapeWidth(ds, r) / dMax) : std::string(" -");
+                            targetRows += shapeRef_.count[i] && tMax > 0.0f ? std::format(" {:.2f}", float(shapeRef_.width[i] / shapeRef_.count[i]) / tMax) : std::string(" -");
+                        }
+                        log::info("beauty-swap", std::format("head shape {} ({} target samples): width ratio per row{}, chin {:.2f}; donor outline{} (chin {:.3f}), target outline{} (chin {:.3f})",
+                                                             shapeFrozen_ ? "calibrated" : "measuring", shapeRef_.samples, bins, shapeRatios_.chin,
+                                                             donorRows, ds.chin, targetRows,
+                                                             shapeRef_.chinCount ? shapeRef_.chin / shapeRef_.chinCount : -1.0));
+                    }
+                }
+            }
+        }
+    }
+    out.width = shapeRatios_.width;
+    out.chin = shapeRatios_.chin;
+    out.valid = shapeRatios_.valid;
+    return out.valid;
 }
 
 void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
@@ -1981,6 +2124,13 @@ void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (event && SUCCEEDED(doneFence_->SetEventOnCompletion(inst.maskUse[o], event))) WaitForSingleObject(event, 2000);
         if (event) CloseHandle(event);
+        // Still in flight after the timeout: resetting its allocators now would be
+        // undefined; this run keeps the slot's previous masks instead.
+        if (doneFence_->GetCompletedValue() < inst.maskUse[o]) {
+            static int stalls = 0;
+            if (stalls++ < 3) log::warn("beauty-swap", "mask slot still in flight after 2 s; masks skipped for this run");
+            return;
+        }
     }
     inst.maskUse[o] = doneValue;
     const auto& m = *inst.masks;
@@ -2017,13 +2167,17 @@ void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
         if (failures++ < 3) log::error("beauty-swap", "face parser run failed: " + error);
     }
     record(1, [&](ID3D12GraphicsCommandList* list) {
-        for (uint32_t mode = 0; mode < 4; ++mode) {
-            uint32_t c[12]{};
+        // Mode 4 (the outline profile) only while the head-shape reference is
+        // still collecting; afterwards its slots keep their last values.
+        const uint32_t modes = inst.donorShape && m.parser.ready() && !shapeFrozen_.load() ? 5u : 4u;
+        for (uint32_t mode = 0; mode < modes; ++mode) {
+            uint32_t c[16]{};
             c[0] = mode; c[1] = m.occluder.ready() ? 1u : 0u; c[2] = m.parser.ready() ? 1u : 0u;
             c[3] = m.parserSize; c[4] = m.parserClasses;
             for (int i = 0; i < 4; ++i) c[8 + i] = bits(inst.ellipse[size_t(i)]);
+            c[12] = bits(inst.shapeCx); c[13] = bits(inst.shapeMouthY);
             inst.maskResolve.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.maskResolve, o * 6), gpuAt(inst.maskResolve, o * 6 + 1));
-            list->Dispatch(mode == 3 ? 1 : kFaceSize / 8, mode == 3 ? 1 : kFaceSize / 8, 1);
+            list->Dispatch(mode >= 3 ? 1 : kFaceSize / 8, mode >= 3 ? 1 : kFaceSize / 8, 1);
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // all UAV traffic of this list
             list->ResourceBarrier(1, &b);
@@ -2036,7 +2190,7 @@ void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
             b.Transition = {inst.maskTmp.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_COPY_SOURCE};
             list->ResourceBarrier(1, &b);
-            list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * 256, inst.maskTmp.Get(), 0, 8);
+            list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * kVisStride, inst.maskTmp.Get(), 0, kVisStride);
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             list->ResourceBarrier(1, &b);
         }
@@ -2076,6 +2230,7 @@ bool FaceSwapEngine::run() {
     job.launchValue = launchValue_;
     job.doneValue = ++doneValue_;
     outputDone_[launchOutput_ & 1u] = job.doneValue;
+    outputGen_[launchOutput_ & 1u] = gen_;
     job.realtime = launchAsync_;
     // Timestamps only when the previous timed run was read and every earlier
     // run (and its lists) finished.

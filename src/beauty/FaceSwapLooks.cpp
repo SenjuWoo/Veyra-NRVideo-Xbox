@@ -102,7 +102,14 @@ bool FaceSwapLooks::save(const std::filesystem::path& file, std::string& error) 
         out.write(kMagic, 4);
         out.write(reinterpret_cast<const char*>(&count), 4);
         for (const Look* look : ordered) out.write(reinterpret_cast<const char*>(look->embedding.data()), sizeof(float) * look->embedding.size());
-        if (!out) { error = "learned looks could not be written"; return false; }
+        out.flush();
+        out.close();   // the last buffer reaches the disk here: check after it
+        if (out.fail()) {
+            error = "learned looks could not be written";
+            std::error_code ignored;
+            std::filesystem::remove(temp, ignored);
+            return false;
+        }
     }
     std::error_code ec;
     std::filesystem::rename(temp, file, ec);
@@ -138,11 +145,20 @@ FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const Fa
         // The break opens a suspicion that each following result below the
         // threshold confirms; a covered face (visible share known and low)
         // never counts.
-        const bool judgeable = visibility < 0.0f || visibility >= kVisibleForBreak;
-        if (judgeable && track.frame < threshold && (step.chain < kChainBreak || track.breakStreak > 0)) ++track.breakStreak;
-        else track.breakStreak = 0;
+        // Unknown visibility (no occlusion models, or the mask slot not readable
+        // yet) still counts, but a streak that saw it needs one more confirmation.
+        const bool unknown = visibility < 0.0f;
+        const bool judgeable = unknown || visibility >= kVisibleForBreak;
+        if (judgeable && track.frame < threshold && (step.chain < kChainBreak || track.breakStreak > 0)) {
+            if (track.breakStreak == 0) track.breakUnknown = false;
+            ++track.breakStreak;
+            track.breakUnknown = track.breakUnknown || unknown;
+        } else {
+            track.breakStreak = 0;
+            track.breakUnknown = false;
+        }
         track.lowStreak = track.frame < kLowScore && visibility >= kVisibleForLow ? track.lowStreak + 1 : 0;
-        step.handoff = track.breakStreak >= 2 || track.lowStreak >= 3;
+        step.handoff = track.breakStreak >= (track.breakUnknown ? 3 : 2) || track.lowStreak >= 3;
         if (!step.handoff) {
             step.learn = visibility >= kVisibleForLearn && step.chain >= kChainSame && track.bestPack >= std::max(threshold, kLearnFloor) &&
                          lockedForMs >= kLearnAfterMs && std::max(packScore, learnedBest) < FaceSwapLooks::kNovelBelow;
@@ -164,6 +180,168 @@ FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const Fa
     track.last = normalized;
     track.hasLast = true;
     return step;
+}
+
+
+FaceSwapShapeProfile faceSwapShapeProfile(const std::function<bool(int, int)>& isFace, int side, float cx, float mouthY) {
+    FaceSwapShapeProfile p;
+    p.left.fill(-1.0f);
+    p.right.fill(-1.0f);
+    p.cx = cx;
+    if (side < 16) return p;
+    const int gap = std::max(2, side * 3 / 100);
+    const int cxp = std::clamp(int(std::floor(cx * float(side))), 0, side - 1);
+    for (int r = 0; r < kShapeRows; ++r) {
+        const int py = std::clamp(int(std::floor(faceSwapShapeRowY(r) * float(side))), 0, side - 1);
+        bool centre = false;
+        for (int x = std::max(0, cxp - gap); x <= std::min(side - 1, cxp + gap) && !centre; ++x) centre = isFace(x, py);
+        if (!centre) continue;
+        int right = -1, left = -1;
+        for (int x = cxp, miss = 0; x < side && miss <= gap; ++x) {
+            if (isFace(x, py)) { right = x; miss = 0; } else ++miss;
+        }
+        for (int x = cxp, miss = 0; x >= 0 && miss <= gap; --x) {
+            if (isFace(x, py)) { left = x; miss = 0; } else ++miss;
+        }
+        if (left < 0 || right < 0) continue;
+        p.left[size_t(r)] = (float(left) + 0.5f) / float(side);
+        p.right[size_t(r)] = (float(right) + 0.5f) / float(side);
+        p.valid[size_t(r)] = p.right[size_t(r)] - p.left[size_t(r)] >= 0.05f ? 1 : 0;
+    }
+    // Chin: follow the centre band down from the mouth while it stays face
+    // (gaps up to `gap` rows bridged).
+    int last = -1;
+    for (int y = std::clamp(int(std::floor(mouthY * float(side))), 0, side - 1), miss = 0; y < side && miss <= gap; ++y) {
+        bool any = false;
+        for (int x = std::max(0, cxp - gap); x <= std::min(side - 1, cxp + gap) && !any; ++x) any = isFace(x, y);
+        if (any) { last = y; miss = 0; } else ++miss;
+    }
+    if (last >= 0) p.chin = (float(last) + 0.5f) / float(side);
+    return p;
+}
+
+bool faceSwapShapeFrontal(const FaceSwapShapeProfile& p, float cx) {
+    double sum = 0.0;
+    int n = 0;
+    for (int r = kShapeRows / 4; r < kShapeRows * 3 / 4; ++r) {
+        if (!p.valid[size_t(r)]) continue;
+        const float half = 0.5f * (p.right[size_t(r)] - p.left[size_t(r)]);
+        sum += std::fabs(0.5f * (p.left[size_t(r)] + p.right[size_t(r)]) - cx) / std::max(half, 1e-3f);
+        ++n;
+    }
+    return n >= kShapeRows / 4 && sum / n < 0.10;
+}
+
+bool FaceSwapShapeReference::add(const FaceSwapShapeProfile& p) {
+    if (samples >= kMaxSamples) return false;
+    int rows = 0;
+    for (int r = 0; r < kShapeRows; ++r) rows += p.valid[size_t(r)];
+    if (rows < kShapeRows / 3) return false;
+    for (int r = 0; r < kShapeRows; ++r) {
+        if (!p.valid[size_t(r)]) continue;
+        width[size_t(r)] += faceSwapShapeWidth(p, r);
+        ++count[size_t(r)];
+    }
+    if (p.chin > 0.0f) { chin += p.chin; ++chinCount; }
+    ++samples;
+    return true;
+}
+
+FaceSwapShapeRatios faceSwapShapeRatios(const FaceSwapShapeProfile& donor, const FaceSwapShapeReference& target, float mouthY) {
+    FaceSwapShapeRatios out;
+    out.width.fill(1.0f);
+    if (!target.ready()) return out;
+    // Rows step in template y; mouthY's row splits the cheeks from the jaw.
+    const float step = (kShapeY1 - kShapeY0) / float(kShapeRows);
+    auto rowOf = [&](float y) { return (y - kShapeY0) / step - 0.5f; };
+    std::array<float, kShapeRows> dw{}, tw{};
+    std::array<bool, kShapeRows> dHave{}, tHave{};
+    for (int r = 0; r < kShapeRows; ++r) {
+        const auto i = size_t(r);
+        if (donor.valid[i]) { dw[i] = faceSwapShapeWidth(donor, r); dHave[i] = true; }
+        if (target.count[i] >= std::max(2u, target.samples / 3)) { tw[i] = float(target.width[i] / double(target.count[i])); tHave[i] = tw[i] > 0.05f; }
+    }
+    // Chins: the jaw rows are compared at the same fraction of the
+    // mouth-to-chin span, so a longer donor chin does not read as a wider jaw.
+    const float dChin = donor.chin;
+    const float tChin = target.chinCount > 0 && target.chinCount >= target.samples / 2 ? float(target.chin / double(target.chinCount)) : -1.0f;
+    const bool spans = dChin > mouthY + 0.02f && tChin > mouthY + 0.02f;
+    // Reference width: the widest cheek row between the profile top and the
+    // mouth. The ratios carry the outline's shape (taper of the jaw, point of
+    // the chin) relative to the cheekbones, not the absolute face width: in
+    // the 5-point template a wide-set pair of eyes already shrinks a face, so
+    // the absolute width would puff a face instead of reshaping its jaw.
+    const int mouthRow = std::clamp(int(std::floor(rowOf(mouthY))), 0, kShapeRows - 1);
+    float dRef = 0.0f, tRef = 0.0f;
+    for (int r = 0; r <= mouthRow; ++r) {
+        if (dHave[size_t(r)]) dRef = std::max(dRef, dw[size_t(r)]);
+        if (tHave[size_t(r)]) tRef = std::max(tRef, tw[size_t(r)]);
+    }
+    if (dRef < 0.15f || tRef < 0.15f) return out;
+    auto donorAt = [&](float y, float& w) {
+        // Donor width at template y, linear between valid rows.
+        const float f = rowOf(y);
+        const int r0 = int(std::floor(f));
+        if (r0 < 0 || r0 + 1 >= kShapeRows) return false;
+        const float k = f - float(r0);
+        const bool h0 = dHave[size_t(r0)], h1 = dHave[size_t(r0 + 1)];
+        if (!h0 && !h1) return false;
+        w = h0 && h1 ? dw[size_t(r0)] * (1.0f - k) + dw[size_t(r0 + 1)] * k : (h0 ? dw[size_t(r0)] : dw[size_t(r0 + 1)]);
+        return true;
+    };
+    std::array<float, kShapeRows> ratio{};
+    std::array<bool, kShapeRows> have{};
+    int measured = 0;
+    for (int r = 0; r < kShapeRows; ++r) {
+        const auto i = size_t(r);
+        if (!tHave[i]) continue;
+        const float y = faceSwapShapeRowY(r);
+        float yd = y;
+        if (y > mouthY) {
+            if (!spans) continue;
+            const float frac = (y - mouthY) / (tChin - mouthY);
+            if (frac > 0.92f) continue;   // the chin tip: widths near zero, the ratio is noise
+            yd = mouthY + frac * (dChin - mouthY);
+        }
+        float wd = 0.0f;
+        if (!donorAt(yd, wd)) continue;
+        ratio[i] = (wd / dRef) / (tw[i] / tRef);
+        have[i] = true;
+        ++measured;
+    }
+    if (measured < kShapeRows / 4) return out;
+    // Gaps take the nearest measured row.
+    for (int r = 0; r < kShapeRows; ++r) {
+        if (have[size_t(r)]) continue;
+        for (int d = 1; d < kShapeRows; ++d) {
+            if (r - d >= 0 && have[size_t(r - d)]) { ratio[size_t(r)] = ratio[size_t(r - d)]; break; }
+            if (r + d < kShapeRows && have[size_t(r + d)]) { ratio[size_t(r)] = ratio[size_t(r + d)]; break; }
+        }
+    }
+    // Gaussian over rows (sigma 3: a steep step between the cheek and jaw
+    // rows would kink the outline), then the bins. Widening stays small: a
+    // narrower target temple (hairline) must not puff the cheeks out.
+    std::array<float, kShapeRows> smooth{};
+    for (int r = 0; r < kShapeRows; ++r) {
+        double sum = 0.0, weight = 0.0;
+        for (int d = -9; d <= 9; ++d) {
+            const int q = std::clamp(r + d, 0, kShapeRows - 1);
+            const double w = std::exp(-double(d * d) / 18.0);
+            sum += w * ratio[size_t(q)];
+            weight += w;
+        }
+        smooth[size_t(r)] = std::clamp(float(sum / weight), 0.70f, 1.03f);
+    }
+    constexpr int per = kShapeRows / kShapeBins;
+    for (int b = 0; b < kShapeBins; ++b) {
+        float sum = 0.0f;
+        for (int k = 0; k < per; ++k) sum += smooth[size_t(b * per + k)];
+        out.width[size_t(b)] = sum / float(per);
+    }
+    // Chin length relative to the cheek width (same normalisation as the rows).
+    if (spans) out.chin = std::clamp(((dChin - mouthY) / dRef) / ((tChin - mouthY) / tRef), 0.85f, 1.20f);
+    out.valid = true;
+    return out;
 }
 
 } // namespace veyra::beauty

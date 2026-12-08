@@ -2023,6 +2023,61 @@ __declspec(noinline) void testHdrHighlightProtectionStorage() {
           "HDR NR protection can be turned off again and stays off after reopening");
 }
 
+__declspec(noinline) void testHeadShapeStorage() {
+    // v36 / session v31 carry the face swap's head-shape gain; a library with
+    // only the default gain stays v35 (face-swap sidecar), a moved gain goes to
+    // its own sidecar and leaves the v35 file for the older build.
+    const auto path = scratch(L"head-shape-library.v1");
+    const auto swapFile = std::filesystem::path(path).concat(L".face-swap");
+    const auto shapeFile = std::filesystem::path(path).concat(L".head-shape");
+    std::filesystem::remove(swapFile); std::filesystem::remove(shapeFile);
+    auto settings = sample();
+    settings.beauty.enabled = true; settings.beauty.swap = true; settings.beauty.swapMatch = 0.3f;
+    settings.beautyDetection.setSwapPackName("lucia-default");
+    check(settings.validate().empty() && settings.beauty.swapShape == BeautySettings::kDefaultSwapShape,
+          "head shape storage: a swap layer validates with the default gain");
+    PresetLibrary writer(path); writer.setIncludeBuiltins(false);
+    auto first = std::make_unique<PresetEntry>(); first->name = L"swap"; first->chain = toChain(settings);
+    check(writer.load() && writer.put(*first), "head shape storage: save a swap chain");
+    const auto v35 = readBytes(swapFile);
+    check(v35.starts_with("VEYRA_PRESET_LIBRARY 35\n") && !std::filesystem::exists(shapeFile),
+          "head shape storage: the default gain keeps the v35 face-swap file");
+    settings.beauty.swapShape = 0.8f;
+    auto second = std::make_unique<PresetEntry>(); second->name = L"swap shaped"; second->chain = toChain(settings);
+    check(writer.put(*second), "head shape storage: save a chain with a moved gain");
+    check(readBytes(swapFile) == v35 && readBytes(shapeFile).starts_with("VEYRA_PRESET_LIBRARY 36\n"),
+          "head shape storage: v36 goes to its own file and keeps the v35 file intact");
+    {
+        PresetLibrary reader(path); reader.setIncludeBuiltins(false);
+        check(reader.load() && reader.entries().size() == 2 && reader.entries()[1].chain == second->chain &&
+              reader.entries()[0].chain == first->chain, "head shape storage: both chains reload exactly");
+        auto applied = sample(); PresetLibrary::apply(reader.entries()[1], applied);
+        check(applied.beauty.swapShape == 0.8f, "head shape storage: applying the chain restores the gain");
+    }
+    // Out of range is refused.
+    BeautySettings wide; wide.swapShape = 2.5f;
+    check(!wide.validate().empty(), "head shape storage: a gain above 2 does not validate");
+
+    const auto sessionPath = scratch(L"head-shape-session.v1");
+    for (const auto* suffix : {L".face-swap", L".head-shape"}) std::filesystem::remove(std::filesystem::path(sessionPath).concat(suffix));
+    settings.beauty.swapShape = BeautySettings::kDefaultSwapShape;
+    auto session = std::make_unique<ChainSession>(ChainSession::initial(settings));
+    auto restored = std::make_unique<ChainSession>();
+    ChainSessionStore sessions(sessionPath);
+    check(sessions.save(*session) && ChainSessionStore(sessionPath).load(*restored) && *restored == *session,
+          "head shape session: a swap session with the default gain round-trips");
+    check(!std::filesystem::exists(std::filesystem::path(sessionPath).concat(L".head-shape")),
+          "head shape session: the default gain writes no v31 file");
+    auto* beauty = session->configurations[0].chain.firstOf(EffectType::Beauty);
+    check(beauty != nullptr, "head shape session: the session has a beauty layer");
+    if (!beauty) return;
+    beauty->beauty.swapShape = 1.6f;
+    check(sessions.save(*session) && ChainSessionStore(sessionPath).load(*restored) && *restored == *session,
+          "head shape session: a moved gain round-trips");
+    check(readBytes(std::filesystem::path(sessionPath).concat(L".head-shape")).starts_with("VEYRA_CHAIN_SESSION 31\n"),
+          "head shape session: a moved gain is written as v31 in its own file");
+}
+
 int main(int argc,char** argv) {
     if(argc==3&&std::string_view(argv[1])=="--nr-stack-legacy"){
         testLegacyNrResidualStackStorage(argv[2]);
@@ -2046,6 +2101,7 @@ int main(int argc,char** argv) {
     testEffectNodeStorage();
     testDlaaStorage();
     testBeautyNodeStorage();
+    testHeadShapeStorage();
     testDlssSrModels();
     testSrStageStorage();
     testSmartSrStorage();

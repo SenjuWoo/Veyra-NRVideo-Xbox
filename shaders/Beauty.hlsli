@@ -28,13 +28,17 @@ cbuffer BeautyParams : register(b0) {
     float bHueCenter; float bHueRange; float bSatMin; float bSatMax;
     float bLumaMin; float bLumaMax; float bSoftness; uint bPass;
     uint bMaxFaces; uint bReserved0; uint bReserved1; uint bReserved2;
-    // Targeted swap (BeautySwap.hlsl reads these; every other stage ignores them).
+    // Targeted swap (BeautySwap.hlsl reads these; BeautyRoi the shape reach).
     uint bSwapEntry; int bSwapSlot; float bSwapStrength; float bSwapFade;
-    float bSwapM00; float bSwapM01; float bSwapM10; float bSwapM11;
-    float bSwapTx; float bSwapTy; uint bSwapFlags; uint bSwapOnlyTarget;
-    float bSwapGainR; float bSwapGainG; float bSwapGainB; float bSwapExpand;
-    float2 bSwapEllipseC; float2 bSwapEllipseR;
-    uint bSwapPointBase; uint bSwapTriBase; uint bSwapTriCount; uint bSwapPad2;
+    // Head-shape transfer: donor / target outline width per template row bin
+    // (16 bins over [bShapeY0, bShapeY1], two halves per uint), the
+    // mouth-to-chin ratio, the effective strength (0 = no warp) and the
+    // template's centre column, eye and mouth rows.
+    uint bShapeK01; uint bShapeK23; uint bShapeK45; uint bShapeK67;
+    uint bShapeK89; uint bShapeK1011; uint bShapeK1213; uint bShapeK1415;
+    float bShapeChin; float bShapeStrength; float bShapeCx; float bSwapExpand;
+    float bShapeEyeY; float bShapeMouthY; float bShapeY0; float bShapeY1;
+    uint bShapePad0; uint bShapePad1; uint bShapePad2; uint bShapePad3;
 };
 static const uint kBeautyRestore = 1u;     // face restore active
 static const uint kBeautySmooth = 2u;      // skin smoothing active

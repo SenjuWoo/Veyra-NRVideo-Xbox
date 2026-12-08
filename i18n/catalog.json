@@ -23214,6 +23214,20 @@
    "tr": "Başarısız · yeniden denemek için tıklayın"
   },
   {
+   "zh": "头型",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "頭型",
+   "en": "Head shape",
+   "ja": "頭の形",
+   "ko": "머리형",
+   "es": "Forma de la cabeza",
+   "fr": "Forme de la tête",
+   "de": "Kopfform",
+   "pt-BR": "Formato da cabeça",
+   "ru": "Форма головы",
+   "tr": "Kafa şekli"
+  },
+  {
    "zh": "如何选择采集格式？",
    "src": "qml/CaptureSourceDialog.qml",
    "zh-TW": "如何選擇擷取格式？",
@@ -33951,6 +33965,20 @@
    "pt-BR": "Aloca mais bitrate para sombras, céus e superfícies suaves para reduzir blocos (apenas NVIDIA NVENC)",
    "ru": "Выделяет больше битрейта теням, небу и гладким градиентам, снижая квадратность (только NVIDIA NVENC)",
    "tr": "Bantlaşma ve bloklanmayı azaltmak için gölgelere, gökyüzüne ve yumuşak geçişlere daha fazla bit hızı ayırır (yalnızca NVIDIA NVENC)"
+  },
+  {
+   "zh": "把替换脸的下颌、下巴和脸颊轮廓套到角色脸上（需要人脸解析模型）；0 关闭，100% 为实测轮廓，脸型变形太重时调低",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "把替換臉的下頜、下巴和臉頰輪廓套到角色臉上（需要人臉解析模型）；0 關閉，100% 為實測輪廓，臉型變形太重時調低",
+   "en": "Puts the replacement face's jaw, chin and cheek outline on the character (needs the face parser model); 0 is off, 100% is the measured outline; lower it if the face looks too warped",
+   "ja": "置き換え顔のあご・下あご先・頬の輪郭をキャラクターの顔に適用します（顔パーサーモデルが必要）。0 でオフ、100% が実測の輪郭。歪みが強すぎる場合は下げてください",
+   "ko": "대체 얼굴의 턱선, 턱끝, 볼 윤곽을 캐릭터 얼굴에 적용합니다(얼굴 파서 모델 필요). 0은 끔, 100%는 측정된 윤곽이며 얼굴이 너무 왜곡되면 낮추세요",
+   "es": "Aplica la mandíbula, el mentón y el contorno de las mejillas de la cara de reemplazo al personaje (requiere el modelo de análisis facial); 0 lo desactiva, 100% es el contorno medido; bájalo si la cara se ve demasiado deformada",
+   "fr": "Applique la mâchoire, le menton et le contour des joues du visage de remplacement au personnage (nécessite le modèle d'analyse du visage) ; 0 désactive, 100 % correspond au contour mesuré ; baissez-le si le visage paraît trop déformé",
+   "de": "Überträgt Kiefer, Kinn und Wangenkontur des Ersatzgesichts auf die Figur (benötigt das Gesichtsparser-Modell); 0 ist aus, 100 % ist die gemessene Kontur; senken, wenn das Gesicht zu verzerrt wirkt",
+   "pt-BR": "Aplica a mandíbula, o queixo e o contorno das bochechas do rosto substituto ao personagem (requer o modelo de análise facial); 0 desliga, 100% é o contorno medido; diminua se o rosto parecer deformado demais",
+   "ru": "Переносит линию челюсти, подбородок и контур щёк заменяющего лица на персонажа (нужна модель разбора лица); 0 — выкл., 100% — измеренный контур; уменьшите, если лицо выглядит слишком искажённым",
+   "tr": "Yedek yüzün çene hattını, çenesini ve yanak hatlarını karaktere uygular (yüz ayrıştırma modeli gerekir); 0 kapalı, 100% ölçülen hattır; yüz fazla bozulmuş görünürse düşürün"
   },
   {
    "zh": "把电脑手柄和键鼠映射当作主机上的手柄输入",

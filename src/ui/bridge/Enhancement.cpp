@@ -1005,7 +1005,7 @@ QVariantMap beautyMap(const engine::ChainNode* node, int index, int layer) {
             {"satMax", double(b.satMax)}, {"lumaMin", double(b.lumaMin)}, {"lumaMax", double(b.lumaMax)},
             {"softness", double(b.softness)}, {"minConfidence", double(b.minConfidence)}, {"showMask", b.showMask},
             {"swap", b.swap}, {"swapStrength", double(b.swapStrength)}, {"swapMatch", double(b.swapMatch)},
-            {"swapMaxPose", double(b.swapMaxPose)}, {"onlyTarget", b.onlyTarget},
+            {"swapMaxPose", double(b.swapMaxPose)}, {"swapShape", double(b.swapShape)}, {"onlyTarget", b.onlyTarget},
             {"summary", beautySummary(b, node && node->enabled)}};
 }
 bool applyBeautyKey(engine::BeautySettings& b, bool& enabled, const QString& key, double value) {
@@ -1030,7 +1030,7 @@ bool applyBeautyKey(engine::BeautySettings& b, bool& enabled, const QString& key
         {"lumaMax", &engine::BeautySettings::lumaMax}, {"softness", &engine::BeautySettings::softness},
         {"minConfidence", &engine::BeautySettings::minConfidence},
         {"swapStrength", &engine::BeautySettings::swapStrength}, {"swapMatch", &engine::BeautySettings::swapMatch},
-        {"swapMaxPose", &engine::BeautySettings::swapMaxPose}};
+        {"swapMaxPose", &engine::BeautySettings::swapMaxPose}, {"swapShape", &engine::BeautySettings::swapShape}};
     for (const auto& [name, field] : floats)
         if (key == QLatin1String(name)) { b.*field = float(value); return true; }
     return false;

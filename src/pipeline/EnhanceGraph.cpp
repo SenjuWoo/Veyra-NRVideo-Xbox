@@ -839,9 +839,24 @@ void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 5
     const float pack = packScore(e);
     const float learned = swapLooks_.best(e);
     const bool locked = trackId != 0 && trackId == swapLockedId_;
+    // A backwards seek restarts the lock age instead of turning the guard off.
+    if (locked && swapLockedSinceId_ == trackId && ptsMs < swapLockedSincePts_) swapLockedSincePts_ = ptsMs;
     const double lockedFor = locked && swapLockedSinceId_ == trackId ? ptsMs - swapLockedSincePts_ : -1.0;
     // The paste mask's visible share belongs to the face the engine swaps.
     const float visibility = locked && swapEngineLockedId_ == trackId ? swapEngine_.faceVisibility() : -1.0f;
+    // Bounded history: long footage meets many NPC track ids. Entries not scored
+    // for 30 s of media time go (the locked track is rescored every 250 ms).
+    if (swapIdentityCache_.size() >= 32 && !swapIdentityCache_.count(trackId)) {
+        for (auto it = swapIdentityCache_.begin(); it != swapIdentityCache_.end();)
+            it = it->first != swapLockedId_ && std::fabs(ptsMs - it->second.ptsMs) > 30000.0 ? swapIdentityCache_.erase(it) : std::next(it);
+        while (swapIdentityCache_.size() >= 64) {
+            auto oldest = swapIdentityCache_.end();
+            for (auto it = swapIdentityCache_.begin(); it != swapIdentityCache_.end(); ++it)
+                if (it->first != swapLockedId_ && (oldest == swapIdentityCache_.end() || it->second.ptsMs < oldest->second.ptsMs)) oldest = it;
+            if (oldest == swapIdentityCache_.end()) break;
+            swapIdentityCache_.erase(oldest);
+        }
+    }
     auto& entry = swapIdentityCache_[trackId];
     const float before = entry.score;
     const auto step = beauty::faceSwapIdentityStep(entry.evidence, e, referenceScore, pack, learned, threshold, visibility, lockedFor, ptsMs);
@@ -885,6 +900,7 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
         if (swapEngine_.takeIdentity(results))
             for (const auto& r : results) applySwapIdentity(r.trackId, r.embedding, ptsMs);
     }
+    flushSwapLooks(false);   // a look learned inside the 10 s throttle is written once it passes
     const bool evalDue = ptsMs - swapLastEvalPtsMs_ >= (gpuIdentity ? 250.0 : 500.0);
     std::vector<beauty::FaceSwapTrack> tracks;
     if (evalDue) {
@@ -1138,6 +1154,34 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
 void EnhanceGraph::applySwapTarget(BeautyPass& pass)
 {
     pass.setSwapTarget(swapLockedSlot_, swapEngineOn_);
+    // Head-shape transfer: the donor's jaw / chin / cheek proportions on the
+    // target's outline. The gain is the node's 「头型」 setting (0 off, 1 = the
+    // measured donor outline, up to 2); VEYRA_FACE_SWAP_SHAPE overrides it for
+    // every node, and the test hook (setBeautySwapShapeStrength) overrides both.
+    if (swapShapeEnv_ < -1.5f) {
+        swapShapeEnv_ = -1.0f;
+        char* v = nullptr;
+        size_t length = 0;
+        if (_dupenv_s(&v, &length, "VEYRA_FACE_SWAP_SHAPE") == 0 && v) {
+            const float s = float(std::atof(v));
+            std::free(v);
+            if (std::isfinite(s)) swapShapeEnv_ = std::clamp(s, 0.0f, 2.0f);
+        }
+    }
+    const float shapeStrength = swapShapeStrength_ >= 0.0f ? swapShapeStrength_
+                              : swapShapeEnv_ >= 0.0f ? swapShapeEnv_ : std::clamp(pass.settings().swapShape, 0.0f, 2.0f);
+    BeautyPass::SwapShape shape;
+    beauty::FaceSwapEngine::ShapeTransfer st;
+    if (swapEngineCreated_ && swapEngineOn_ && shapeStrength > 0.0f && swapEngine_.shapeTransfer(st)) {
+        shape.width = st.width;
+        shape.chin = st.chin;
+        shape.cx = st.cx; shape.eyeY = st.eyeY; shape.mouthY = st.mouthY;
+        shape.y0 = beauty::kShapeY0; shape.y1 = beauty::kShapeY1;
+        shape.strength = shapeStrength;
+        shape.valid = true;
+    }
+    swapShapeActive_ = shape.valid;
+    pass.setSwapShape(shape);
 }
 
 // Shared by every beauty node: the tracker (the detector loads once per graph and

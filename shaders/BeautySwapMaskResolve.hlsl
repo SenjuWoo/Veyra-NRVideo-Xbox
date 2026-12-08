@@ -12,6 +12,11 @@
 //           eyes-to-mouth ellipse) -> tmp[0] (sum of raw x weight), tmp[1]
 //           (sum of weight), copied out for the gate (a covered face is
 //           not "someone else").
+//   mode 4: one group: the face outline profile for the head-shape transfer
+//           (FaceSwapLooks.h faceSwapShapeProfile, same rules): per template
+//           row the parser's face run through the centre column -> tmp[64 +
+//           row] (left uv, -1 none), tmp[128 + row] (right uv); the chin
+//           (template y, -1 none) -> tmp[192]. Read back with the visibility.
 // Parser regions kept (CelebAMask-HQ / BiSeNet ids, FaceFusion's set minus
 // glasses): skin 1, brows 2-3, eyes 4-5, nose 10, mouth 11, lips 12-13.
 // Everything else - glasses 6, ears, hair 17, hat 18, neck, cloth,
@@ -21,6 +26,7 @@ cbuffer Params : register(b0) {
     uint pMode; uint pHasOcc; uint pHasParser; uint pParserSize;
     uint pParserClasses; uint pPad0; uint pPad1; uint pPad2;
     float pEllipseX; float pEllipseY; float pEllipseRx; float pEllipseRy;   // inner face, template uv
+    float pShapeCx; float pShapeMouthY; float pShapePad0; float pShapePad1;  // mode 4: centre column, mouth row (uv)
 };
 
 RWByteAddressBuffer Occ : register(u0);      // XSeg output, 256 x 256 (x 1), [0, 1]
@@ -49,9 +55,58 @@ float Gauss(int d) { return exp(-float(d * d) / (2.0 * 25.0)); }
 
 groupshared float gsSum[64];
 groupshared float gsWeight[64];
+groupshared uint gsBand[512];
+
+static const int kShapeRows = 64;
+static const float kShapeY0 = 0.30, kShapeY1 = 1.0;
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (pMode == 4u) {
+        const int side = int(pParserSize);
+        const int gap = max(2, side * 3 / 100);
+        const int cxp = clamp(int(floor(pShapeCx * float(side))), 0, side - 1);
+        if (pHasParser == 0u || side > 512) {
+            if (gi < 64u) { Tmp.Store((64u + gi) * 4, asuint(-1.0)); Tmp.Store((128u + gi) * 4, asuint(-1.0)); }
+            if (gi == 0u) Tmp.Store(192u * 4, asuint(-1.0));
+            return;
+        }
+        // Row gi of the profile.
+        {
+            const float y = kShapeY0 + (float(gi) + 0.5) * (kShapeY1 - kShapeY0) / float(kShapeRows);
+            const int py = clamp(int(floor(y * float(side))), 0, side - 1);
+            bool centre = false;
+            for (int x = max(0, cxp - gap); x <= min(side - 1, cxp + gap) && !centre; ++x) centre = ParserFace(uint2(x, py)) > 0.5;
+            float left = -1.0, right = -1.0;
+            if (centre) {
+                int r = -1, l = -1, miss = 0;
+                for (int xr = cxp; xr < side && miss <= gap; ++xr) { if (ParserFace(uint2(xr, py)) > 0.5) { r = xr; miss = 0; } else ++miss; }
+                miss = 0;
+                for (int xl = cxp; xl >= 0 && miss <= gap; --xl) { if (ParserFace(uint2(xl, py)) > 0.5) { l = xl; miss = 0; } else ++miss; }
+                if (l >= 0 && r >= 0) { left = (float(l) + 0.5) / float(side); right = (float(r) + 0.5) / float(side); }
+            }
+            Tmp.Store((64u + gi) * 4, asuint(left));
+            Tmp.Store((128u + gi) * 4, asuint(right));
+        }
+        // Chin: which rows have face in the centre band (8 rows per thread), then
+        // one thread follows the band down from the mouth.
+        for (int k = 0; k < 8; ++k) {
+            const int y = int(gi) * 8 + k;
+            bool any = false;
+            if (y < side)
+                for (int x = max(0, cxp - gap); x <= min(side - 1, cxp + gap) && !any; ++x) any = ParserFace(uint2(x, y)) > 0.5;
+            gsBand[y] = any ? 1u : 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0u) {
+            int last = -1, miss = 0;
+            for (int y = clamp(int(floor(pShapeMouthY * float(side))), 0, side - 1); y < side && miss <= gap; ++y) {
+                if (gsBand[y] != 0u) { last = y; miss = 0; } else ++miss;
+            }
+            Tmp.Store(192u * 4, asuint(last >= 0 ? (float(last) + 0.5) / float(side) : -1.0));
+        }
+        return;
+    }
     if (pMode == 3u) {
         // 64 threads, four rows each.
         float sum = 0.0, weight = 0.0;

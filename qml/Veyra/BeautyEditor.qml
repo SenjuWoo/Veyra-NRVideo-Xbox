@@ -175,6 +175,10 @@ ColumnLayout {
             key: "swapMaxPose"; label: qsTr("姿态容忍"); from: 0.05; to: 1.5; defaultValue: 0.6; visible: editor.swapOn
             hint: qsTr("脸转到多大角度开始淡出换脸")
         }
+        PercentRow {
+            key: "swapShape"; label: qsTr("头型"); from: 0; to: 2; defaultValue: 1.15; visible: editor.swapOn
+            hint: qsTr("把替换脸的下颌、下巴和脸颊轮廓套到角色脸上（需要人脸解析模型）；0 关闭，100% 为实测轮廓，脸型变形太重时调低")
+        }
         VRow {
             label: qsTr("仅处理目标脸")
             hint: qsTr("原画保护和磨皮只作用于锁定的目标脸")

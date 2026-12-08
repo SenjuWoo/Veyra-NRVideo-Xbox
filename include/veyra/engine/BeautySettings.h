@@ -62,6 +62,11 @@ struct BeautySettings {
     float swapMatch = 0.45f;               // 0.05 .. 0.95 identity cosine needed to lock the target
     float swapMaxPose = 0.60f;             // 0.05 .. 1.5 pose distance where the swap fades out
     bool onlyTarget = false;               // restore/smoothing then apply to the locked target face only
+    // Head-shape transfer gain (preset library v36 / chain session v31): 0 off,
+    // 1 the measured donor jaw/chin/cheek outline, up to 2. The default sits a
+    // little past 1 because the swap network itself keeps the target's outline.
+    static constexpr float kDefaultSwapShape = 1.15f;
+    float swapShape = kDefaultSwapShape;
     bool operator==(const BeautySettings&) const = default;
 
     // Untouched defaults add no node, so presets saved without beauty keep their format.
@@ -92,6 +97,7 @@ struct BeautySettings {
         if (!in(swapStrength, 0, 1)) return "beauty swap strength out of range";
         if (!in(swapMatch, 0.05f, 0.95f)) return "beauty swap match out of range";
         if (!in(swapMaxPose, 0.05f, 1.5f)) return "beauty swap pose range out of range";
+        if (!in(swapShape, 0, 2)) return "beauty swap head shape out of range";
         return {};
     }
 };
@@ -130,8 +136,9 @@ struct BeautyDetection {
 };
 
 // Preset library v15 / chain session v10: one block per beauty node, one per chain.
-// v35 / v30 appends the targeted-swap fields (see BeautySettings::swap).
-inline void writeBeauty(std::ostream& out, const BeautySettings& b, bool includeSwap = false) {
+// v35 / v30 appends the targeted-swap fields (see BeautySettings::swap), v36 /
+// v31 the head-shape gain after them (includeShape, only with includeSwap).
+inline void writeBeauty(std::ostream& out, const BeautySettings& b, bool includeSwap = false, bool includeShape = false) {
     out << (b.enabled ? 1 : 0) << ' ' << (b.restore ? 1 : 0) << ' ' << b.restoreStrength << ' ' << int(b.restoreScope) << ' '
         << b.regionExpand << ' ' << b.feather << ' ' << (b.smooth ? 1 : 0) << ' ' << b.strength << ' ' << b.smoothAmount << ' '
         << b.radius << ' ' << b.detail << ' ' << b.texture << ' ' << b.brighten << ' ' << int(b.scope) << ' '
@@ -140,9 +147,10 @@ inline void writeBeauty(std::ostream& out, const BeautySettings& b, bool include
     if (includeSwap) {
         out << ' ' << (b.swap ? 1 : 0) << ' ' << b.swapStrength << ' ' << b.swapMatch << ' ' << b.swapMaxPose
             << ' ' << (b.onlyTarget ? 1 : 0);
+        if (includeShape) out << ' ' << b.swapShape;
     }
 }
-inline bool readBeauty(std::istream& in, BeautySettings& b, bool includeSwap = false) {
+inline bool readBeauty(std::istream& in, BeautySettings& b, bool includeSwap = false, bool includeShape = false) {
     int enabled = 0, restore = 0, restoreScope = 0, smooth = 0, scope = 0, mask = 0;
     if (!(in >> enabled >> restore >> b.restoreStrength >> restoreScope >> b.regionExpand >> b.feather >> smooth >> b.strength >>
           b.smoothAmount >> b.radius >> b.detail >> b.texture >> b.brighten >> scope >> b.hueCenter >> b.hueRange >> b.satMin >>
@@ -158,6 +166,7 @@ inline bool readBeauty(std::istream& in, BeautySettings& b, bool includeSwap = f
         if (!(in >> swap >> b.swapStrength >> b.swapMatch >> b.swapMaxPose >> onlyTarget)) return false;
         if (!flag(swap) || !flag(onlyTarget)) return false;
         b.swap = swap != 0; b.onlyTarget = onlyTarget != 0;
+        if (includeShape && !(in >> b.swapShape)) return false;
     }
     return b.validate().empty();
 }
