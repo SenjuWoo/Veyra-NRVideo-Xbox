@@ -1067,6 +1067,8 @@ QString QmlPlayerBridge::beautyStatus() const {
     QString text = s.beautyFaces ? tr("检测到 %1 张人脸").arg(s.beautyFaces) : tr("未检测到人脸");
     if (s.beautySwapLocked)
         text += tr(" · 换脸已锁定目标脸（相似度 %1%）").arg(std::lround(std::max(0.0f, s.beautySwapScore) * 100.0f));
+    else if (s.beautySwapScore >= 0.0f)
+        text += tr(" · 换脸身份仅 %1%，未锁定").arg(std::lround(s.beautySwapScore * 100.0f));
     return text;
 }
 QVariantList QmlPlayerBridge::faceSwapPacks() const {

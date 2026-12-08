@@ -519,6 +519,20 @@
    "tr": " · Yüz takası hedef yüze kilitlendi (benzerlik %1%)"
   },
   {
+   "zh": " · 换脸身份仅 %1%，未锁定",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": " · 換臉身份僅 %1%，未鎖定",
+   "en": " · Swap identity only %1%, not locked",
+   "ja": " · 顔スワップの一致度は %1% のみで、ロックされていません",
+   "ko": " · 스왑 신원 일치도가 %1%에 불과해 잠기지 않았습니다",
+   "es": " · Identidad del cambio solo %1%, sin fijar",
+   "fr": " · Identité d'échange à %1% seulement, non verrouillée",
+   "de": " · Tausch-Identität nur %1%, nicht gesperrt",
+   "pt-BR": " · Identidade da troca apenas %1%, não travada",
+   "ru": " · Совпадение идентичности %1%, фиксация не выполнена",
+   "tr": " · Takas kimliği yalnızca %1%, kilitlenmedi"
+  },
+  {
    "zh": " · 旁路",
    "src": "qml/ColourPanel.qml",
    "zh-TW": " · 旁路",

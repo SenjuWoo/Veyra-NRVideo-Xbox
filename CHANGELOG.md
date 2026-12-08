@@ -1,5 +1,9 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.13
+
+- Face-swap gate diagnostics and wider scoring poses: identity ROIs are now scored for poses up to 0.85 rad (was 0.45, presence 0.8→0.5), so angled cutscene faces get scored instead of silently never locking. The beauty status line shows the best identity score while unlocked, and the log records gate score/threshold/pose per evaluation, so live tuning is visible instead of guesswork.
+
 ## 2.2.12
 
 - Build face-swap packs from the app: the face-detection group gains target/source folder pickers, a pack-name field and a Build button that runs the shipped enroll.py and selects the new pack. Python/model resolution: VEYRA_ENROLL_PYTHON, the dev venv next to the install, then py/python; models from the install or runtime_local.

@@ -1094,13 +1094,38 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
             swapLockedId_ = 0;
             swapLockedIdentity_ = -1.0f;
         }
+        swapBestIdentity_ = -1.0f;
+        for (const auto& t : tracks)
+            if (t.identityKnown) swapBestIdentity_ = std::max(swapBestIdentity_, t.identity);
+        if (identityMode && decision.slot < 0) {
+            // Live-tuning diagnostics: why the gate stays closed (score vs
+            // threshold, pose of the largest eligible track). Throttled to
+            // meaningful changes plus a slow heartbeat.
+            static float lastDiagScore = -2.0f;
+            static int diagEvals = 0;
+            if (std::fabs(swapBestIdentity_ - lastDiagScore) >= 0.02f || ++diagEvals >= 20) {
+                diagEvals = 0;
+                lastDiagScore = swapBestIdentity_;
+                float bestYaw = 0.0f, bestPitch = 0.0f, bestPresence = 0.0f;
+                float bestArea = -1.0f;
+                for (const auto& t : tracks) {
+                    const float area = t.hw * t.hh;
+                    if (area > bestArea) { bestArea = area; bestYaw = t.yaw; bestPitch = t.pitch; bestPresence = t.presence; }
+                }
+                log::info("beauty-swap", "gate open: tracks=" + std::to_string(tracks.size()) +
+                    " bestIdentity=" + std::to_string(swapBestIdentity_) +
+                    " threshold=" + std::to_string(settings->swapMatch) +
+                    " yaw=" + std::to_string(bestYaw) + " pitch=" + std::to_string(bestPitch) +
+                    " presence=" + std::to_string(bestPresence));
+            }
+        }
         if (identityMode) {
             // Queue identity crops for eligible tracks without a score yet
             // (at most two in flight, largest first).
             std::vector<int> order;
             for (int i = 0; i < int(tracks.size()); ++i) {
                 const auto& t = tracks[size_t(i)];
-                if (t.identityKnown || t.presence < 0.8f || std::fabs(t.yaw) > 0.45f || std::fabs(t.pitch) > 0.45f) continue;
+                if (t.identityKnown || t.presence < 0.5f || std::fabs(t.yaw) > 0.85f || std::fabs(t.pitch) > 0.85f) continue;
                 bool pending = false;
                 for (const auto& roi : swapRois_) if (roi.pending && roi.trackId == t.id) pending = true;
                 if (!pending) order.push_back(i);

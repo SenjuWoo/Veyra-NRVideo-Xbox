@@ -1030,7 +1030,7 @@ public:
     const std::wstring& beautyNotice() const { return beautyNotice_; }
     bool beautyNodesActive() const { return beautyNodesActive_; }
     bool beautySwapLocked() const { return swapLockedSlot_ >= 0; }
-    float beautySwapScore() const { return swapLockedIdentity_; }
+    float beautySwapScore() const { return swapLockedSlot_ >= 0 ? swapLockedIdentity_ : swapBestIdentity_; }
     bool beautySwapReady() const { return swapArray_ != nullptr; }
     bool beautyDetectorReady() const { return faceTracker_&&faceTracker_->ready(); }
     uint32_t beautyFaceCount() const { return faceTracker_?faceTracker_->faceCount():0; }
@@ -1405,6 +1405,7 @@ private:
     int swapLockedEntry_ = -1;
     float swapLockedFade_ = 0.0f;
     float swapLockedIdentity_ = -1.0f;
+    float swapBestIdentity_ = -1.0f;  // best known identity cosine this eval (for status/diagnostics when unlocked)
     std::map<uint32_t, float> swapIdentityCache_;
     std::map<uint32_t, std::array<float, 3>> swapLiveMeanCache_;
     struct SwapLiveStats { std::array<float, 3> mean{}; std::array<float, 3> stddev{}; };
