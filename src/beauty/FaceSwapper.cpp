@@ -233,7 +233,12 @@ std::filesystem::path findOrtDll() {
 std::filesystem::path locateFaceSwapperModel()
 {
     const auto root = runtime::applicationRoot();
-    const std::filesystem::path folders[] = {root / "runtime" / "models", root / "runtime_local" / "models", exeDirectory() / "models"};
+    // Managed (installed) layout: applicationRoot() is the app/ version dir, so
+    // runtime_local sits at its parent / under userDataDirectory(). Search those
+    // too, or the swapper models are never found in installed builds.
+    const std::filesystem::path folders[] = {runtime::userDataDirectory() / "models", root / "runtime" / "models",
+                                             root.parent_path() / "runtime_local" / "models",
+                                             root / "runtime_local" / "models", exeDirectory() / "models"};
     for (const auto& folder : folders)
         for (const auto* name : kModelNames)
             if (isFile(folder / name)) return folder / name;

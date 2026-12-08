@@ -1,5 +1,9 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.17
+
+- Critical live fix: face-recognition and GAN swapper models were not found in installed (managed-layout) builds — locators searched applicationRoot()/runtime_local/models, which is app/runtime_local/models in that layout (nonexistent), so identity scoring and both GANs silently fell back (largest-face warp, 0% similarity). Locators now also search userDataDirectory()/models and the package-root runtime_local. Build-tree tests masked it by walking up to the repo root.
+
 ## 2.2.16
 
 - Critical live fix: hot settings changes (picking a pack or toggling swap after the graph was created) never built the swap pack, so the gate never ran and the swap silently did nothing until a graph recreation. The pack is now ensured lazily per frame while swap is active (memoized; pack changes hot-swap too).
