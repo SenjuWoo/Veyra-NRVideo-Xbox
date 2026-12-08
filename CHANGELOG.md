@@ -1,5 +1,19 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.3.0
+
+Targeted face swap rebuilt for real-time play.
+
+- **GPU-resident swap engine.** Alignment from the live face mesh, the target crop, lighting statistics, the swap network (ONNX Runtime DirectML through IoBinding on GPU buffers) and the paste all stay on the GPU. No pixel readback and no CPU wait per frame. Supported swappers: HyperSwap 1a/1b/1c (256), InSwapper (128), SimSwap (256) and UniFace (256). Each model is checked against the CPU when it loads and falls back to safer DirectML settings or the next model on a mismatch. HyperSwap runs with DirectML graph fusion off, because the fused graph garbled game-render faces.
+- **Tracks the face and the scene.** The swap follows head turns, scale and roll every frame, fades out at extreme poses, and is relit to the target's light (colour, brightness and low-frequency shading, HDR-safe), so it holds up across angles, time of day and lighting changes. Temporal smoothing removes shimmer.
+- **Off the render thread in the live preview.** The network runs on its own compute queue from a dedicated launch thread with double-buffered outputs. The frame uses the newest finished result and never waits; a slow network costs swap freshness, not frame time. The first frame of a new lock, a seek or a cut, exports, stills and the paused refresh are rendered with the swap in that very frame.
+- **Occlusion and face regions.** An occluder network (XSeg) and a face parser (BiSeNet) run with the swap on the network queue. Hair and bangs, glasses, masks with eye holes, hats and hands in front of the face keep the game's pixels, and the parser's face outline follows the actual jaw and cheeks, so a fuller or thinner face is covered exactly. Both models are optional and are checked against the CPU when they load.
+- **Identity on the GPU.** The gate's ArcFace recognizer runs on the network queue (2 KB readback a frame or more later) instead of on the CPU in the frame, which removes a ~30 ms hitch every half second. It matches the CPU recognizer (cosine 1.000) and rescores the locked face every 250 ms.
+- **Looks the pack never saw.** While the target stays locked through a look change (glasses, a new haircut, weight, makeup, scene light), the gate learns that look and stores it with the pack (`learned-looks.bin`), so the same character in that look locks again after a cut or a restart. Each track's embeddings are also aggregated over time, which steadies the score at hard angles. Set `VEYRA_FACE_SWAP_LEARN=0` to turn learning off; delete the file to forget the learned looks.
+- **NPC handoff guard.** If the tracker hands the locked face's id to someone else, the gate detects it (the identity jumps and stops matching, or an uncovered face matches nothing) and unlocks, so the swap is not carried onto another character. A target covered by a mask or hands keeps the lock.
+- Fixed: the recognizer's input and output names were hard-coded to one ArcFace export; they are now read from the model.
+- Tests: GPU cases for the swap, hot enable, motion (scale, rotation, exposure and white balance sweep), occlusion (glasses, eye-hole mask, bangs, fuller face, on a strong and a near-threshold base, carried and fresh locks), in-game looks, the network output against the CPU, and performance. The occlusion and recognizer models are not part of the package: place them in `runtime_local/models`.
+
 ## 2.2.18
 
 - Picking a pack at the factory-default identity threshold (0.45) now adopts the pack's enrollment-calibrated default (e.g. 0.23) instead of silently never locking: live cutscene scores land ~0.37, below the generic default. Manually set thresholds are preserved.

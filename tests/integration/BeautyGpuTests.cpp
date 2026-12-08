@@ -258,13 +258,16 @@ struct Gpu {
     }
     bool render(AVFrame* frame, bool reset, sink::RgbaImage& out) {
         pipeline::EnhanceGraph::FrameOutputs outputs;
+        const auto p0 = std::chrono::steady_clock::now();
         if (!graph->process(frame, double(frameId) * 1000.0 / 60.0, reset, outputs, frameId + 1)) return false;
+        lastProcessMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
         ++frameId;
         auto* texture = graph->videoFrameResource(outputs.videoSlot);
         if (!texture) return false;
         if (texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM) return sink::readRgba8(ctx, ring, texture, out);
         return readHalf(texture, out);
     }
+    double lastProcessMs = 0;   // CPU time inside EnhanceGraph::process for the last render()
     Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffer(UINT64 bytes) {
         D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC buffer{}; buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; buffer.Width = bytes;
@@ -1014,10 +1017,17 @@ fs::path swapTestDir() {
     const char* d = std::getenv("VEYRA_SWAP_TEST_DIR");
     return d && *d ? fs::path(d) : fs::path();
 }
+// Looks the gate learned in an earlier case (or run) must not decide this one.
+void forgetLearnedLooks() {
+    const char* dir = std::getenv("VEYRA_FACE_SWAP_DIR");
+    std::error_code ec;
+    if (dir && *dir) fs::remove(fs::path(dir) / "lucia-default" / "learned-looks.bin", ec);
+}
 bool swapInputs(const char* name) {
     if (!swapTestDir().empty() && fs::is_directory(swapTestDir() / "lucia")) {
         // Test packs never touch the user's own runtime_local/face-swap.
         if (!std::getenv("VEYRA_FACE_SWAP_DIR")) _wputenv_s(L"VEYRA_FACE_SWAP_DIR", (swapTestDir() / "face-swap").wstring().c_str());
+        forgetLearnedLooks();
         return true;
     }
     std::printf("NOT RUN %s: VEYRA_SWAP_TEST_DIR (lucia/, negative/, face-swap/) not set\n", name);
@@ -1250,6 +1260,7 @@ int swapMotionCase() {
     check(ok, "swap-motion: locked on the first frame");
     int checkpoints = 0, tracked = 0, relit = 0;
     std::vector<double> frameMs;
+    std::vector<std::string> frameInfo;
     const uint64_t runsBefore = gpu->graph ? gpu->graph->beautySwapRuntime().networkRuns() : 0;
     for (int i = 0; ok && i < 240; ++i) {
         const double t = i / 240.0;
@@ -1265,6 +1276,10 @@ int swapMotionCase() {
         // the swap must be on that very frame, realtime or not.
         ok = frame && gpu->render(frame, i == 149, out);
         frameMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (gpu->graph) {
+            const auto& eng = gpu->graph->beautySwapRuntime();
+            frameInfo.push_back(std::format("{}:proc={:.1f},same={},lock={}", i, gpu->lastProcessMs, eng.lastLaunchSameFrame() ? 1 : 0, eng.lockedTrack()));
+        }
         if (ok && i % 30 == 29) {
             ++checkpoints;
             ok = plainGpu->render(frame, true, plain);
@@ -1301,6 +1316,9 @@ int swapMotionCase() {
         std::printf("METRIC case=swap-motion slowest=");
         for (size_t k = 0; k < std::min<size_t>(5, worst.size()); ++k) std::printf("%s%d:%.1f", k ? "," : "", worst[k], frameMs[size_t(worst[k])]);
         std::printf("\n");
+        for (size_t k = 0; k < std::min<size_t>(5, worst.size()); ++k)
+            if (size_t(worst[k]) < frameInfo.size())
+                std::printf("METRIC case=swap-motion slow %s total=%.1f\n", frameInfo[size_t(worst[k])].c_str(), frameMs[size_t(worst[k])]);
         std::printf("METRIC case=swap-motion frameMs p50=%.2f p99=%.2f max=%.2f networkRuns=%llu networkGpuMs=%.2f asyncQueue=%d\n",
                     pct(0.5), pct(0.99), sorted.back(), static_cast<unsigned long long>(runs), eng.networkGpuMs(), eng.asyncQueue() ? 1 : 0);
         char delayText[32] = {};
@@ -1374,6 +1392,230 @@ double identityCosine(OrtSession* rec, const sink::RgbaImage& img, const float* 
 }
 #endif
 
+// Robustness: what the game can put on or change about the target face.
+// Synthetic overlays drawn from the fitted five points of the base picture:
+//   glasses   dark lenses + frame              (game glasses / sunglasses)
+//   mask      fabric over the face, eye holes  (masks with eye cut-outs)
+//   bangs     hair band over the forehead      (new haircut, fringe)
+//   fuller    lower face widened 18 %          (weight gain)
+// Each variant is checked twice: the lock carried over from the plain face
+// (the face changes while tracked: no reset) and a fresh lock on the variant.
+// Occluder pixels must keep the game's picture; uncovered face pixels must
+// carry the swap.
+struct FivePoints { double x[5] = {}, y[5] = {}; bool ok = false; };
+FivePoints swapPoints(Gpu& gpu) {
+    FivePoints p;
+    std::vector<uint8_t> state;
+    const auto view = gpu.graph->beautySwapDebug();
+    if (!gpu.readBuffer(view.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state) || state.size() < 40 * 4) return p;
+    const float* f = reinterpret_cast<const float*>(state.data());
+    for (int k = 0; k < 5; ++k) { p.x[k] = f[28 + k * 2]; p.y[k] = f[28 + k * 2 + 1]; }
+    p.ok = p.x[1] > p.x[0] && p.y[3] > p.y[0];
+    return p;
+}
+// Draws a variant; `cover` marks the occluder pixels, `face` uncovered skin to check.
+sink::RgbaImage occlusionVariant(const sink::RgbaImage& base, const FivePoints& p, const std::string& kind,
+                                 std::vector<uint8_t>& cover, std::vector<uint8_t>& face) {
+    sink::RgbaImage img = base;
+    const unsigned w = img.width, h = img.height;
+    cover.assign(size_t(w) * h, 0);
+    face.assign(size_t(w) * h, 0);
+    const double ex = (p.x[0] + p.x[1]) * 0.5, ey = (p.y[0] + p.y[1]) * 0.5;
+    const double eyeDist = std::hypot(p.x[1] - p.x[0], p.y[1] - p.y[0]);
+    const double mx = (p.x[3] + p.x[4]) * 0.5, my = (p.y[3] + p.y[4]) * 0.5;
+    const auto put = [&](size_t i, int r, int g, int b, double a) {
+        img.pixels[i * 4 + 0] = uint8_t(img.pixels[i * 4 + 0] * (1 - a) + r * a);
+        img.pixels[i * 4 + 1] = uint8_t(img.pixels[i * 4 + 1] * (1 - a) + g * a);
+        img.pixels[i * 4 + 2] = uint8_t(img.pixels[i * 4 + 2] * (1 - a) + b * a);
+    };
+    if (kind == "fuller") {
+        // Lower face wider: below the eye line, x moves away from the face axis,
+        // ramping to 18 % at the chin (about 1.6 eye distances below the eyes).
+        const sink::RgbaImage src = base;
+        for (unsigned y = 0; y < h; ++y) {
+            const double t = std::clamp((double(y) - ey) / (1.6 * eyeDist), 0.0, 1.0);
+            const double k = 1.0 + 0.18 * t * t;
+            for (unsigned x = 0; x < w; ++x) {
+                const double sx = std::clamp(ex + (double(x) - ex) / k, 0.0, double(w - 1));
+                const unsigned x0 = unsigned(sx), x1 = std::min(x0 + 1, w - 1);
+                const double tx = sx - x0;
+                for (int c = 0; c < 4; ++c)
+                    img.pixels[(size_t(y) * w + x) * 4 + c] = uint8_t(src.pixels[(size_t(y) * w + x0) * 4 + c] * (1 - tx) + src.pixels[(size_t(y) * w + x1) * 4 + c] * tx + 0.5);
+                if (std::hypot(double(x) - mx, double(y) - (my - 0.25 * eyeDist)) < 0.45 * eyeDist) face[size_t(y) * w + x] = 1;
+            }
+        }
+        return img;
+    }
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const double dl = std::hypot(double(x) - p.x[0], double(y) - p.y[0]), dr = std::hypot(double(x) - p.x[1], double(y) - p.y[1]);
+            const double dm = std::hypot(double(x) - mx, double(y) - my);
+            if (kind == "glasses") {
+                const double r = 0.42 * eyeDist;
+                const bool lens = dl < r || dr < r;
+                const bool frame = (dl >= r && dl < r * 1.18) || (dr >= r && dr < r * 1.18) ||
+                                   (std::fabs(double(y) - ey) < 0.05 * eyeDist && std::fabs(double(x) - ex) < 0.5 * eyeDist - r * 0.2);
+                if (frame) { put(i, 12, 12, 14, 1.0); cover[i] = 1; }
+                else if (lens) { put(i, 20, 24, 30, 0.85); cover[i] = 1; }
+                else if (dm < 0.35 * eyeDist) face[i] = 1;
+            } else if (kind == "mask") {
+                const double cx = ex, cy = (ey + my) * 0.5;
+                const double nx = (double(x) - cx) / (1.25 * eyeDist), ny = (double(y) - cy) / (1.55 * eyeDist);
+                const bool hole = dl < 0.3 * eyeDist || dr < 0.3 * eyeDist;
+                if (nx * nx + ny * ny < 1.0 && !hole) {
+                    const int weave = ((x / 3 + y / 3) & 1) ? 8 : 0;   // a little fabric texture
+                    put(i, 70 + weave, 18, 24, 1.0);
+                    cover[i] = 1;
+                } else if (dl < 0.15 * eyeDist || dr < 0.15 * eyeDist) {
+                    face[i] = 1;   // the eyes in the holes
+                }
+            } else if (kind == "bangs") {
+                const double top = ey - 0.45 * eyeDist + 0.08 * eyeDist * std::sin(double(x) * 0.35);
+                if (double(y) < top && std::fabs(double(x) - ex) < 1.15 * eyeDist && double(y) > ey - 1.6 * eyeDist) {
+                    const int strand = int(18.0 * std::sin(double(x) * 0.9));
+                    put(i, 62 + strand, 48 + strand, 38 + strand, 1.0);
+                    cover[i] = 1;
+                } else if (dm < 0.35 * eyeDist) {
+                    face[i] = 1;
+                }
+            }
+        }
+    return img;
+}
+
+std::string what0(const char* tag, const char* kind, bool fresh) {
+    return std::string("swap-occlusion: ") + tag + " " + kind + (fresh ? " (fresh lock)" : " (lock carried)");
+}
+int swapOcclusionCase() {
+    if (!swapInputs("swap-occlusion")) return finish(*std::make_unique<Gpu>(), "swap-occlusion");
+    auto gpu = std::make_unique<Gpu>();
+    auto plainGpu = std::make_unique<Gpu>();
+    // Two bases: the enrolled-quality frame (identity ~0.96) and an in-game
+    // frame that scores near the pack threshold (~0.41), where a look change
+    // can push a fresh lock under it. Fresh locks on the low base are
+    // reported with their margin; carried locks are required on both.
+    struct Base { const char* file; const char* tag; bool strict; };
+    const Base bases[] = {{"images.jpg", "high", true}, {"grand-theft-auto-gta-protagonists-ranked-lucia-caminos.png", "low", false}};
+    int failures = 0;
+    for (const Base& b : bases) {
+    sink::RgbaImage base = loadSwapImage(swapTestDir() / "lucia" / b.file);
+    check(base.width > 0, std::string("swap-occlusion: ") + b.tag + " picture loads");
+    if (!base.width) continue;
+    AVFrame* baseFrame = rgbaFrame(base);
+    sink::RgbaImage out, plain;
+    bool ok = baseFrame && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
+              renderUntilSwapped(*gpu, baseFrame, out, 20, 400, true) > 0 &&
+              plainGpu->start(engine::EnhancementSettings{}, base.width, base.height, false, false);
+    const FivePoints points = ok ? swapPoints(*gpu) : FivePoints{};
+    const float baseScore = ok ? gpu->graph->beautySwapScore() : -1.0f;
+    check(ok && points.ok, std::string("swap-occlusion: ") + b.tag + " base locked and five points read");
+    for (const char* kind : {"glasses", "mask", "bangs", "fuller"}) {
+        if (!points.ok) break;
+        std::vector<uint8_t> cover, face;
+        const sink::RgbaImage variant = occlusionVariant(base, points, kind, cover, face);
+        AVFrame* frame = rgbaFrame(variant);
+        size_t learnedCarried = 0;
+        for (const bool fresh : {false, true}) {
+            bool rendered = frame != nullptr;
+            if (fresh) {
+                rendered = rendered && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
+                           renderUntilSwapped(*gpu, frame, out, 20, 240, true) >= 0;
+            } else {
+                // Back on the plain face, locked, then the change while tracked
+                // (what the gate learns here is what the fresh lock below may use:
+                // a look seen in play, then a cut).
+                forgetLearnedLooks();
+                rendered = rendered && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
+                           renderUntilSwapped(*gpu, baseFrame, out, 20, 400, true) > 0;
+                for (int i = 0; rendered && i < 90; ++i) rendered = gpu->render(frame, false, out);
+            }
+            rendered = rendered && plainGpu->render(frame, true, plain);
+            const bool applied = rendered && gpu->graph->beautySwapApplied();
+            sink::RgbaImage o8 = out, p8 = plain;
+            to8bit(o8); to8bit(p8);
+            double coverDiff = 0, faceDiff = 0;
+            size_t coverN = 0, faceN = 0;
+            for (size_t i = 0; rendered && i < cover.size() && i * 4 + 2 < o8.pixels.size() && i * 4 + 2 < p8.pixels.size(); ++i) {
+                if (!cover[i] && !face[i]) continue;
+                double d = 0;
+                for (int c = 0; c < 3; ++c) d += std::abs(int(o8.pixels[i * 4 + c]) - int(p8.pixels[i * 4 + c]));
+                d /= 3.0;
+                if (cover[i]) { coverDiff += d; ++coverN; } else { faceDiff += d; ++faceN; }
+            }
+            coverDiff = coverN ? coverDiff / double(coverN) : 0.0;
+            faceDiff = faceN ? faceDiff / double(faceN) : 0.0;
+            const float score = gpu->graph->beautySwapScore();
+            const size_t learned = gpu->graph->beautySwapLearnedLooks();
+            if (!fresh) learnedCarried = learned;
+            std::printf("METRIC case=swap-occlusion base=%s baseScore=%.3f kind=%s lock=%s applied=%d score=%.3f drop=%.3f coverDiff=%.1f (n=%zu) faceDiff=%.1f (n=%zu) learned=%zu gpuIdentity=%d handoffs=%u results=%llu\n",
+                        b.tag, baseScore, kind, fresh ? "fresh" : "carried", applied ? 1 : 0, score, fresh ? baseScore - score : 0.0f, coverDiff, coverN,
+                        faceDiff, faceN, learned, gpu->graph->beautySwapIdentityGpu() ? 1 : 0, gpu->graph->beautySwapHandoffs(),
+                        static_cast<unsigned long long>(gpu->graph->beautySwapIdentityResults()));
+            check(gpu->graph->beautySwapHandoffs() == 0, what0(b.tag, kind, fresh) + ": no handoff unlock on the target");
+            save(std::string("swap-occlusion-") + b.tag + "-" + kind + (fresh ? "-fresh" : "-carried"), o8);
+            const std::string what = std::string("swap-occlusion: ") + b.tag + " " + kind + (fresh ? " (fresh lock)" : " (lock carried)");
+            // The full-face mask hides most identity cues, and the low base sits
+            // near the threshold: those fresh locks are reported, not required
+            // (the carried lock always is).
+            // A look the gate learned during the carried run must make the fresh
+            // lock (glasses, bangs, weight: the face stays mostly visible).
+            const bool lockRequired = !fresh || (b.strict && std::string(kind) != "mask") || (learnedCarried > 0 && std::string(kind) != "mask");
+            if (lockRequired) { check(applied, what + ": swap applied"); failures += !applied; }
+            if (applied) {
+                if (coverN) check(coverDiff < 12.0, what + ": the occluder keeps the game's pixels");
+                // Under ~500 px (eye holes on a small face) the mean difference is
+                // noise-dominated: reported above, not asserted.
+                if (faceN >= 500) check(faceDiff > 8.0, what + ": the uncovered face carries the swap");
+            }
+        }
+        av_frame_free(&frame);
+    }
+    av_frame_free(&baseFrame);
+    }
+    (void)failures;
+    return finish(*gpu, "swap-occlusion");
+}
+
+// Look robustness: every picture under <test dir>/looks is the same character
+// in a different in-game look (hair styles, braids, lighting, outfits). Each is
+// rendered from a cold start; the case reports the identity score, lock and
+// swap per look, and requires most looks to lock at the pack threshold.
+int swapLooksCase() {
+    if (!swapInputs("swap-looks")) return finish(*std::make_unique<Gpu>(), "swap-looks");
+    std::vector<fs::path> looks;
+    std::error_code ec;
+    for (fs::directory_iterator it(swapTestDir() / "looks", ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".png" || it->path().extension() == ".jpg") looks.push_back(it->path());
+    std::sort(looks.begin(), looks.end());
+    check(!looks.empty(), "swap-looks: look pictures found");
+    auto gpu = std::make_unique<Gpu>();
+    int locked = 0, measured = 0;
+    float worst = 2.0f;
+    for (const auto& path : looks) {
+        sink::RgbaImage image = loadSwapImage(path);
+        if (!image.width) continue;
+        AVFrame* frame = rgbaFrame(image);
+        sink::RgbaImage out;
+        const bool started = frame && gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
+        const int frames = started ? renderUntilSwapped(*gpu, frame, out, 10, 240, true) : -1;
+        const bool applied = frames > 0 && gpu->graph->beautySwapApplied();
+        const float score = started ? gpu->graph->beautySwapScore() : -1.0f;
+        ++measured;
+        locked += applied ? 1 : 0;
+        if (score >= 0.0f) worst = std::min(worst, score);
+        std::printf("METRIC case=swap-looks look=%s %ux%u locked=%d applied=%d score=%.3f\n", path.filename().string().c_str(), image.width,
+                    image.height, gpu->graph && gpu->graph->beautySwapLocked() ? 1 : 0, applied ? 1 : 0, score);
+        sink::RgbaImage o8 = out;
+        to8bit(o8);
+        save("swap-looks-" + path.stem().string(), o8);
+        av_frame_free(&frame);
+    }
+    std::printf("METRIC case=swap-looks locked=%d/%d worstScore=%.3f\n", locked, measured, worst);
+    check(measured > 0 && locked * 10 >= measured * 8, "swap-looks: at least 80% of the looks lock and swap");
+    return finish(*gpu, "swap-looks");
+}
+
 int swapDumpCase() {
     if (!swapInputs("swap-dump")) return finish(*std::make_unique<Gpu>(), "swap-dump");
     auto gpu = std::make_unique<Gpu>();
@@ -1396,6 +1638,27 @@ int swapDumpCase() {
             save(stem + "-output", tensorImage(outBytes, view.size, view.outScale, view.outBias));
             to8bit(out);
             save(stem + "-frame", out);
+            // The paste mask (occluder + parser) of that output: white = swapped.
+            std::vector<uint8_t> occ;
+            if (view.occlusion && gpu->readBuffer(view.occlusion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, occ) && occ.size() >= 256u * 256u * 4u) {
+                const float* m = reinterpret_cast<const float*>(occ.data());
+                sink::RgbaImage maskImage;
+                maskImage.width = maskImage.height = 256;
+                maskImage.pixels.assign(size_t(256) * 256 * 4, 255);
+                double sum = 0.0, centre = 0.0;
+                for (size_t i = 0; i < size_t(256) * 256; ++i) {
+                    const float v = std::clamp(m[i], 0.0f, 1.0f);
+                    sum += v;
+                    const size_t x = i % 256, y = i / 256;
+                    if (x >= 96 && x < 160 && y >= 96 && y < 160) centre += v;
+                    for (int c = 0; c < 3; ++c) maskImage.pixels[i * 4 + size_t(c)] = uint8_t(v * 255.0f + 0.5f);
+                }
+                std::printf("METRIC case=swap-dump occlusion coverage=%.3f centre=%.3f\n", sum / 65536.0, centre / 4096.0);
+                check(centre / 4096.0 > 0.8, std::string("swap-dump: the paste mask covers the face centre (") + name + ")");
+                save(stem + "-mask", maskImage);
+            } else {
+                std::printf("METRIC case=swap-dump occlusion=none\n");
+            }
 #if VEYRA_BEAUTY_HAS_ORT
             // The same bound tensors through the CPU provider: separates a
             // network/conditioning fault from a GPU binding/ordering fault.
@@ -1538,6 +1801,8 @@ std::vector<Case> cases() {
     c.push_back({"swap-motion", [] { return swapMotionCase(); }});
     c.push_back({"swap-bench", [] { return swapBenchCase(); }});
     c.push_back({"swap-dump", [] { return swapDumpCase(); }});
+    c.push_back({"swap-occlusion", [] { return swapOcclusionCase(); }});
+    c.push_back({"swap-looks", [] { return swapLooksCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

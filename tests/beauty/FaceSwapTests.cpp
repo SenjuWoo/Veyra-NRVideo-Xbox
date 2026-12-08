@@ -1,6 +1,7 @@
 // Targeted face swap, pure CPU pieces: pack loading, identity gate, pose
 // picking, the crop affine, and the beauty settings v35 round-trip.
 #include "veyra/beauty/FaceSwapGate.h"
+#include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapPack.h"
 #include "veyra/engine/BeautySettings.h"
 
@@ -283,6 +284,108 @@ static void testSettingsRoundTrip() {
     CHECK(!outOfRange.validate().empty());
 }
 
+// Synthetic identities: unit vectors along mixed axes; `mix` of 0 is the
+// person, rising mix moves toward another identity (a look change or a
+// different face).
+static FaceSwapEmbedding identity(int axis, int other = -1, float mix = 0.0f) {
+    FaceSwapEmbedding raw{};
+    raw[size_t(axis)] = 1.0f - mix;
+    if (other >= 0) raw[size_t(other)] = mix;
+    FaceSwapEmbedding n{};
+    faceSwapNormalize(raw, n);
+    return n;
+}
+
+static void testLooks() {
+    FaceSwapLooks looks;
+    CHECK(looks.best(identity(0)) == -1.0f);
+    CHECK(looks.learn(identity(0, 1, 0.5f), 0.4f));          // novel vs the pack (0.4): learned
+    CHECK(!looks.learn(identity(0, 1, 0.52f), 0.4f));        // the same look again: not novel
+    CHECK(!looks.learn(identity(2), 0.8f));                  // already close to a pack reference
+    CHECK(looks.size() == 1);
+    for (int i = 0; i < int(FaceSwapLooks::kMaxLooks) + 4; ++i) looks.learn(identity(10 + i), 0.0f);
+    CHECK(looks.size() == FaceSwapLooks::kMaxLooks);         // bounded, oldest replaced
+    CHECK(looks.best(identity(0, 1, 0.5f)) < 0.5f);          // the first look was the oldest
+    CHECK(near(looks.best(identity(10 + int(FaceSwapLooks::kMaxLooks) + 3)), 1.0f));
+    const auto dir = fs::temp_directory_path() / "veyra-face-swap-looks-test";
+    fs::create_directories(dir);
+    const auto file = dir / "learned-looks.bin";
+    std::string error;
+    CHECK(looks.save(file, error) && !looks.dirty());
+    FaceSwapLooks loaded;
+    CHECK(loaded.load(file, error) && loaded.size() == looks.size());
+    CHECK(near(loaded.best(identity(10 + int(FaceSwapLooks::kMaxLooks) + 3)), 1.0f));
+    writeBytes(file, {'b', 'a', 'd'});
+    CHECK(!loaded.load(file, error) && loaded.size() == 0);   // a damaged file is ignored, not trusted
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    CHECK(loaded.load(dir / "missing.bin", error));            // nothing learned yet is fine
+}
+
+static void testIdentityStep() {
+    // References: the pack knows person 0 (one look).
+    const auto pack = [](const FaceSwapEmbedding& e) { return e[0] > 0 ? e[0] : 0.0f; };
+    const float threshold = 0.23f;
+    FaceSwapIdentityTrack t;
+    // Not locked: plain scoring and aggregation.
+    auto s = faceSwapIdentityStep(t, identity(0, 1, 0.55f), pack, pack(identity(0, 1, 0.55f)), -1.0f, threshold, -1.0f, -1.0, 0.0);
+    CHECK(!s.handoff && !s.learn && t.frame > 0.6f);
+    s = faceSwapIdentityStep(t, identity(0, 1, 0.6f), pack, pack(identity(0, 1, 0.6f)), -1.0f, threshold, -1.0f, -1.0, 250.0);
+    CHECK(t.aggregate > 0.0f && t.effective >= t.frame);
+    // Locked, the look drifts (glasses / new hair): same person, visible face,
+    // well past the learn delay -> learned once it is novel.
+    FaceSwapIdentityTrack lk;
+    for (int i = 0; i < 4; ++i) {
+        const float mix = 0.3f + 0.08f * float(i);
+        faceSwapIdentityStep(lk, identity(0, 3, mix), pack, pack(identity(0, 3, mix)), -1.0f, threshold, 0.9f, 2000.0 + 250.0 * i, 250.0 * i);
+    }
+    s = faceSwapIdentityStep(lk, identity(0, 3, 0.62f), pack, pack(identity(0, 3, 0.62f)), -1.0f, threshold, 0.9f, 3500.0, 1250.0);
+    CHECK(!s.handoff && s.learn);
+    // ... but not under a mask (low visibility) or right after the lock.
+    FaceSwapIdentityTrack masked = lk;
+    s = faceSwapIdentityStep(masked, identity(0, 3, 0.64f), pack, pack(identity(0, 3, 0.64f)), -1.0f, threshold, 0.3f, 3750.0, 1500.0);
+    CHECK(!s.learn && !s.handoff);
+    FaceSwapIdentityTrack early = lk;
+    s = faceSwapIdentityStep(early, identity(0, 3, 0.64f), pack, pack(identity(0, 3, 0.64f)), -1.0f, threshold, 0.9f, 400.0, 1500.0);
+    CHECK(!s.learn);
+    // A full mask: every score near zero, the face mostly hidden -> the lock stays.
+    FaceSwapIdentityTrack covered = lk;
+    for (int i = 0; i < 6; ++i) {
+        s = faceSwapIdentityStep(covered, identity(0, 5, 0.97f), pack, pack(identity(0, 5, 0.97f)), -1.0f, threshold, 0.2f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
+        CHECK(!s.handoff);
+    }
+    // The tracker hands the id to someone else (an NPC walks through): the
+    // embedding jumps and matches nothing -> handoff on the second result.
+    FaceSwapIdentityTrack handed = lk;
+    s = faceSwapIdentityStep(handed, identity(7), pack, 0.0f, -1.0f, threshold, -1.0f, 4000.0, 2000.0);
+    CHECK(!s.handoff);
+    s = faceSwapIdentityStep(handed, identity(7, 8, 0.1f), pack, 0.0f, -1.0f, threshold, -1.0f, 4250.0, 2250.0);
+    CHECK(s.handoff);    // the break, confirmed by a second result matching nothing
+    CHECK(handed.bestPack <= 0.01f && handed.effective < threshold);   // the old face's evidence is dropped
+    // Same NPC seen uncovered (visible share known): the same two results.
+    FaceSwapIdentityTrack handed2 = lk;
+    s = faceSwapIdentityStep(handed2, identity(7), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0, 2000.0);
+    CHECK(!s.handoff);
+    s = faceSwapIdentityStep(handed2, identity(7, 8, 0.1f), pack, 0.0f, -1.0f, threshold, 0.9f, 4250.0, 2250.0);
+    CHECK(s.handoff);
+    // A mask the occluder only half sees (visible 0.64, measured on a drawn
+    // eye-hole mask); the first result still carries the unmasked visibility.
+    FaceSwapIdentityTrack halfSeen = lk;
+    s = faceSwapIdentityStep(halfSeen, identity(9, 0, 0.14f), pack, 0.14f, -1.0f, threshold, 0.95f, 4000.0, 2000.0);
+    CHECK(!s.handoff);
+    for (int i = 1; i < 6; ++i) {
+        s = faceSwapIdentityStep(halfSeen, identity(9, 0, 0.14f), pack, 0.14f, -1.0f, threshold, 0.64f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
+        CHECK(!s.handoff);
+    }
+    // The target puts on a mask in shot: the embedding jumps too, but the
+    // face is covered -> no handoff however long it lasts.
+    FaceSwapIdentityTrack maskOn = lk;
+    for (int i = 0; i < 6; ++i) {
+        s = faceSwapIdentityStep(maskOn, identity(9, 0, 0.05f), pack, pack(identity(9, 0, 0.05f)), -1.0f, threshold, 0.25f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
+        CHECK(!s.handoff && !s.learn);
+    }
+}
+
 int main() {
     testPackLoad();
     testGate();
@@ -290,6 +393,8 @@ int main() {
     testPosePick();
     testAffine();
     testSettingsRoundTrip();
+    testLooks();
+    testIdentityStep();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

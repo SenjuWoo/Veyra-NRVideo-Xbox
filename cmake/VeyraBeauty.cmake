@@ -16,6 +16,7 @@ target_sources(veyra_pipeline PRIVATE
   src/beauty/FaceSwapPack.cpp
   src/beauty/FaceSwapModels.cpp
   src/beauty/FaceSwapGate.cpp
+  src/beauty/FaceSwapLooks.cpp
   src/beauty/FaceSwapScorer.cpp
   src/beauty/FaceSwapEngine.cpp
   src/beauty/OrtRuntime.cpp
@@ -32,8 +33,8 @@ foreach(kernel Crop Conv Depthwise Pointwise Decode)
   add_dependencies(veyra_pipeline veyra_shader_beauty_mesh_${lower})
 endforeach()
 # Face tracking, the node passes (region, statistics, blur, apply, swap) and the
-# swap engine (align, pack, statistics, post).
-foreach(stage Track Roi Stats Blur Apply Swap SwapAlign SwapPack SwapStats SwapPost)
+# swap engine (align, pack, statistics, post, identity crop).
+foreach(stage Track Roi Stats Blur Apply Swap SwapAlign SwapPack SwapStats SwapPost SwapEmbed SwapMaskPrep SwapMaskResolve)
   string(TOLOWER "${stage}" lower)
   veyra_add_compute_shader(veyra_shader_beauty_${lower} Beauty${stage})
   add_dependencies(veyra_pipeline veyra_shader_beauty_${lower})

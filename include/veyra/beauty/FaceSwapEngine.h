@@ -108,6 +108,34 @@ public:
     // lock exists): the paste may blend.
     bool faceReady() const { return faceReady_; }
 
+    // Identity scoring for the gate (ArcFace on DirectML, the recognizer the
+    // pack's embeddings were made with). recordIdentity cuts up to
+    // kIdentityBatch 112 x 112 crops from the source on the graph list;
+    // runIdentity (after that list is submitted) queues the recognizer on the
+    // network queue; takeIdentity returns the embeddings of a finished
+    // request a frame or more later (2 KB readback per crop, no CPU wait).
+    static constexpr uint32_t kIdentityBatch = 4;
+    struct IdentityCrop {
+        uint32_t trackId = 0;
+        std::array<float, 6> invM{};   // crop pixel centre -> source pixel (pixel i at coordinate i)
+    };
+    struct IdentityResult {
+        uint32_t trackId = 0;
+        std::array<float, 512> embedding{};   // raw recognizer output (not normalized)
+    };
+    bool identityReady() const;
+    bool identityBusy() const { return idInflight_ || (idRecorded_ && idRecordedFrame_ == frame_); }   // one request at a time
+    bool recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source, uint32_t width,
+                        uint32_t height, float workingToWhite, uint32_t slot, const std::vector<IdentityCrop>& crops);
+    bool identityRecorded() const { return idRecorded_; }
+    void runIdentity();
+    bool takeIdentity(std::vector<IdentityResult>& out);
+    uint64_t identityRuns() const { return idRuns_; }
+    // Visible share of the inner face (eyes, nose, mouth) in the paste mask
+    // of the newest swap output: 1 = nothing in front of the face, low = a
+    // mask, hands or hair cover it. -1 without masks or before an output.
+    float faceVisibility() const;
+
     // Diagnostics.
     std::string describe() const;
     const std::string& error() const { return error_; }
@@ -115,6 +143,8 @@ public:
     double networkGpuMs() const { return netGpuMs_; }      // last measured network GPU time
     uint64_t networkRuns() const { return netRuns_; }       // finished runs since the engine was created
     bool asyncQueue() const { return netQueue_ != nullptr; }
+    bool lastLaunchSameFrame() const { return !launchAsync_; }  // diagnostics: the last launch ran same-frame
+    uint32_t lockedTrack() const { return lastLockedId_; }
     // Test hook: the network tensors (UAV state between frames) and how to
     // decode them (sRGB = value * scale + bias), plus the state buffer.
     struct DebugView {
@@ -122,6 +152,7 @@ public:
         ID3D12Resource* output = nullptr;
         ID3D12Resource* state = nullptr;
         ID3D12Resource* source = nullptr;   // the bound "source" tensor (model only)
+        ID3D12Resource* occlusion = nullptr;   // paste mask of that output, 256 x 256 float (masks only)
         std::string label;
         uint32_t size = 0;
         std::array<float, 3> inScale{}, inBias{}, outScale{}, outBias{};
@@ -129,6 +160,10 @@ public:
     DebugView debugView() const;
     void shutdown();
 
+    // Occluder / face-parser sessions (defined in the .cpp; public so the
+    // loader helpers there can fill it).
+    struct MaskModels;
+    struct IdentityModel;
 private:
     struct Instance;
     struct Prepared;
@@ -161,6 +196,7 @@ private:
     int latestOutput_ = -1;          // -1: none usable
     uint64_t latestGen_ = 0, gen_ = 1;
     uint32_t launchOutput_ = 0;      // output the pending run() writes
+    uint64_t outputDone_[2] = {};    // done value of the run that last wrote each output
     bool launchPending_ = false, launchAsync_ = true;
     bool faceReady_ = false;
     uint32_t lastLockedId_ = 0;
@@ -203,8 +239,21 @@ private:
         uint32_t output = 0;
         uint64_t launchValue = 0, doneValue = 0;
         bool timed = false, realtime = false;
+        bool identity = false;   // a recognizer request (doneValue on idDoneFence_)
     };
     void launchLoop();
+    void runMasks(Instance& inst, uint32_t output, uint64_t doneValue);
+    pipeline::ComputePass maskPrep_, maskResolve_;
+    bool masksEnabled_ = true;
+    void runIdentityJob(const NetJob& job);
+    pipeline::ComputePass embed_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> idDoneFence_;
+    uint64_t idDoneValue_ = 0, idInflightDone_ = 0, idRuns_ = 0;
+    bool idRecorded_ = false, idInflight_ = false;
+    uint64_t idRecordedFrame_ = 0;              // frame_ of the recorded request (an unsubmitted one goes stale)
+    std::shared_ptr<Instance> idInstance_;      // instance of the recorded / in-flight request
+    std::vector<uint32_t> idTracks_;            // track id per batch row of that request
+    std::vector<ID3D12Resource*> idSources_;    // per set: the embed source view's resource
     std::thread netThread_;
     std::mutex netMutex_;
     std::condition_variable netCv_;

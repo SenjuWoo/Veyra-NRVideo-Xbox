@@ -20,8 +20,19 @@ An Xbox-focused fork of Veyra for Windows 11 and NVIDIA GPUs. It adds a 1440p Re
 | **Stream health in the log** | Records the delivered frame rate, bitrate, drops and decode time once a minute. |
 | **Example presets** | Six presets: a 60/90/120/240 fps ladder, a 240 fps HDR-input variant, and a 240 fps Ultra (denoise + DLSS + super resolution). |
 | **VRAM protection** | Optional fullscreen protection follows the current Windows GPU budget and keeps the stream active when returning to a window. |
+| **Targeted face swap (beta)** | Replaces one chosen character's face with another face in real time on the GPU. It follows head turns, camera moves, lighting and time of day, keeps hair, glasses, masks and hands in front of the face, and learns new looks of the character (haircut, weight, glasses) while you play. |
 
 The official 2.2.5 package already ships the current NVIDIA DLSS Super Resolution runtime (310.9.16). At native 1440p on a 1440p display, you can leave Super Resolution off. Enable frame generation for smoother motion, or leave it off when you want the shortest processing path. The console determines the stream codec and bitrate. One live Series X test delivered H.264 at 2560×1440 and about 59.5 decoded fps. Individual games can render at a lower frame rate.
+
+## Targeted face swap (beta)
+
+The swap replaces only the character you enroll; every other face stays untouched. It runs inside the Beauty layer.
+
+1. Place the models in `runtime_local/models` (they are not part of the package): one swapper (`hyperswap_1a_256.onnx`, `inswapper_128.onnx`, `simswap_256.onnx` or `uniface_256.onnx`), the recognizer `face_recognition_w600k_r50.onnx`, and optionally the occlusion models `xseg_3.onnx` and `bisenet_resnet_34.onnx`, which keep hair, glasses, masks and hands in front of the face.
+2. In the Beauty layer, build a pack: a target folder with screenshots of the character to replace, a source folder with photos of the replacement face, and a pack name.
+3. Pick the pack (this turns the swap on) and adjust the identity match if the character does not lock. The status line shows the live identity score.
+
+While the character stays locked through a look change, the swap learns that look and saves it with the pack as `learned-looks.bin`. Delete that file to forget the learned looks, or set the environment variable `VEYRA_FACE_SWAP_LEARN=0` to turn learning off. In the live preview the swap network runs on its own GPU queue and never holds up a frame; exports and stills render the swap in the same frame.
 
 ## Get started
 

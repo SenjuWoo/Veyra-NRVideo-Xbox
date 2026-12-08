@@ -18,7 +18,7 @@ cbuffer Params : register(b0) {
     uint pSize; uint pFaceSize; uint pHdr; uint pHasMask;
     float pScale0; float pScale1; float pScale2; float pBias0;
     float pBias1; float pBias2; float pRelight; float pEma;
-    float pEdge; uint pRelightOff; float pPad0; float pPad1;
+    float pEdge; uint pRelightOff; uint pHasOcc; float pPad1;
 };
 
 // All engine buffers stay in the UAV state (ONNX Runtime needs its tensors there).
@@ -26,6 +26,7 @@ RWByteAddressBuffer Tensor : register(u0);   // network output, NCHW
 RWByteAddressBuffer Mask : register(u1);     // optional [1, 1, S, S]
 RWTexture2D<float4> Face : register(u2);
 RWByteAddressBuffer State : register(u3);
+RWByteAddressBuffer Occ : register(u4);      // occlusion / region paste mask, 256 x 256 (pHasOcc)
 
 float3 Texel(int2 p) {
     p = clamp(p, 0, int(pSize) - 1);
@@ -36,6 +37,11 @@ float3 Texel(int2 p) {
 float MaskTexel(int2 p) {
     p = clamp(p, 0, int(pSize) - 1);
     return asfloat(Mask.Load((uint(p.y) * pSize + uint(p.x)) * 4));
+}
+
+float OccTexel(int2 p) {
+    p = clamp(p, 0, 255);
+    return asfloat(Occ.Load((uint(p.y) * 256u + uint(p.x)) * 4));
 }
 
 float GridRatio(float2 uv, float lumaGain) {
@@ -88,6 +94,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (pHasMask != 0u) {
         const float m = lerp(lerp(MaskTexel(q0), MaskTexel(q0 + int2(1, 0)), t.x), lerp(MaskTexel(q0 + int2(0, 1)), MaskTexel(q0 + int2(1, 1)), t.x), t.y);
         alpha *= saturate(m);
+    }
+    if (pHasOcc != 0u) {
+        // Hair, bangs, glasses, masks, hats, hands: the game's pixels stay where
+        // the occluder / parser say the face is covered or is not face.
+        const float2 o = uv * 256.0 - 0.5;
+        const int2 o0 = int2(floor(o));
+        const float2 to = o - float2(o0);
+        alpha *= saturate(lerp(lerp(OccTexel(o0), OccTexel(o0 + int2(1, 0)), to.x), lerp(OccTexel(o0 + int2(0, 1)), OccTexel(o0 + int2(1, 1)), to.x), to.y));
     }
     float4 result = float4(max(c, 0.0), alpha);
     if (State.Load(kSwapReset * 4) == 0u && State.Load(kSwapFrames * 4) > 0u)

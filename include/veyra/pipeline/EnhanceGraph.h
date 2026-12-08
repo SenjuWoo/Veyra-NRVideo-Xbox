@@ -13,6 +13,7 @@
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapPack.h"
 #include "veyra/beauty/FaceSwapScorer.h"
+#include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapEngine.h"
 #include "veyra/pipeline/NrInstance.h"
 #include "veyra/pipeline/ResolutionPlan.h"
@@ -41,6 +42,8 @@
 #include "veyra/pipeline/ResetCoordinator.h"
 #include "veyra/diagnostics/DiagnosticEvent.h"
 #include <functional>
+#include <chrono>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -1035,6 +1038,12 @@ public:
     bool beautyNodesActive() const { return beautyNodesActive_; }
     bool beautySwapLocked() const { return swapLockedSlot_ >= 0; }
     float beautySwapScore() const { return swapLockedSlot_ >= 0 ? swapLockedIdentity_ : swapBestIdentity_; }
+    // Gate diagnostics (tests): learned looks of the pack, handoff unlocks,
+    // recognizer results, and whether the recognizer runs on the GPU.
+    size_t beautySwapLearnedLooks() const { return swapLooks_.size(); }
+    uint32_t beautySwapHandoffs() const { return swapHandoffs_; }
+    uint64_t beautySwapIdentityResults() const { return swapIdentityResults_; }
+    bool beautySwapIdentityGpu() const { return swapEngine_.identityReady(); }
     bool beautySwapReady() const { return swapPackOk_ && swapEngine_.ready(); }
     // The swap engine blended a face into the last frame / its model and timing.
     bool beautySwapApplied() const { return swapEngineOn_; }
@@ -1422,8 +1431,24 @@ private:
     float swapLockedIdentity_ = -1.0f;
     float swapBestIdentity_ = -1.0f;  // best known identity cosine this eval (for status/diagnostics when unlocked)
     bool swapEngineOn_ = false;        // the engine ran for this frame (the passes blend its face)
-    struct SwapIdentityScore { float score = -1.0f; double ptsMs = 0.0; };
+    struct SwapIdentityScore {
+        float score = -1.0f;    // what the gate sees (sticky upward while the track is locked)
+        double ptsMs = 0.0;     // media time of the last result
+        beauty::FaceSwapIdentityTrack evidence;
+    };
     std::map<uint32_t, SwapIdentityScore> swapIdentityCache_;
+    // One recognizer result (GPU or CPU scorer) for a track: scores, template
+    // aggregation, look learning and the locked track's handoff guard.
+    void applySwapIdentity(uint32_t trackId, const std::array<float, 512>& raw, double ptsMs);
+    void flushSwapLooks(bool force);
+    beauty::FaceSwapLooks swapLooks_{};
+    std::filesystem::path swapLooksFile_;
+    bool swapLearnEnabled_ = true;
+    std::chrono::steady_clock::time_point swapLooksSaved_{};
+    double swapLockedSincePts_ = 0.0;
+    uint32_t swapLockedSinceId_ = 0;
+    uint32_t swapHandoffs_ = 0;
+    uint64_t swapIdentityResults_ = 0;
     struct SwapRoiPending {
         ComPtr<ID3D12Resource> readback;
         uint32_t left = 0, top = 0, width = 0, height = 0, rowPitch = 0, bytesPerPixel = 8;
@@ -1442,7 +1467,7 @@ private:
         return nullptr;
     }
     bool ensureSwapPack();
-    void updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs);
+    void updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs, uint32_t slot);
     void applySwapTarget(BeautyPass& pass);
     ID3D12Resource* beautyOriginalSource_=nullptr;
     bool beautyNodesActive_=false,beautyOriginalValid_=false,beautyDetectFailureLogged_=false;

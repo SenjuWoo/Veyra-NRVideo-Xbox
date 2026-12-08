@@ -308,6 +308,413 @@ std::vector<float> faceSwapWarpToTemplate(const std::vector<uint8_t>& rgba, uint
     return faceSwapWarpPoints(rgba.data(), size, size, size * 4, points, faceSwapTemplatePoints(alignment, float(outSize)), outSize);
 }
 
+namespace {
+// ---- occlusion / region masks -------------------------------------------------
+// FaceFusion's masker contract, run on the network queue after each swap run:
+// XSeg (occluders: hair, glasses, masks, hands) and BiSeNet (face regions:
+// skin, brows, eyes, nose, mouth, lips) on the swap's own target crop, min-
+// combined, blurred and written per output slot. Optional: without the model
+// files the paste keeps its box mask.
+
+#if VEYRA_BEAUTY_HAS_ORT
+// One Run, one input and one output, CPU tensors.
+bool runSingleCpu(OrtSession* session, const std::string& inName, const std::vector<int64_t>& inShape, std::vector<float> input,
+                  const std::string& outName, std::vector<float>& output, std::string& error) {
+    const auto& rt = ort::runtime();
+    OrtMemoryInfo* mem = nullptr;
+    OrtValue* in = nullptr;
+    OrtValue* out = nullptr;
+    const char* inNames[] = {inName.c_str()};
+    const char* outNames[] = {outName.c_str()};
+    bool ok = ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem), "cpu memory", &error) &&
+              ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, input.data(), input.size() * 4, inShape.data(), inShape.size(),
+                                                                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in), "input", &error) &&
+              ort::check(rt.api->Run(session, nullptr, inNames, &in, 1, outNames, 1, &out), "run", &error);
+    if (ok) {
+        float* data = nullptr;
+        OrtTensorTypeAndShapeInfo* info = nullptr;
+        size_t count = 0;
+        ok = ort::check(rt.api->GetTensorMutableData(out, reinterpret_cast<void**>(&data)), "output", &error) && data &&
+             ort::check(rt.api->GetTensorTypeAndShape(out, &info), "output shape", &error) &&
+             ort::check(rt.api->GetTensorShapeElementCount(info, &count), "output count", &error);
+        if (info) rt.api->ReleaseTensorTypeAndShapeInfo(info);
+        if (ok) output.assign(data, data + count);
+    }
+    if (out) rt.api->ReleaseValue(out);
+    if (in) rt.api->ReleaseValue(in);
+    if (mem) rt.api->ReleaseMemoryInfo(mem);
+    return ok;
+}
+
+// The same Run through D3D12 buffers bound with IoBinding on the network queue,
+// read back once (load-time self-check only; the HyperSwap lesson: a fused
+// DirectML graph can be right on CPU tensors and wrong on bound buffers).
+bool runSingleBound(ID3D12Device* device, ID3D12CommandQueue* queue, OrtSession* session, const std::string& inName,
+                    const std::vector<int64_t>& inShape, const std::vector<float>& input, const std::string& outName,
+                    const std::vector<int64_t>& outShape, std::vector<float>& output, std::string& error) {
+    const auto& rt = ort::runtime();
+    size_t outCount = 1;
+    for (auto d : outShape) outCount *= size_t(std::max<int64_t>(d, 1));
+    const uint64_t inBytes = input.size() * 4, outBytes = outCount * 4;
+    auto in = makeBuffer(device, inBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+    auto out = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
+    auto upload = makeBuffer(device, inBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+    auto readback = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    const auto type = queue->GetDesc().Type;
+    if (!in || !out || !upload || !readback || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+        FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) {
+        error = "mask self-check resources";
+        return false;
+    }
+    uint64_t fenceValue = 0;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const auto waitQueue = [&] {
+        if (FAILED(queue->Signal(fence.Get(), ++fenceValue))) return false;
+        if (fence->GetCompletedValue() < fenceValue) {
+            fence->SetEventOnCompletion(fenceValue, event);
+            if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) return false;
+        }
+        return true;
+    };
+    const auto barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER x{};
+        x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
+        list->ResourceBarrier(1, &x);
+    };
+    void* mapped = nullptr;
+    D3D12_RANGE none{0, 0};
+    bool ok = event && SUCCEEDED(upload->Map(0, &none, &mapped)) && mapped;
+    if (ok) {
+        std::memcpy(mapped, input.data(), size_t(inBytes));
+        upload->Unmap(0, nullptr);
+        list->CopyBufferRegion(in.Get(), 0, upload.Get(), 0, inBytes);
+        barrier(in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        barrier(out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ok = SUCCEEDED(list->Close());
+        ID3D12CommandList* lists[] = {list.Get()};
+        if (ok) queue->ExecuteCommandLists(1, lists);
+        ok = ok && waitQueue();
+    }
+    OrtMemoryInfo* memory = nullptr;
+    OrtIoBinding* binding = nullptr;
+    void* allocations[2] = {};
+    OrtValue* values[2] = {};
+    const auto bind = [&](int i, ID3D12Resource* r, const std::vector<int64_t>& shape, uint64_t bytes) {
+        return ort::check(rt.dml->CreateGPUAllocationFromD3DResource(r, &allocations[i]), "GPU allocation", &error) &&
+               ort::check(rt.api->CreateTensorWithDataAsOrtValue(memory, allocations[i], size_t(bytes), shape.data(), shape.size(),
+                                                                 ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &values[i]), "tensor", &error);
+    };
+    ok = ok && ort::check(rt.api->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &memory), "memory info", &error) &&
+         bind(0, in.Get(), inShape, inBytes) && bind(1, out.Get(), outShape, outBytes) &&
+         ort::check(rt.api->CreateIoBinding(session, &binding), "IoBinding", &error) &&
+         ort::check(rt.api->BindInput(binding, inName.c_str(), values[0]), "bind input", &error) &&
+         ort::check(rt.api->BindOutput(binding, outName.c_str(), values[1]), "bind output", &error);
+    for (int repeat = 0; ok && repeat < 3; ++repeat)
+        ok = ort::check(rt.api->RunWithBinding(session, nullptr, binding), "bound run", &error) && waitQueue();
+    if (ok) {
+        ok = SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+        if (ok) {
+            barrier(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(readback.Get(), 0, out.Get(), 0, outBytes);
+            ok = SUCCEEDED(list->Close());
+            ID3D12CommandList* lists[] = {list.Get()};
+            if (ok) queue->ExecuteCommandLists(1, lists);
+            ok = ok && waitQueue();
+        }
+        float* data = nullptr;
+        D3D12_RANGE range{0, SIZE_T(outBytes)};
+        if (ok && SUCCEEDED(readback->Map(0, &range, reinterpret_cast<void**>(&data))) && data) {
+            output.assign(data, data + outCount);
+            readback->Unmap(0, &none);
+        } else {
+            ok = false;
+        }
+    }
+    if (binding) rt.api->ReleaseIoBinding(binding);
+    for (auto* v : values) if (v) rt.api->ReleaseValue(v);
+    for (auto* a : allocations) if (a) rt.dml->FreeGPUAllocation(a);
+    if (memory) rt.api->ReleaseMemoryInfo(memory);
+    if (event) CloseHandle(event);
+    return ok;
+}
+#endif
+
+} // namespace
+
+// Mask models prepared on the load worker (sessions on the network queue).
+struct FaceSwapEngine::MaskModels {
+    struct Model {
+        std::string label, inName, outName;
+        std::vector<int64_t> inShape, outShape;
+#if VEYRA_BEAUTY_HAS_ORT
+        OrtSession* session = nullptr;
+#endif
+        bool ready() const {
+#if VEYRA_BEAUTY_HAS_ORT
+            return session != nullptr;
+#else
+            return false;
+#endif
+        }
+    };
+    Model occluder, parser;
+    uint32_t parserClasses = 19, parserSize = 512;
+    std::string notes;
+    ~MaskModels() {
+#if VEYRA_BEAUTY_HAS_ORT
+        const auto& rt = ort::runtime();
+        if (!rt.api) return;
+        if (occluder.session) rt.api->ReleaseSession(occluder.session);
+        if (parser.session) rt.api->ReleaseSession(parser.session);
+#endif
+    }
+};
+
+namespace {
+#if VEYRA_BEAUTY_HAS_ORT
+// Loads one mask model on DirectML (batch pinned to 1, float32 IO checked)
+// and compares it with the CPU on the probes; a mismatch retries without graph
+// fusion, then gives the model up (the paste works without it).
+bool loadMaskModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* queue, const std::filesystem::path& path,
+                   const std::vector<std::vector<float>>& probes, bool parser, bool selfCheck, FaceSwapEngine::MaskModels::Model& model,
+                   std::string& notes) {
+    const auto& rt = ort::runtime();
+    std::string error;
+    model.label = runtime::pathUtf8(path.filename());
+    OrtSession* cpu = ort::createCpuSession(path, 0, error);
+    if (!cpu) { notes += std::format(", {} unusable ({})", model.label, error); return false; }
+    const auto ins = ort::sessionShapes(cpu, true, error);
+    const auto outs = ort::sessionShapes(cpu, false, error);
+    const int64_t side = parser ? 512 : 256;
+    std::vector<std::pair<std::string, int64_t>> pins;
+    bool shapeOk = ins.size() == 1 && !outs.empty() && ins[0].dims.size() == 4 && ins[0].type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+                   outs[0].type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    if (shapeOk) {
+        model.inName = ins[0].name;
+        model.outName = outs[0].name;
+        // Expected: parser NCHW [1, 3, 512, 512]; occluder NHWC [1, 256, 256, 3].
+        const int64_t want[4] = {1, parser ? 3 : side, side, parser ? side : 3};
+        for (size_t d = 0; d < 4; ++d) {
+            if (ins[0].dims[d] < 0 && d < ins[0].symbolic.size() && !ins[0].symbolic[d].empty()) pins.emplace_back(ins[0].symbolic[d], want[d]);
+            else if (ins[0].dims[d] >= 0 && ins[0].dims[d] != want[d]) shapeOk = false;
+        }
+        model.inShape.assign(want, want + 4);
+    }
+    if (!shapeOk) {
+        notes += std::format(", {} has an unexpected input ({})", model.label, ort::formatShapes(ins));
+        rt.api->ReleaseSession(cpu);
+        return false;
+    }
+    std::vector<std::vector<float>> reference;
+    std::vector<int64_t> outShape;
+    for (const auto& probe : probes) {
+        std::vector<float> out;
+        if (!runSingleCpu(cpu, model.inName, model.inShape, probe, model.outName, out, error)) break;
+        reference.push_back(std::move(out));
+    }
+    rt.api->ReleaseSession(cpu);
+    if (reference.size() != probes.size() || reference.empty()) { notes += std::format(", {} CPU run failed ({})", model.label, error); return false; }
+    const size_t outCount = reference[0].size();
+    if (parser) {
+        model.outShape = {1, int64_t(outCount / size_t(side * side)), side, side};
+        if (outCount % size_t(side * side) != 0 || model.outShape[1] < 14) { notes += std::format(", {} output size {} unexpected", model.label, outCount); return false; }
+    } else {
+        model.outShape = {1, side, side, 1};
+        if (outCount != size_t(side * side)) { notes += std::format(", {} output size {} unexpected", model.label, outCount); return false; }
+    }
+    using Config = std::vector<std::pair<const char*, const char*>>;
+    const Config configs[] = {{}, {{"ep.dml.disable_graph_fusion", "1"}}};
+    for (const auto& config : configs) {
+        OrtSessionOptions* options = nullptr;
+        bool made = ort::check(rt.api->CreateSessionOptions(&options), "options", &error) &&
+                    ort::check(rt.api->DisableMemPattern(options), "mem pattern", &error) &&
+                    ort::check(rt.api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), "mode", &error) &&
+                    ort::check(rt.api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), "optimization", &error);
+        for (const auto& [name, value] : pins) made = made && ort::check(rt.api->AddFreeDimensionOverrideByName(options, name.c_str(), value), "pin", &error);
+        for (const auto& [k, v] : config) made = made && ort::check(rt.api->AddSessionConfigEntry(options, k, v), "config", &error);
+        made = made && ort::check(rt.dml->SessionOptionsAppendExecutionProvider_DML1(options, dml, queue), "DML EP", &error) &&
+               ort::check(rt.api->CreateSession(rt.env, path.c_str(), options, &model.session), "CreateSession", &error);
+        if (options) rt.api->ReleaseSessionOptions(options);
+        if (!made) { if (model.session) { rt.api->ReleaseSession(model.session); model.session = nullptr; } continue; }
+        // Bound DirectML vs CPU on every probe: occluder mean |diff|, parser
+        // argmax agreement.
+        double worst = 0.0;
+        for (size_t p = 0; p < probes.size() && worst < 1.0; ++p) {
+            std::vector<float> gpu;
+            if (!runSingleBound(device, queue, model.session, model.inName, model.inShape, probes[p], model.outName, model.outShape, gpu, error) ||
+                gpu.size() != reference[p].size()) { worst = 1.0; break; }
+            if (!selfCheck) break;
+            if (parser) {
+                const size_t plane = size_t(side * side), classes = gpu.size() / plane;
+                size_t disagree = 0;
+                for (size_t i = 0; i < plane; ++i) {
+                    size_t a = 0, b = 0;
+                    for (size_t c = 1; c < classes; ++c) {
+                        if (gpu[c * plane + i] > gpu[a * plane + i]) a = c;
+                        if (reference[p][c * plane + i] > reference[p][b * plane + i]) b = c;
+                    }
+                    disagree += a != b;
+                }
+                worst = std::max(worst, double(disagree) / double(plane));
+            } else {
+                double sum = 0.0;
+                for (size_t i = 0; i < gpu.size(); ++i)
+                    sum += std::isfinite(gpu[i]) ? std::fabs(std::clamp(gpu[i], 0.0f, 1.0f) - std::clamp(reference[p][i], 0.0f, 1.0f)) : 1.0;
+                worst = std::max(worst, sum / double(gpu.size()));
+            }
+        }
+        log::info("beauty-swap", std::format("{}: DirectML vs CPU {} {:.4f}{}", model.label, parser ? "label disagreement" : "mean difference", worst,
+                                             config.empty() ? "" : " (graph fusion off)"));
+        if (worst <= 0.02) {
+            notes += std::format(", {}{}", model.label, config.empty() ? "" : " (fusion off)");
+            return true;
+        }
+        rt.api->ReleaseSession(model.session);
+        model.session = nullptr;
+    }
+    notes += std::format(", {} rejected (DirectML mismatch or load failure: {})", model.label, error);
+    return false;
+}
+#endif
+} // namespace
+
+// Recognizer for the gate on DirectML (prepared on the load worker, run on the
+// network queue). Batch pinned to kIdentityBatch when the model's batch is
+// symbolic, else 1.
+struct FaceSwapEngine::IdentityModel {
+    std::string label, inName, outName;
+    uint32_t batch = 1;
+#if VEYRA_BEAUTY_HAS_ORT
+    OrtSession* session = nullptr;
+#endif
+    bool ready() const {
+#if VEYRA_BEAUTY_HAS_ORT
+        return session != nullptr;
+#else
+        return false;
+#endif
+    }
+    ~IdentityModel() {
+#if VEYRA_BEAUTY_HAS_ORT
+        const auto& rt = ort::runtime();
+        if (rt.api && session) rt.api->ReleaseSession(session);
+#endif
+    }
+};
+
+namespace {
+#if VEYRA_BEAUTY_HAS_ORT
+// `probes`: 112 x 112 NCHW crops in the gate's normalisation. The DirectML
+// embeddings must match the CPU ones (cosine >= 0.999 per crop); a mismatch
+// retries without graph fusion, then leaves the gate on its CPU scorer.
+bool loadIdentityModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* queue, const std::filesystem::path& path,
+                       const std::vector<std::vector<float>>& probes, bool selfCheck, FaceSwapEngine::IdentityModel& model, std::string& notes) {
+    const auto& rt = ort::runtime();
+    std::string error;
+    model.label = runtime::pathUtf8(path.filename());
+    if (probes.empty()) { notes += ", identity scorer: no probe crops"; return false; }
+    OrtSession* cpu = ort::createCpuSession(path, 0, error);
+    if (!cpu) { notes += std::format(", identity scorer: {} unusable ({})", model.label, error); return false; }
+    const auto ins = ort::sessionShapes(cpu, true, error);
+    const auto outs = ort::sessionShapes(cpu, false, error);
+    std::vector<std::pair<std::string, int64_t>> pins;
+    bool shapeOk = ins.size() == 1 && !outs.empty() && ins[0].dims.size() == 4 && ins[0].type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+                   outs[0].type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && (ins[0].dims[1] == 3 || ins[0].dims[1] < 0) &&
+                   (ins[0].dims[2] == 112 || ins[0].dims[2] < 0) && (ins[0].dims[3] == 112 || ins[0].dims[3] < 0);
+    if (shapeOk) {
+        model.inName = ins[0].name;
+        model.outName = outs[0].name;
+        const int64_t want[4] = {int64_t(FaceSwapEngine::kIdentityBatch), 3, 112, 112};
+        model.batch = 1;
+        for (size_t d = 0; d < 4; ++d) {
+            if (ins[0].dims[d] >= 0) continue;
+            if (d < ins[0].symbolic.size() && !ins[0].symbolic[d].empty()) {
+                pins.emplace_back(ins[0].symbolic[d], want[d]);
+                if (d == 0) model.batch = FaceSwapEngine::kIdentityBatch;
+            } else if (d != 0) {
+                shapeOk = false;   // an unnamed spatial dimension cannot be pinned
+            }
+        }
+        if (ins[0].dims[0] > 1) shapeOk = false;
+    }
+    if (!shapeOk) {
+        notes += std::format(", identity scorer: {} has an unexpected input ({})", model.label, ort::formatShapes(ins));
+        rt.api->ReleaseSession(cpu);
+        return false;
+    }
+    const size_t crop = size_t(3) * 112 * 112;
+    // Probe batches of model.batch crops (repeating the probes to fill).
+    std::vector<std::vector<float>> batches;
+    for (size_t first = 0; first < probes.size() && batches.size() < 2; first += model.batch) {
+        std::vector<float> b(crop * model.batch);
+        for (uint32_t r = 0; r < model.batch; ++r)
+            std::copy(probes[(first + r) % probes.size()].begin(), probes[(first + r) % probes.size()].end(), b.begin() + r * crop);
+        batches.push_back(std::move(b));
+    }
+    const std::vector<int64_t> inShape = {int64_t(model.batch), 3, 112, 112};
+    std::vector<std::vector<float>> reference;
+    for (const auto& b : batches) {
+        std::vector<float> out;
+        if (!runSingleCpu(cpu, model.inName, inShape, b, model.outName, out, error) || out.size() != size_t(512) * model.batch) break;
+        reference.push_back(std::move(out));
+    }
+    rt.api->ReleaseSession(cpu);
+    if (reference.size() != batches.size() || reference.empty()) {
+        notes += std::format(", identity scorer: {} CPU run failed ({})", model.label, error);
+        return false;
+    }
+    const std::vector<int64_t> outShape = {int64_t(model.batch), 512};
+    using Config = std::vector<std::pair<const char*, const char*>>;
+    const Config configs[] = {{}, {{"ep.dml.disable_graph_fusion", "1"}}};
+    for (const auto& config : configs) {
+        OrtSessionOptions* options = nullptr;
+        bool made = ort::check(rt.api->CreateSessionOptions(&options), "options", &error) &&
+                    ort::check(rt.api->DisableMemPattern(options), "mem pattern", &error) &&
+                    ort::check(rt.api->SetSessionExecutionMode(options, ORT_SEQUENTIAL), "mode", &error) &&
+                    ort::check(rt.api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL), "optimization", &error);
+        for (const auto& [name, value] : pins) made = made && ort::check(rt.api->AddFreeDimensionOverrideByName(options, name.c_str(), value), "pin", &error);
+        for (const auto& [k, v] : config) made = made && ort::check(rt.api->AddSessionConfigEntry(options, k, v), "config", &error);
+        made = made && ort::check(rt.dml->SessionOptionsAppendExecutionProvider_DML1(options, dml, queue), "DML EP", &error) &&
+               ort::check(rt.api->CreateSession(rt.env, path.c_str(), options, &model.session), "CreateSession", &error);
+        if (options) rt.api->ReleaseSessionOptions(options);
+        if (!made) { if (model.session) { rt.api->ReleaseSession(model.session); model.session = nullptr; } continue; }
+        double worst = 1.0;
+        for (size_t p = 0; p < batches.size(); ++p) {
+            std::vector<float> gpu;
+            if (!runSingleBound(device, queue, model.session, model.inName, inShape, batches[p], model.outName, outShape, gpu, error) ||
+                gpu.size() != reference[p].size()) { worst = -1.0; break; }
+            if (!selfCheck) continue;
+            for (uint32_t r = 0; r < model.batch; ++r) {
+                const float* a = gpu.data() + r * 512;
+                const float* b = reference[p].data() + r * 512;
+                double ab = 0, aa = 0, bb = 0;
+                for (int i = 0; i < 512; ++i) {
+                    if (!std::isfinite(a[i])) { aa = 0; break; }
+                    ab += double(a[i]) * b[i]; aa += double(a[i]) * a[i]; bb += double(b[i]) * b[i];
+                }
+                worst = std::min(worst, aa > 0 && bb > 0 ? ab / std::sqrt(aa * bb) : -1.0);
+            }
+        }
+        log::info("beauty-swap", std::format("identity scorer {}: DirectML vs CPU cosine {:.5f} (batch {}){}", model.label, worst, model.batch,
+                                             config.empty() ? "" : " (graph fusion off)"));
+        if (worst >= 0.999) {
+            notes += std::format(", identity scorer on the GPU ({}{})", model.label, config.empty() ? "" : ", fusion off");
+            return true;
+        }
+        rt.api->ReleaseSession(model.session);
+        model.session = nullptr;
+    }
+    notes += std::format(", identity scorer: {} rejected on DirectML ({}); CPU scorer kept", model.label, error);
+    return false;
+}
+#endif
+} // namespace
+
 // ---- model instance ----------------------------------------------------------
 
 struct FaceSwapEngine::Prepared {
@@ -320,6 +727,8 @@ struct FaceSwapEngine::Prepared {
     ComPtr<IDMLDevice> dmlDevice;
     OrtSession* session = nullptr;
 #endif
+    std::shared_ptr<MaskModels> masks;   // occluder / parser (optional)
+    std::shared_ptr<IdentityModel> identity;   // gate recognizer on DirectML (optional)
     std::string notes;
     std::string error;
     ~Prepared() {
@@ -341,10 +750,39 @@ struct FaceSwapEngine::Instance {
     OrtIoBinding* binding[2] = {};   // one per output buffer
     struct Tensor { ComPtr<ID3D12Resource> buffer; void* allocation = nullptr; OrtValue* value = nullptr; };
     Tensor input, source, output[2], mask[2];
+    OrtIoBinding* occBinding = nullptr;
+    OrtIoBinding* parserBinding = nullptr;
+    Tensor occIn, occOut, parserIn, parserOut;   // mask networks (network queue only)
 #else
     struct Tensor { ComPtr<ID3D12Resource> buffer; };
     Tensor input, source, output[2], mask[2];
+    Tensor occIn, occOut, parserIn, parserOut;
 #endif
+    // Occlusion / region masks: prepared and resolved on the network queue by
+    // the launch thread, one paste mask per output slot.
+    std::shared_ptr<MaskModels> masks;
+    bool masksReady = false;
+    ComPtr<ID3D12Resource> maskRaw, maskTmp, maskSlot[2];
+    pipeline::ComputePass maskPrep, maskResolve;
+    ComPtr<ID3D12CommandAllocator> maskAllocators[2][2];
+    ComPtr<ID3D12GraphicsCommandList> maskLists[2][2];
+    uint64_t maskUse[2] = {};   // done value of the last job that recorded slot o's lists
+    // Visible inner-face share per output slot (written by the mask resolve,
+    // copied here on the network queue; persistently mapped).
+    ComPtr<ID3D12Resource> visReadback;
+    const float* visMapped = nullptr;
+    // Gate recognizer: crops written on the graph queue, embeddings copied to
+    // the readback on the network queue (one request at a time).
+    std::shared_ptr<IdentityModel> identity;
+    bool identityReady = false;
+#if VEYRA_BEAUTY_HAS_ORT
+    OrtIoBinding* idBinding = nullptr;
+#endif
+    Tensor idIn, idOut;
+    ComPtr<ID3D12Resource> idReadback;
+    pipeline::ComputePass embed;   // sets_ x [t0 source, u0 idIn]
+    ComPtr<ID3D12CommandAllocator> idAllocator;
+    ComPtr<ID3D12GraphicsCommandList> idList;
     ComPtr<ID3D12Resource> crop;     // this frame's target crop (statistics; copied to input when a run starts)
     ComPtr<ID3D12Resource> upload;
     uint64_t sourceBytes = 0, fallbackBytes = 0;
@@ -359,7 +797,10 @@ struct FaceSwapEngine::Instance {
         const auto& r = ort::runtime();
         if (!r.api) return;
         for (auto* b : binding) if (b) r.api->ReleaseIoBinding(b);
-        for (auto* t : {&input, &source, &output[0], &output[1], &mask[0], &mask[1]}) {
+        if (occBinding) r.api->ReleaseIoBinding(occBinding);
+        if (parserBinding) r.api->ReleaseIoBinding(parserBinding);
+        if (idBinding) r.api->ReleaseIoBinding(idBinding);
+        for (auto* t : {&input, &source, &output[0], &output[1], &mask[0], &mask[1], &occIn, &occOut, &parserIn, &parserOut, &idIn, &idOut}) {
             if (t->value) r.api->ReleaseValue(t->value);
             if (t->allocation && r.dml) r.dml->FreeGPUAllocation(t->allocation);
         }
@@ -392,6 +833,14 @@ void FaceSwapEngine::shutdown() {
         if (event && SUCCEEDED(doneFence_->SetEventOnCompletion(doneValue_, event))) WaitForSingleObject(event, 5000);
         if (event) CloseHandle(event);
     }
+    if (idDoneFence_ && idDoneFence_->GetCompletedValue() < idDoneValue_) {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event && SUCCEEDED(idDoneFence_->SetEventOnCompletion(idDoneValue_, event))) WaitForSingleObject(event, 5000);
+        if (event) CloseHandle(event);
+    }
+    idInstance_.reset();
+    idTracks_.clear();
+    idRecorded_ = idInflight_ = false;
     workerDone_ = false;
     {
         std::lock_guard lock(preparedMutex_);
@@ -401,13 +850,15 @@ void FaceSwapEngine::shutdown() {
     retired_.clear();
     face_.Reset();
     state_.Reset();
-    align_ = {}; pack_ = {}; stats_ = {}; post_ = {};
+    align_ = {}; pack_ = {}; stats_ = {}; post_ = {}; maskPrep_ = {}; maskResolve_ = {}; embed_ = {};
+    idSources_.clear();
     packSources_.clear();
     configKey_.clear();
     for (auto& l : netLists_) l.Reset();
     for (auto& a : netAllocators_) a.Reset();
     netQueries_.Reset(); netQueryReadback_.Reset();
-    launchFence_.Reset(); doneFence_.Reset(); delayFence_.Reset();
+    launchFence_.Reset(); doneFence_.Reset(); delayFence_.Reset(); idDoneFence_.Reset();
+    idDoneValue_ = idInflightDone_ = 0;
     netQueue_.Reset();
     inflight_ = launchPending_ = faceReady_ = false;
     timedDone_ = 0;
@@ -443,7 +894,8 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
         bool ok = SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&netQueue_))) &&
                   SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&launchFence_))) &&
                   SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&doneFence_))) &&
-                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&delayFence_)));
+                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&delayFence_))) &&
+                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&idDoneFence_)));
         if (ok) {
             netQueue_->SetName(L"Veyra face swap network");
             netThread_ = std::thread([this] { launchLoop(); });
@@ -473,11 +925,26 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     if (!align_.loadShader("BeautySwapAlign.dxil", cs) || !align_.create(device, cs, 4, 3, 1, 20) ||
         !pack_.loadShader("BeautySwapPack.dxil", cs) || !pack_.create(device, cs, 3, 1, 2, 12, 0, true) ||
         !stats_.loadShader("BeautySwapStats.dxil", cs) || !stats_.create(device, cs, 3, 1, 2, 16) ||
-        !post_.loadShader("BeautySwapPost.dxil", cs) || !post_.create(device, cs, 5, 1, 4, 16)) {
+        !post_.loadShader("BeautySwapPost.dxil", cs) || !post_.create(device, cs, 6, 1, 5, 16)) {
         error = "face swap shaders failed to load";
         return false;
     }
     if (!stager_.initialize(device, 16)) { error = "face swap descriptor staging failed"; return false; }
+    // Occlusion masks (network queue): optional, the swap runs without them.
+    masksEnabled_ = faceSwapEnv("VEYRA_SWAP_OCCLUSION") != "0";
+    if (masksEnabled_ && (!netQueue_ || !maskPrep_.loadShader("BeautySwapMaskPrep.dxil", cs) || !maskPrep_.create(device, cs, 3, 1, 2, 12) ||
+                          !maskResolve_.loadShader("BeautySwapMaskResolve.dxil", cs) || !maskResolve_.create(device, cs, 6, 1, 5, 12))) {
+        log::warn("beauty-swap", netQueue_ ? "occlusion mask shaders failed to load; box mask only" : "occlusion masks need the network queue; box mask only");
+        masksEnabled_ = false;
+        maskPrep_ = {}; maskResolve_ = {};
+    }
+    // Identity crops for the gate's recognizer (network queue): t0 source | u0
+    // tensor, bilinear s1; without it the gate keeps its CPU scorer.
+    if (!netQueue_ || !embed_.loadShader("BeautySwapEmbed.dxil", cs) || !embed_.create(device, cs, 2, 1, 1, 12, 0, true)) {
+        if (netQueue_) log::warn("beauty-swap", "identity crop shader failed to load; the gate scores on the CPU");
+        embed_ = {};
+    }
+    idSources_.assign(sets_, nullptr);
     D3D12_SHADER_RESOURCE_VIEW_DESC structured{};
     structured.Format = DXGI_FORMAT_UNKNOWN;
     structured.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -549,6 +1016,16 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
                     int count = 0;
                     OrtMemoryInfo* cpu = nullptr;
                     ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpu), "cpu memory");
+                    // I/O names from the session (w600k_r50 uses input.1/683, other ArcFace exports differ).
+                    std::string recIn, recOut;
+                    {
+                        std::string shapeError;
+                        const auto ins = ort::sessionShapes(rec, true, shapeError);
+                        const auto outs = ort::sessionShapes(rec, false, shapeError);
+                        if (!ins.empty()) recIn = ins[0].name;
+                        if (!outs.empty()) recOut = outs[0].name;
+                    }
+                    if (recIn.empty() || recOut.empty()) { if (cpu) rt.api->ReleaseMemoryInfo(cpu); cpu = nullptr; error = "recognizer has no named input/output"; }
                     const auto tpl112 = faceSwapTemplate(112.0f);
                     for (const auto& crop : crops) {
                         std::array<std::array<float, 2>, 5> pts{};
@@ -559,8 +1036,8 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
                         const int64_t shape[4] = {1, 3, 112, 112};
                         OrtValue* inValue = nullptr;
                         OrtValue* outValue = nullptr;
-                        const char* inNames[] = {"input.1"};
-                        const char* outNames[] = {"683"};
+                        const char* inNames[] = {recIn.c_str()};
+                        const char* outNames[] = {recOut.c_str()};
                         if (cpu && ort::check(rt.api->CreateTensorWithDataAsOrtValue(cpu, in.data(), in.size() * 4, shape, 4,
                                                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inValue), "tensor") &&
                             ort::check(rt.api->Run(rec, nullptr, inNames, &inValue, 1, outNames, 1, &outValue), "recognizer run", &error)) {
@@ -821,6 +1298,74 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
         }
         prepared->contract = contract;
         prepared->modelPath = contract ? modelPath : std::filesystem::path{};
+        // Occluder + face parser (FaceFusion's masker models) on the network queue.
+        if (contract && prepared->session && prepared->dmlDevice && masksEnabled_) {
+            std::filesystem::path occPath, parserPath;
+            for (const wchar_t* f : {L"xseg_3.onnx", L"xseg_2.onnx", L"xseg_1.onnx"}) if (occPath.empty()) occPath = findFaceSwapModelFile(f);
+            for (const wchar_t* f : {L"bisenet_resnet_34.onnx", L"bisenet_resnet_18.onnx"}) if (parserPath.empty()) parserPath = findFaceSwapModelFile(f);
+            const auto maskStart = Clock::now();
+            auto masks = std::make_shared<MaskModels>();
+            // Probes in the swap template at 256: the frontal donor crop and the
+            // same crop in hard, warm, dark light.
+            std::vector<float> base = faceSwapWarpToTemplate(crops[best].rgba, packSize, crops[best].landmarks, contract->alignment, 256);
+            if (base.size() == size_t(3) * 256 * 256 && (!occPath.empty() || !parserPath.empty())) {
+                std::vector<float> hard = base;
+                const size_t plane = size_t(256) * 256;
+                for (size_t k = 0; k < hard.size(); ++k) {
+                    const float tint = k / plane == 0 ? 1.12f : k / plane == 1 ? 0.94f : 0.72f;
+                    hard[k] = std::clamp((std::pow(std::clamp(hard[k], 0.0f, 1.0f), 1.8f) - 0.5f) * 1.35f + 0.5f, 0.0f, 1.0f) * tint;
+                }
+                std::vector<std::vector<float>> occProbes, parserProbes;
+                for (const auto* rgb : {&base, &hard}) {
+                    std::vector<float> nhwc(plane * 3), nchw(size_t(3) * 512 * 512);
+                    for (size_t i = 0; i < plane; ++i)
+                        for (size_t c = 0; c < 3; ++c) nhwc[i * 3 + c] = std::clamp((*rgb)[(2 - c) * plane + i], 0.0f, 1.0f);   // BGR
+                    static const float kMean[3] = {0.485f, 0.456f, 0.406f}, kStd[3] = {0.229f, 0.224f, 0.225f};
+                    for (size_t y = 0; y < 512; ++y)
+                        for (size_t x = 0; x < 512; ++x) {
+                            const float fx = std::clamp((float(x) + 0.5f) * 0.5f - 0.5f, 0.0f, 255.0f), fy = std::clamp((float(y) + 0.5f) * 0.5f - 0.5f, 0.0f, 255.0f);
+                            const size_t x0 = size_t(fx), y0 = size_t(fy), x1 = std::min<size_t>(x0 + 1, 255), y1 = std::min<size_t>(y0 + 1, 255);
+                            const float tx = fx - float(x0), ty = fy - float(y0);
+                            for (size_t c = 0; c < 3; ++c) {
+                                const float* pl = rgb->data() + c * plane;
+                                const float v = (pl[y0 * 256 + x0] * (1 - tx) + pl[y0 * 256 + x1] * tx) * (1 - ty) + (pl[y1 * 256 + x0] * (1 - tx) + pl[y1 * 256 + x1] * tx) * ty;
+                                nchw[c * 512 * 512 + y * 512 + x] = (std::clamp(v, 0.0f, 1.0f) - kMean[c]) / kStd[c];
+                            }
+                        }
+                    occProbes.push_back(std::move(nhwc));
+                    parserProbes.push_back(std::move(nchw));
+                }
+                if (!occPath.empty()) loadMaskModel(prepared->dmlDevice.Get(), device, queue, occPath, occProbes, false, selfCheck_, masks->occluder, masks->notes);
+                if (!parserPath.empty() && loadMaskModel(prepared->dmlDevice.Get(), device, queue, parserPath, parserProbes, true, selfCheck_, masks->parser, masks->notes))
+                    masks->parserClasses = uint32_t(masks->parser.outShape[1]);
+            } else if (occPath.empty() && parserPath.empty()) {
+                masks->notes = ", no occlusion models (xseg / bisenet) in the model folders: box mask only";
+            }
+            prepared->notes += masks->notes;
+            if (masks->occluder.ready() || masks->parser.ready()) {
+                prepared->notes += std::format(" (masks {:.0f} ms)", msSince(maskStart));
+                prepared->masks = std::move(masks);
+            }
+        }
+        // Gate recognizer on the GPU (same recognizer and normalisation as the
+        // CPU scorer: sRGB bytes, (v - 127.5) / 128), probed on the source crops.
+        if (contract && prepared->session && prepared->dmlDevice && netQueue_) {
+            const auto recognizer = findFaceRecognitionModel();
+            std::vector<std::vector<float>> probes;
+            const auto tpl112 = faceSwapTemplate(112.0f);
+            for (size_t c = 0; c < crops.size() && probes.size() < kIdentityBatch * 2; ++c) {
+                std::array<std::array<float, 2>, 5> pts{};
+                for (size_t i = 0; i < 5; ++i) pts[i] = {crops[c].landmarks[i * 2] * float(packSize), crops[c].landmarks[i * 2 + 1] * float(packSize)};
+                auto in = faceSwapWarpPoints(crops[c].rgba.data(), packSize, packSize, packSize * 4, pts, tpl112, 112);
+                if (in.empty()) continue;
+                for (float& v : in) v = (std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f) - 127.5f) / 128.0f;
+                probes.push_back(std::move(in));
+            }
+            auto identity = std::make_shared<IdentityModel>();
+            if (!recognizer.empty() &&
+                loadIdentityModel(prepared->dmlDevice.Get(), device, queue, recognizer, probes, selfCheck_, *identity, prepared->notes))
+                prepared->identity = std::move(identity);
+        }
 #else
         (void)preferredModel; (void)device; (void)queue;
         prepared->notes = "built without ONNX Runtime headers";
@@ -928,12 +1473,105 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
             log::error("beauty-swap", error_);
             return false;
         }
+        // Mask networks: their own input / output tensors, read and written on
+        // the network queue only (a failure here costs the masks, not the swap).
+        if (prepared->masks && maskPrep_.pso && maskResolve_.pso) {
+            const auto& m = *prepared->masks;
+            const auto buffer = [&](Instance::Tensor& t, const std::vector<int64_t>& shape) {
+                uint64_t n = 4;
+                for (auto d : shape) n *= uint64_t(d);
+                t.buffer = makeBuffer(device, n, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+                return t.buffer && tensor(t, shape.data(), shape.size(), n);
+            };
+            bool masksOk = true;
+            if (m.occluder.ready())
+                masksOk = buffer(inst->occIn, m.occluder.inShape) && buffer(inst->occOut, m.occluder.outShape) &&
+                          ort::check(rt.api->CreateIoBinding(m.occluder.session, &inst->occBinding), "IoBinding", &error) &&
+                          ort::check(rt.api->BindInput(inst->occBinding, m.occluder.inName.c_str(), inst->occIn.value), "bind", &error) &&
+                          ort::check(rt.api->BindOutput(inst->occBinding, m.occluder.outName.c_str(), inst->occOut.value), "bind", &error);
+            if (masksOk && m.parser.ready())
+                masksOk = buffer(inst->parserIn, m.parser.inShape) && buffer(inst->parserOut, m.parser.outShape) &&
+                          ort::check(rt.api->CreateIoBinding(m.parser.session, &inst->parserBinding), "IoBinding", &error) &&
+                          ort::check(rt.api->BindInput(inst->parserBinding, m.parser.inName.c_str(), inst->parserIn.value), "bind", &error) &&
+                          ort::check(rt.api->BindOutput(inst->parserBinding, m.parser.outName.c_str(), inst->parserOut.value), "bind", &error);
+            const uint64_t maskBytes = uint64_t(kFaceSize) * kFaceSize * 4;
+            inst->maskRaw = makeBuffer(device, maskBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            inst->maskTmp = makeBuffer(device, maskBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            for (auto& slot : inst->maskSlot) slot = makeBuffer(device, maskBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            masksOk = masksOk && inst->maskRaw && inst->maskTmp && inst->maskSlot[0] && inst->maskSlot[1] &&
+                      clonePass(device, maskPrep_, 6, inst->maskPrep) && clonePass(device, maskResolve_, 12, inst->maskResolve);
+            for (int o = 0; masksOk && o < 2; ++o)
+                for (int k = 0; masksOk && k < 2; ++k)
+                    masksOk = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&inst->maskAllocators[o][k]))) &&
+                              SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, inst->maskAllocators[o][k].Get(), nullptr,
+                                                                  IID_PPV_ARGS(&inst->maskLists[o][k]))) &&
+                              SUCCEEDED(inst->maskLists[o][k]->Close());
+            if (masksOk) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC none{};
+                none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                none.Texture2D.MipLevels = 1;
+                // Prep: set 0 -> occluder input, set 1 -> parser input (a missing
+                // model's set is never dispatched).
+                for (UINT k = 0; k < 2; ++k) {
+                    stager_.stageSrv(nullptr, &none, inst->maskPrep.heap.Get(), k * 3);
+                    rawUav(device, inst->input.buffer.Get(), cpuAt(inst->maskPrep, k * 3 + 1));
+                    ID3D12Resource* dst = k == 0 ? inst->occIn.buffer.Get() : inst->parserIn.buffer.Get();
+                    rawUav(device, dst ? dst : inst->maskRaw.Get(), cpuAt(inst->maskPrep, k * 3 + 2));
+                }
+                for (UINT o = 0; o < 2; ++o) {
+                    stager_.stageSrv(nullptr, &none, inst->maskResolve.heap.Get(), o * 6);
+                    rawUav(device, inst->occOut.buffer ? inst->occOut.buffer.Get() : inst->maskRaw.Get(), cpuAt(inst->maskResolve, o * 6 + 1));
+                    rawUav(device, inst->parserOut.buffer ? inst->parserOut.buffer.Get() : inst->maskRaw.Get(), cpuAt(inst->maskResolve, o * 6 + 2));
+                    rawUav(device, inst->maskRaw.Get(), cpuAt(inst->maskResolve, o * 6 + 3));
+                    rawUav(device, inst->maskTmp.Get(), cpuAt(inst->maskResolve, o * 6 + 4));
+                    rawUav(device, inst->maskSlot[o].Get(), cpuAt(inst->maskResolve, o * 6 + 5));
+                }
+                inst->masks = prepared->masks;
+                inst->masksReady = true;
+                inst->visReadback = makeBuffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                void* mapped = nullptr;
+                D3D12_RANGE all{0, 512};
+                if (inst->visReadback && SUCCEEDED(inst->visReadback->Map(0, &all, &mapped))) inst->visMapped = static_cast<const float*>(mapped);
+            } else {
+                log::warn("beauty-swap", "occlusion masks disabled: tensor or descriptor setup failed (" + error + ")");
+            }
+        }
+        // Gate recognizer: crop tensor written by the embed pass on the graph
+        // queue, embeddings bound on the network queue and copied to a small
+        // readback (a failure keeps the CPU scorer).
+        if (prepared->identity && prepared->identity->ready() && embed_.pso) {
+            const auto& im = *prepared->identity;
+            const uint64_t inBytes = uint64_t(im.batch) * 3 * 112 * 112 * 4, outBytes = uint64_t(im.batch) * 512 * 4;
+            const int64_t inShape[4] = {int64_t(im.batch), 3, 112, 112}, outShape[2] = {int64_t(im.batch), 512};
+            inst->idIn.buffer = makeBuffer(device, inBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            inst->idOut.buffer = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            inst->idReadback = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            bool idOk = inst->idIn.buffer && inst->idOut.buffer && inst->idReadback && tensor(inst->idIn, inShape, 4, inBytes) &&
+                        tensor(inst->idOut, outShape, 2, outBytes) &&
+                        ort::check(rt.api->CreateIoBinding(im.session, &inst->idBinding), "IoBinding", &error) &&
+                        ort::check(rt.api->BindInput(inst->idBinding, im.inName.c_str(), inst->idIn.value), "bind", &error) &&
+                        ort::check(rt.api->BindOutput(inst->idBinding, im.outName.c_str(), inst->idOut.value), "bind", &error) &&
+                        clonePass(device, embed_, sets_ * 2, inst->embed) &&
+                        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&inst->idAllocator))) &&
+                        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, inst->idAllocator.Get(), nullptr,
+                                                            IID_PPV_ARGS(&inst->idList))) &&
+                        SUCCEEDED(inst->idList->Close());
+            if (idOk) {
+                for (uint32_t set = 0; set < sets_; ++set) rawUav(device, inst->idIn.buffer.Get(), cpuAt(inst->embed, set * 2 + 1));
+                inst->identity = prepared->identity;
+                inst->identityReady = true;
+            } else {
+                log::warn("beauty-swap", "GPU identity scorer disabled: tensor or descriptor setup failed (" + error + "); CPU scorer kept");
+            }
+        }
     }
 #endif
     // Descriptor heaps of this instance (the previous instance's stay alive
     // with it until frames that used them are done).
     if (!clonePass(device, pack_, sets_ * 3, inst->pack) || !clonePass(device, stats_, 3, inst->statsTarget) ||
-        !clonePass(device, stats_, 6, inst->statsSwapped) || !clonePass(device, post_, 10, inst->post)) {
+        !clonePass(device, stats_, 6, inst->statsSwapped) || !clonePass(device, post_, 12, inst->post)) {
         error_ = "swap descriptor heaps failed";
         return false;
     }
@@ -942,6 +1580,7 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
         rawUav(device, state_.Get(), cpuAt(inst->pack, set * 3 + 2));
     }
     std::fill(packSources_.begin(), packSources_.end(), nullptr);
+    std::fill(idSources_.begin(), idSources_.end(), nullptr);
     D3D12_SHADER_RESOURCE_VIEW_DESC nullTex{};
     nullTex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     nullTex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -954,11 +1593,13 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
         stager_.stageSrv(nullptr, &nullTex, inst->statsSwapped.heap.Get(), o * 3);
         rawUav(device, inst->output[o].buffer.Get(), cpuAt(inst->statsSwapped, o * 3 + 1));
         rawUav(device, state_.Get(), cpuAt(inst->statsSwapped, o * 3 + 2));
-        stager_.stageSrv(nullptr, &nullTex, inst->post.heap.Get(), o * 5);
-        rawUav(device, inst->output[o].buffer.Get(), cpuAt(inst->post, o * 5 + 1));
-        rawUav(device, inst->mask[o].buffer.Get(), cpuAt(inst->post, o * 5 + 2));
-        pipeline::makeUav(device, face_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(inst->post, o * 5 + 3));
-        rawUav(device, state_.Get(), cpuAt(inst->post, o * 5 + 4));
+        stager_.stageSrv(nullptr, &nullTex, inst->post.heap.Get(), o * 6);
+        rawUav(device, inst->output[o].buffer.Get(), cpuAt(inst->post, o * 6 + 1));
+        rawUav(device, inst->mask[o].buffer.Get(), cpuAt(inst->post, o * 6 + 2));
+        pipeline::makeUav(device, face_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(inst->post, o * 6 + 3));
+        rawUav(device, state_.Get(), cpuAt(inst->post, o * 6 + 4));
+        // Occlusion mask of this output (the network mask buffer stands in, unread, without one).
+        rawUav(device, inst->masksReady ? inst->maskSlot[o].Get() : inst->mask[o].buffer.Get(), cpuAt(inst->post, o * 6 + 5));
     }
     retire(std::move(current_));
     current_ = std::move(inst);
@@ -1177,6 +1818,7 @@ void FaceSwapEngine::launchLoop() {
             job = std::move(netJobs_.front());
             netJobs_.pop_front();
         }
+        if (job.identity) { runIdentityJob(job); continue; }
         const auto started = Clock::now();
         netQueue_->Wait(launchFence_.Get(), job.launchValue);
         if (job.timed) launchTimestamps(true);
@@ -1186,6 +1828,7 @@ void FaceSwapEngine::launchLoop() {
             static int failures = 0;
             if (failures++ < 3) log::error("beauty-swap", "swap network run failed: " + error);
         }
+        if (job.instance->masksReady) runMasks(*job.instance, job.output, job.doneValue);
         if (job.timed) launchTimestamps(false);
         if (testDelayMs_) {
             // Test hook: a network this much slower (the frame must not notice).
@@ -1207,6 +1850,199 @@ void FaceSwapEngine::launchLoop() {
             if (slowLogs++ < 4) log::info("beauty-swap", std::format("network launch thread waited {:.1f} ms inside the run ({})", ms, job.realtime ? "realtime" : "same frame"));
         }
     }
+#endif
+}
+
+// ---- gate identity on the network queue ---------------------------------------
+
+bool FaceSwapEngine::identityReady() const {
+    return current_ && current_->identityReady && netQueue_ && idDoneFence_ && launchFence_;
+}
+
+bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,
+                                    uint32_t width, uint32_t height, float workingToWhite, uint32_t slot,
+                                    const std::vector<IdentityCrop>& crops) {
+    if (!identityReady() || identityBusy() || !list || !source || crops.empty() || !width || !height) return false;
+    auto& inst = *current_;
+    const uint32_t set = slot % sets_;
+    if (idSources_[set] != source) {
+        // This set's previous frame is fenced by the ring before the slot is reused.
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = source->GetDesc().Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        stager_.stageSrv(source, &srv, inst.embed.heap.Get(), set * 2);
+        idSources_[set] = source;
+    }
+    tracker.transition(list, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const uint32_t rows = std::min<uint32_t>(uint32_t(crops.size()), inst.identity->batch);
+    idTracks_.assign(rows, 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t c[12]{};
+        for (int i = 0; i < 6; ++i) c[i] = bits(crops[r].invM[size_t(i)]);
+        c[6] = width; c[7] = height; c[8] = bits(workingToWhite); c[9] = r * 3u * 112u * 112u * 4u;
+        inst.embed.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.embed, set * 2), gpuAt(inst.embed, set * 2 + 1));
+        list->Dispatch(14, 14, 1);
+        idTracks_[r] = crops[r].trackId;
+    }
+    uavBarrier(list, {inst.idIn.buffer.Get()});
+    idInstance_ = current_;
+    idRecorded_ = true;
+    idRecordedFrame_ = frame_;
+    return true;
+}
+
+void FaceSwapEngine::runIdentity() {
+    if (!idRecorded_ || !idInstance_) return;
+    idRecorded_ = false;
+    queue_->Signal(launchFence_.Get(), ++launchValue_);
+    NetJob job;
+    job.instance = idInstance_;
+    job.launchValue = launchValue_;
+    job.doneValue = ++idDoneValue_;
+    job.identity = true;
+    {
+        std::lock_guard lock(netMutex_);
+        netJobs_.push_back(std::move(job));
+    }
+    netCv_.notify_one();
+    idInflight_ = true;
+    idInflightDone_ = idDoneValue_;
+}
+
+void FaceSwapEngine::runIdentityJob(const NetJob& job) {
+#if VEYRA_BEAUTY_HAS_ORT
+    // Launch thread. One request at a time: the copy list's previous use is
+    // fenced (takeIdentity saw it done) before the frame records the next one.
+    auto& inst = *job.instance;
+    netQueue_->Wait(launchFence_.Get(), job.launchValue);
+    std::string error;
+    if (!ort::check(ort::runtime().api->RunWithBinding(inst.identity->session, nullptr, inst.idBinding), "identity run", &error)) {
+        static int failures = 0;
+        if (failures++ < 3) log::error("beauty-swap", "identity scorer run failed: " + error);
+    }
+    if (SUCCEEDED(inst.idAllocator->Reset()) && SUCCEEDED(inst.idList->Reset(inst.idAllocator.Get(), nullptr))) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {inst.idOut.buffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        inst.idList->ResourceBarrier(1, &b);
+        inst.idList->CopyBufferRegion(inst.idReadback.Get(), 0, inst.idOut.buffer.Get(), 0, uint64_t(inst.identity->batch) * 512 * 4);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        inst.idList->ResourceBarrier(1, &b);
+        if (SUCCEEDED(inst.idList->Close())) {
+            ID3D12CommandList* lists[] = {inst.idList.Get()};
+            netQueue_->ExecuteCommandLists(1, lists);
+        }
+    }
+    netQueue_->Signal(idDoneFence_.Get(), job.doneValue);
+#else
+    (void)job;
+#endif
+}
+
+bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
+    out.clear();
+    if (!idInflight_ || !idDoneFence_ || idDoneFence_->GetCompletedValue() < idInflightDone_) return false;
+    idInflight_ = false;
+    ++idRuns_;
+    auto inst = std::move(idInstance_);
+    if (!inst || !inst->idReadback) return false;
+    const uint32_t rows = std::min<uint32_t>(uint32_t(idTracks_.size()), inst->identity->batch);
+    const float* data = nullptr;
+    D3D12_RANGE range{0, SIZE_T(rows) * 512 * 4}, none{0, 0};
+    if (FAILED(inst->idReadback->Map(0, &range, reinterpret_cast<void**>(const_cast<float**>(&data)))) || !data) return false;
+    out.resize(rows);
+    for (uint32_t r = 0; r < rows; ++r) {
+        out[r].trackId = idTracks_[r];
+        std::memcpy(out[r].embedding.data(), data + size_t(r) * 512, 512 * 4);
+    }
+    inst->idReadback->Unmap(0, &none);
+    return true;
+}
+
+float FaceSwapEngine::faceVisibility() const {
+    const auto* inst = current_.get();
+    if (!inst || !inst->masksReady || !inst->visMapped || latestOutput_ < 0 || latestGen_ != gen_) return -1.0f;
+    // Same-frame runs are only GPU-ordered: the slot is readable once its
+    // run's done fence passed on the CPU side too.
+    if (!doneFence_ || doneFence_->GetCompletedValue() < outputDone_[latestOutput_ & 1]) return -1.0f;
+    const float* v = inst->visMapped + size_t(latestOutput_) * 64;
+    return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
+}
+
+void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
+#if VEYRA_BEAUTY_HAS_ORT
+    // Launch thread only. Slot o's lists were last recorded by the job two
+    // launches back; in same-frame mode that one may still be queued on the
+    // GPU, so wait for it here (the frame never waits on this thread).
+    if (inst.maskUse[o] && doneFence_->GetCompletedValue() < inst.maskUse[o]) {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event && SUCCEEDED(doneFence_->SetEventOnCompletion(inst.maskUse[o], event))) WaitForSingleObject(event, 2000);
+        if (event) CloseHandle(event);
+    }
+    inst.maskUse[o] = doneValue;
+    const auto& m = *inst.masks;
+    const auto& rt = ort::runtime();
+    const auto record = [&](int k, const auto& body) {
+        auto& allocator = inst.maskAllocators[o][k];
+        auto& list = inst.maskLists[o][k];
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return false;
+        body(list.Get());
+        if (FAILED(list->Close())) return false;
+        ID3D12CommandList* lists[] = {list.Get()};
+        netQueue_->ExecuteCommandLists(1, lists);
+        return true;
+    };
+    const bool prepared = record(0, [&](ID3D12GraphicsCommandList* list) {
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (k == 0 ? !m.occluder.ready() : !m.parser.ready()) continue;
+            const uint32_t side = k == 0 ? 256u : 512u;
+            uint32_t c[12]{};
+            c[0] = inst.size; c[1] = k; c[2] = side;
+            for (int i = 0; i < 3; ++i) { c[4 + i] = bits(inst.contract.mean[i]); c[8 + i] = bits(inst.contract.stddev[i]); }
+            inst.maskPrep.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.maskPrep, k * 3), gpuAt(inst.maskPrep, k * 3 + 1));
+            list->Dispatch((side + 7) / 8, (side + 7) / 8, 1);
+        }
+    });
+    if (!prepared) return;
+    std::string error;
+    if (m.occluder.ready() && !ort::check(rt.api->RunWithBinding(m.occluder.session, nullptr, inst.occBinding), "occluder run", &error)) {
+        static int failures = 0;
+        if (failures++ < 3) log::error("beauty-swap", "occluder run failed: " + error);
+    }
+    if (m.parser.ready() && !ort::check(rt.api->RunWithBinding(m.parser.session, nullptr, inst.parserBinding), "parser run", &error)) {
+        static int failures = 0;
+        if (failures++ < 3) log::error("beauty-swap", "face parser run failed: " + error);
+    }
+    record(1, [&](ID3D12GraphicsCommandList* list) {
+        for (uint32_t mode = 0; mode < 4; ++mode) {
+            uint32_t c[12]{};
+            c[0] = mode; c[1] = m.occluder.ready() ? 1u : 0u; c[2] = m.parser.ready() ? 1u : 0u;
+            c[3] = m.parserSize; c[4] = m.parserClasses;
+            for (int i = 0; i < 4; ++i) c[8 + i] = bits(inst.ellipse[size_t(i)]);
+            inst.maskResolve.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.maskResolve, o * 6), gpuAt(inst.maskResolve, o * 6 + 1));
+            list->Dispatch(mode == 3 ? 1 : kFaceSize / 8, mode == 3 ? 1 : kFaceSize / 8, 1);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // all UAV traffic of this list
+            list->ResourceBarrier(1, &b);
+        }
+        if (inst.visReadback) {
+            // The visible share (8 bytes) for this output slot, read by the
+            // frame once the done fence passed (persistently mapped).
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {inst.maskTmp.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+            list->ResourceBarrier(1, &b);
+            list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * 256, inst.maskTmp.Get(), 0, 8);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        }
+    });
+#else
+    (void)inst; (void)o; (void)doneValue;
 #endif
 }
 
@@ -1239,6 +2075,7 @@ bool FaceSwapEngine::run() {
     job.output = launchOutput_;
     job.launchValue = launchValue_;
     job.doneValue = ++doneValue_;
+    outputDone_[launchOutput_ & 1u] = job.doneValue;
     job.realtime = launchAsync_;
     // Timestamps only when the previous timed run was read and every earlier
     // run (and its lists) finished.
@@ -1308,7 +2145,8 @@ bool FaceSwapEngine::recordPost(ID3D12GraphicsCommandList* list) {
             c[4] = bits(scale[0]); c[5] = bits(scale[1]); c[6] = bits(scale[2]);
             c[7] = bits(bias[0]); c[8] = bits(bias[1]); c[9] = bits(bias[2]);
             c[10] = bits(relight_); c[11] = bits(ema_); c[12] = bits(edge_); c[13] = 0;
-            inst->post.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->post, o * 5), gpuAt(inst->post, o * 5 + 1));
+            c[14] = inst->model && inst->masksReady ? 1u : 0u;
+            inst->post.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->post, o * 6), gpuAt(inst->post, o * 6 + 1));
             list->Dispatch(kFaceSize / 8, kFaceSize / 8, 1);
         }
         faceReady_ = true;
@@ -1334,6 +2172,7 @@ FaceSwapEngine::DebugView FaceSwapEngine::debugView() const {
     v.source = inst->model ? inst->source.buffer.Get() : nullptr;
     v.label = inst->model ? inst->label : std::string();
     v.size = inst->size;
+    v.occlusion = inst->masksReady ? inst->maskSlot[std::max(latestOutput_, 0)].Get() : nullptr;
     for (size_t c = 0; c < 3; ++c) {
         v.inScale[c] = inst->model ? inst->contract.stddev[c] : 1.0f;
         v.inBias[c] = inst->model ? inst->contract.mean[c] : 0.0f;
