@@ -35,7 +35,7 @@ public:
     struct SwapShape {
         std::array<float, 16> width{};   // donor / target outline width per template row bin
         float chin = 1.0f;               // donor / target mouth-to-chin length
-        float strength = 0.0f;           // 0 .. 1.5
+        float strength = 0.0f;           // 0 .. 2
         float cx = 0.5f, eyeY = 0.45f, mouthY = 0.7f, y0 = 0.30f, y1 = 1.0f;   // template uv
         bool valid = false;
     };

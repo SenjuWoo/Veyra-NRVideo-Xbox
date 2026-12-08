@@ -35,7 +35,7 @@ void main() {
                 const float width = max(2.0 * f.box.z * bWidth, 1.0);
                 float grow = 0.0;
                 if (restore) grow = max(grow, max(bRegionExpand, 0.0) + bFeather);
-                // The head-shape warp reaches 60 % of the half width past the outline.
+                // The head-shape warp reaches 60 % of the edge radius past the outline (~0.35 of the face size).
                 if (swap) grow = max(grow, max(bRegionExpand, 0.0) + bFeather + (bShapeStrength > 0.0 ? 0.35 : 0.0));
                 if (smooth || (bFlags & kBeautyShowMask)) grow = max(grow, max(kSmoothExpand + bRegionExpand, 0.0) + kSmoothFeather);
                 const float margin = grow * width + 2.0 + filter;

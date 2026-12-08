@@ -81,7 +81,7 @@ FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const Fa
 
 // ---- Head shape transfer -------------------------------------------------
 // A swap network replaces the inner face only: the jaw, chin and cheek outline
-// stay the target's (Lucia's strong jaw under someone else's features). The
+// stay the target's (a strong game jaw under someone else's features). The
 // paste therefore warps the target's outline toward the donor's proportions.
 // Both outlines are measured the same way - the face parser's face classes in
 // the swap template - so the comparison has no modality bias: the donor from

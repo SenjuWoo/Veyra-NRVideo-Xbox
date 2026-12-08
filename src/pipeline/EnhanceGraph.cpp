@@ -1163,9 +1163,13 @@ void EnhanceGraph::applySwapTarget(BeautyPass& pass)
         char* v = nullptr;
         size_t length = 0;
         if (_dupenv_s(&v, &length, "VEYRA_FACE_SWAP_SHAPE") == 0 && v) {
-            const float s = float(std::atof(v));
+            // Only a number overrides the nodes: empty or text leaves the slider in charge.
+            char* end = nullptr;
+            const float s = std::strtof(v, &end);
+            const bool number = end != v && std::isfinite(s);
             std::free(v);
-            if (std::isfinite(s)) swapShapeEnv_ = std::clamp(s, 0.0f, 2.0f);
+            if (number) swapShapeEnv_ = std::clamp(s, 0.0f, 2.0f);
+            else veyra::log::warn("beauty-swap", "VEYRA_FACE_SWAP_SHAPE is not a number; the 头型 setting applies");
         }
     }
     const float shapeStrength = swapShapeStrength_ >= 0.0f ? swapShapeStrength_

@@ -218,9 +218,11 @@ private:
     bool shapeLogged_ = false;
     int shapeRejects_ = 0;   // diagnostics: first rejected reference samples
     std::atomic<bool> idFailed_{false};   // the launch thread's identity request failed (no results)
-    uint64_t outputDone_[2] = {};
+    uint64_t outputDone_[2] = {};    // done value of the run that last wrote each output
     uint64_t outputGen_[2] = {};     // lock generation of the run that last wrote each output
-    int newestReadableOutput(uint64_t after, bool currentGeneration) const;    // done value of the run that last wrote each output
+    // Newest output whose run finished on the CPU side (done value > after; of
+    // the current lock generation when asked); -1 when none.
+    int newestReadableOutput(uint64_t after, bool currentGeneration) const;
     bool launchPending_ = false, launchAsync_ = true;
     bool faceReady_ = false;
     uint32_t lastLockedId_ = 0;

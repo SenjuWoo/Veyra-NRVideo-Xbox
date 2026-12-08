@@ -1651,6 +1651,9 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     shapeFrozen_ = false;
     shapeLogged_ = false;
     shapeRejects_ = 0;
+    // The previous instance's readback slots are not this instance's.
+    outputDone_[0] = outputDone_[1] = 0;
+    outputGen_[0] = outputGen_[1] = 0;
     // The previous instance's outputs are not this model's: nothing usable
     // until a run of this instance finishes (the static face is ready at once).
     inflight_ = launchPending_ = false;
@@ -2168,7 +2171,7 @@ void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
     }
     record(1, [&](ID3D12GraphicsCommandList* list) {
         // Mode 4 (the outline profile) only while the head-shape reference is
-        // still collecting; afterwards its slots keep their last values.
+        // still collecting; once it is frozen nothing reads those slots.
         const uint32_t modes = inst.donorShape && m.parser.ready() && !shapeFrozen_.load() ? 5u : 4u;
         for (uint32_t mode = 0; mode < modes; ++mode) {
             uint32_t c[16]{};

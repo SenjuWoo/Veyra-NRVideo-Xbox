@@ -1044,9 +1044,10 @@ public:
     uint32_t beautySwapHandoffs() const { return swapHandoffs_; }
     uint64_t beautySwapIdentityResults() const { return swapIdentityResults_; }
     bool beautySwapIdentityGpu() const { return swapEngine_.identityReady(); }
-    // Head-shape transfer: strength (default VEYRA_FACE_SWAP_SHAPE or 1; tests set it)
-    // and whether the last frame's paste warped the outline.
-    void setBeautySwapShapeStrength(float strength) { swapShapeStrength_ = std::clamp(strength, 0.0f, 2.0f); }
+    // Head-shape transfer: a strength override for every node (tests; < 0
+    // returns to VEYRA_FACE_SWAP_SHAPE, else each node's 头型 setting) and
+    // whether the last frame's paste warped the outline.
+    void setBeautySwapShapeStrength(float strength) { swapShapeStrength_ = strength < 0.0f ? -1.0f : std::min(strength, 2.0f); }
     bool beautySwapShapeActive() const { return swapShapeActive_; }
     bool beautySwapReady() const { return swapPackOk_ && swapEngine_.ready(); }
     // The swap engine blended a face into the last frame / its model and timing.
