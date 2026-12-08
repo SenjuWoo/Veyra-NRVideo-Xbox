@@ -423,7 +423,7 @@ struct FaceSwapper::Impl {
                     tgt[c * pixels + i] = job.rgb[i * 3 + c] / 255.0f;
                     gen[c * pixels + i] = result.rgba[i * 4 + c] / 255.0f;
                 }
-            const auto boxBlur = [&](const std::vector<float>& src) {
+            const auto boxBlur = [&](const std::vector<float>& src, int rad) {
                 std::vector<float> tmp(src.size()), dst(src.size());
                 for (int c = 0; c < 3; ++c) {
                     const float* s = src.data() + size_t(c) * pixels;
@@ -431,32 +431,43 @@ struct FaceSwapper::Impl {
                     float* d = dst.data() + size_t(c) * pixels;
                     for (int y = 0; y < h; ++y) {
                         double acc = 0.0;
-                        for (int x = -r; x <= r; ++x) acc += s[size_t(y) * w + std::clamp(x, 0, w - 1)];
+                        for (int x = -rad; x <= rad; ++x) acc += s[size_t(y) * w + std::clamp(x, 0, w - 1)];
                         for (int x = 0; x < w; ++x) {
-                            t[size_t(y) * w + x] = float(acc / (2 * r + 1));
-                            acc -= s[size_t(y) * w + std::clamp(x - r, 0, w - 1)];
-                            acc += s[size_t(y) * w + std::clamp(x + r + 1, 0, w - 1)];
+                            t[size_t(y) * w + x] = float(acc / (2 * rad + 1));
+                            acc -= s[size_t(y) * w + std::clamp(x - rad, 0, w - 1)];
+                            acc += s[size_t(y) * w + std::clamp(x + rad + 1, 0, w - 1)];
                         }
                     }
                     for (int x = 0; x < w; ++x) {
                         double acc = 0.0;
-                        for (int y = -r; y <= r; ++y) acc += t[size_t(std::clamp(y, 0, h - 1)) * w + x];
+                        for (int y = -rad; y <= rad; ++y) acc += t[size_t(std::clamp(y, 0, h - 1)) * w + x];
                         for (int y = 0; y < h; ++y) {
-                            d[size_t(y) * w + x] = float(acc / (2 * r + 1));
-                            acc -= t[size_t(std::clamp(y - r, 0, h - 1)) * w + x];
-                            acc += t[size_t(std::clamp(y + r + 1, 0, h - 1)) * w + x];
+                            d[size_t(y) * w + x] = float(acc / (2 * rad + 1));
+                            acc -= t[size_t(std::clamp(y - rad, 0, h - 1)) * w + x];
+                            acc += t[size_t(std::clamp(y + rad + 1, 0, h - 1)) * w + x];
                         }
                     }
                 }
                 return dst;
             };
-            const std::vector<float> blurTgt = boxBlur(boxBlur(tgt));
-            const std::vector<float> blurGen = boxBlur(boxBlur(gen));
+            const std::vector<float> blurTgt = boxBlur(boxBlur(tgt, r), r);
+            const std::vector<float> blurGen = boxBlur(boxBlur(gen, r), r);
             for (size_t i = 0; i < pixels; ++i)
                 for (int c = 0; c < 3; ++c) {
                     const double ratioRaw = double(blurTgt[c * pixels + i]) / std::max(1e-3, double(blurGen[c * pixels + i]));
                     const double ratio = std::clamp(std::pow(ratioRaw, 1.5), 0.4, 3.0);
                     result.rgba[i * 4 + c] = uint8_t(std::lround(std::clamp(result.rgba[i * 4 + c] / 255.0 * ratio * 255.0, 0.0, 255.0)));
+                }
+            // Detail transfer: add the target crop's high-frequency texture
+            // (pores, freckles, grain) so the generated face keeps the
+            // scene's skin texture instead of an airbrushed finish.
+            const std::vector<float> blurDetail = boxBlur(tgt, 2);
+            for (size_t i = 0; i < pixels; ++i)
+                for (int c = 0; c < 3; ++c) {
+                    const size_t idx = size_t(c) * pixels + i;
+                    const double detail = double(tgt[idx]) - double(blurDetail[idx]);
+                    const double v = result.rgba[i * 4 + c] / 255.0 + detail * 0.6;
+                    result.rgba[i * 4 + c] = uint8_t(std::lround(std::clamp(v * 255.0, 0.0, 255.0)));
                 }
         }
         api->ReleaseValue(output);

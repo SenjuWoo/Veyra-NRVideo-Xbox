@@ -1,5 +1,10 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.11
+
+- UniFace detail transfer: the target crop's high-frequency skin texture (pores, freckles, grain) is added back over the generated face in the swapper worker, so the swapped face keeps the scene's skin texture instead of the model's airbrushed finish (local vision A/B: clearly better close-up, slightly better at distance, no ghosting).
+- Recommended pack source is now a frontal eye-level photo: re-enrolling the same identity from a frontal frame transfers identity (jaw, nose, brows) markedly stronger than a tilted/top-down source photo.
+
 ## 2.2.10
 
 - UniFace (`uniface_256.onnx`) as an alternative GAN backend: conditioned on the enrolled FFHQ-aligned source frame (pack v6) instead of an embedding, with a 256px pipeline. Model preference: UniFace, then inswapper fp32, then inswapper fp16.
