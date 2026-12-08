@@ -17,26 +17,19 @@ namespace veyra::pipeline {
 // live (refresh): only the node's existence changes the graph.
 class BeautyPass {
 public:
-    static constexpr UINT kConstantCount = 56;   // 32 node + reserved/gain + swap ellipse (Beauty.hlsli)
+    static constexpr UINT kConstantCount = 56;   // 32 node + the swap block (Beauty.hlsli)
     bool initialize(ID3D12Device* device, const engine::BeautySettings& settings, uint32_t width, uint32_t height,
                     uint32_t sourceWidth, uint32_t sourceHeight);
     void refresh(const engine::BeautySettings& settings) { settings_ = settings; }
+    // swapState / swapFace: the swap engine's per-frame state buffer and face
+    // texture (FaceSwapEngine), graph-lifetime resources kept in the non-pixel
+    // SRV state; null without a swap engine.
     void createViews(ID3D12Device* device, DescriptorStager& stager, ID3D12Resource* input, ID3D12Resource* output,
                      ID3D12Resource* original, ID3D12Resource* faces, ID3D12Resource* shapes,
-                     ID3D12Resource* swapArray = nullptr, ID3D12Resource* swapTris = nullptr,
-                     ID3D12Resource* swapPoints = nullptr, ID3D12Resource* swapLandmarks = nullptr,
-                     ID3D12Resource* swapGanTex = nullptr);
-    // Per-frame targeted-swap target from the graph's gate (slot -1 = no swap).
-    // ellipse: centre/radii in crop UV for the central-face mask (huge radii = off).
-    void setSwapTarget(int slot, int entry, const std::array<float, 6>& affine, float fade,
-                       const std::array<float, 3>& gain = {1.0f, 1.0f, 1.0f},
-                       const std::array<float, 4>& ellipse = {0.5f, 0.5f, 10.0f, 10.0f}) {
-        swapSlot_ = slot; swapEntry_ = entry < 0 ? 0 : entry; swapAffine_ = affine; swapFade_ = fade; swapGain_ = gain; swapEllipse_ = ellipse;
-    }
-    void setSwapTriangles(uint32_t pointBase, uint32_t triBase, uint32_t triCount) {
-        swapPointBase_ = pointBase; swapTriBase_ = triBase; swapTriCount_ = triCount;
-    }
-    void setSwapGan(bool on) { swapGan_ = on; }
+                     ID3D12Resource* swapState = nullptr, ID3D12Resource* swapFace = nullptr);
+    // Per frame: whether the swap engine produced this frame's face (`on`) and the
+    // locked face's slot as last read back (-1 none; "only the target" masks).
+    void setSwapTarget(int slot, bool on) { swapSlot_ = slot; swapOn_ = on; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
     // `originalValid`: the original texture holds this frame (face restore needs it).
@@ -60,14 +53,8 @@ private:
     ID3D12Resource* original_ = nullptr;
     ID3D12Resource* faces_ = nullptr;
     ID3D12Resource* shapes_ = nullptr;
-    ID3D12Resource* swapSource_ = nullptr;   // enrolled source crops (Texture2DArray), graph-owned
-    bool swapGan_ = false;
+    ID3D12Resource* swapState_ = nullptr;   // FaceSwapEngine state buffer, graph-owned
+    bool swapOn_ = false;
     int swapSlot_ = -1;
-    int swapEntry_ = 0;
-    std::array<float, 6> swapAffine_{};
-    std::array<float, 3> swapGain_{1.0f, 1.0f, 1.0f};
-    std::array<float, 4> swapEllipse_{0.5f, 0.5f, 10.0f, 10.0f};
-    uint32_t swapPointBase_ = 0, swapTriBase_ = 0, swapTriCount_ = 0;
-    float swapFade_ = 0.0f;
 };
 }

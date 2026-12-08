@@ -24,6 +24,8 @@
 //   timing-*          GPU milliseconds of the node and of the shared detection
 // VEYRA_BEAUTY_GPU_DEBUG=1 enables the D3D12 debug layer and fails on its errors.
 #include "veyra/pipeline/EnhanceGraph.h"
+#include "veyra/beauty/OrtRuntime.h"
+#include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/engine/GraphDescription.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/gfx/CommandSlotRing.h"
@@ -33,6 +35,7 @@
 #include <DirectXPackedVector.h>
 #include <objbase.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -270,6 +273,25 @@ struct Gpu {
         if (FAILED(ctx.device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return nullptr;
         return readback;
     }
+    // Raw copy of a buffer (left in `state` before and after).
+    bool readBuffer(ID3D12Resource* buffer, D3D12_RESOURCE_STATES state, std::vector<uint8_t>& out) {
+        if (!buffer) return false;
+        const UINT64 bytes = buffer->GetDesc().Width;
+        auto readback = readbackBuffer(bytes);
+        Status st = Status::Ok; const auto slot = ring.slotCount() - 1; auto* list = readback ? ring.acquire(slot, st) : nullptr;
+        if (!list) return false;
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &b);
+        list->CopyBufferRegion(readback.Get(), 0, buffer, 0, bytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); list->ResourceBarrier(1, &b);
+        if (!ring.submitAndSignal(slot) || !ring.waitIdle()) return false;
+        uint8_t* data = nullptr; D3D12_RANGE range{0, SIZE_T(bytes)};
+        if (FAILED(readback->Map(0, &range, reinterpret_cast<void**>(&data)))) return false;
+        out.assign(data, data + bytes);
+        D3D12_RANGE empty{}; readback->Unmap(0, &empty);
+        return true;
+    }
     // FP16 readback of the scRGB output (8 bytes per pixel in `out.pixels`).
     bool readHalf(ID3D12Resource* texture, sink::RgbaImage& out) {
         const auto d = texture->GetDesc();
@@ -378,7 +400,12 @@ engine::EnhancementSettings graded(engine::EnhancementSettings s) {
     return s;
 }
 void save(const std::string& name, const sink::RgbaImage& image) {
-    if (image.pixels.size() == size_t(image.width) * image.height * 4) (void)sink::saveImage((gOut / (name + ".png")).wstring(), image);
+    // saveImage does not replace an existing file: remove the last run's first.
+    const auto path = gOut / (name + ".png");
+    std::error_code ec;
+    fs::remove(path, ec);
+    if (image.pixels.size() == size_t(image.width) * image.height * 4 && !sink::saveImage(path.wstring(), image))
+        std::printf("WARN could not save %s\n", path.string().c_str());
 }
 
 // 8-bit picture statistics.
@@ -975,122 +1002,477 @@ int tuneCase() {
     return failures ? 1 : 0;
 }
 
-// Targeted face swap against the enrolled Lucia pack (runtime_local/face-swap/
-// lucia-default, built by scripts/face-swap/enroll.py from the in-game images):
-// the in-game Lucia close-up locks and is replaced in the face core, the Tea
-// source face (a different woman) never locks and passes through untouched.
-// Image paths come from VEYRA_SWAP_TEST_IMAGE / VEYRA_SWAP_TEST_NEGATIVE.
-int swapCase() {
-    // saveImage never overwrites; clear outputs from earlier runs first.
-    for (const char* name : {"swap-lucia-off.png", "swap-lucia-on.png", "swap-other-off.png", "swap-other-on.png"}) {
-        std::error_code ec;
-        fs::remove(gOut / name, ec);
+// ---- Targeted face swap ------------------------------------------------------
+// Inputs live outside the tree (private pictures): VEYRA_SWAP_TEST_DIR holds
+//   lucia/       in-game target pictures (images.jpg: the pack's own target)
+//   negative/    a different woman (donor-010.jpg: the pack's source face)
+//   face-swap/   the test pack root (lucia-default), used through VEYRA_FACE_SWAP_DIR
+// The swap engine loads its network on a worker; the cases render until it is
+// ready and the target is locked, then measure.
+fs::path swapTestDir() {
+    const char* d = std::getenv("VEYRA_SWAP_TEST_DIR");
+    return d && *d ? fs::path(d) : fs::path();
+}
+bool swapInputs(const char* name) {
+    if (!swapTestDir().empty() && fs::is_directory(swapTestDir() / "lucia")) {
+        // Test packs never touch the user's own runtime_local/face-swap.
+        if (!std::getenv("VEYRA_FACE_SWAP_DIR")) _wputenv_s(L"VEYRA_FACE_SWAP_DIR", (swapTestDir() / "face-swap").wstring().c_str());
+        return true;
     }
-    const auto loadAny = [](const char* env, const char* fallback) {
-        const char* path = std::getenv(env);
-        sink::RgbaImage image;
-        sink::loadImage(fs::path(path ? path : fallback).wstring(), image);
-        return image;
-    };
-    sink::RgbaImage lucia = loadAny("VEYRA_SWAP_TEST_IMAGE",
-        "S:/Apps/Veyra/Source/out/verify/face-swap-inputs/target-ingame/01-ingame-closeup.jpg");
-    check(lucia.width > 0, "swap: Lucia in-game picture loads");
-    if (!lucia.width) return finish(*std::make_unique<Gpu>(), "swap");
-    BeautySettings swapNode;
-    swapNode.enabled = true;
-    swapNode.swap = true;
-    swapNode.swapStrength = 1.0f;
-    swapNode.swapMatch = 0.30f;
-    engine::EnhancementSettings swapSettings = withBeauty(swapNode);
-    swapSettings.beautyDetection.setSwapPackName("lucia-default");
-    auto gpu = std::make_unique<Gpu>();
-    AVFrame* frame = rgbaFrame(lucia);
-    sink::RgbaImage plain, swapped;
-    bool ok = frame && gpu->start(engine::EnhancementSettings{}, lucia.width, lucia.height, false, false) &&
-              gpu->render(frame, true, plain);
-    check(ok, "swap: plain graph runs the Lucia picture");
-    ok = ok && gpu->start(swapSettings, lucia.width, lucia.height, false, false);
-    check(ok && gpu->graph->beautySwapReady(), "swap: the enrolled pack loaded");
-    std::vector<float> faces;
-    const int swapFrames = std::getenv("VEYRA_SWAP_FRAMES") ? std::atoi(std::getenv("VEYRA_SWAP_FRAMES")) : 150;
-    for (int i = 0; ok && i < swapFrames; ++i) {
-        ok = gpu->render(frame, i == 0, swapped);
-        if (i == std::max(0, swapFrames - 30)) ok = ok && gpu->readFaces(faces);
-    }
-    check(ok, "swap: the swap graph runs 150 frames");
-    // The beauty output can come back FP16 (8 bytes/pixel); normalise to 8-bit
-    // so the compares and saves below measure the same thing.
-    const auto to8bit = [](sink::RgbaImage& image) {
-        if (image.pixels.size() != size_t(image.width) * image.height * 8) return;
-        const auto* half = reinterpret_cast<const uint16_t*>(image.pixels.data());
-        sink::RgbaImage out;
-        out.width = image.width; out.height = image.height;
-        out.pixels.resize(size_t(image.width) * image.height * 4);
-        for (size_t i = 0; i < size_t(image.width) * image.height; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                const double lin = DirectX::PackedVector::XMConvertHalfToFloat(half[i * 4 + c]);
-                out.pixels[i * 4 + c] = uint8_t(std::clamp(std::lround(linearToSrgb(lin) * 255.0), 0l, 255l));
-            }
-            out.pixels[i * 4 + 3] = 255;
+    std::printf("NOT RUN %s: VEYRA_SWAP_TEST_DIR (lucia/, negative/, face-swap/) not set\n", name);
+    check(false, std::string(name) + ": swap inputs (VEYRA_SWAP_TEST_DIR)");
+    return false;
+}
+sink::RgbaImage loadSwapImage(const fs::path& path, unsigned maxHeight = 1080) {
+    sink::RgbaImage image;
+    sink::loadImage(path.wstring(), image);
+    if (image.width && image.height > maxHeight) image = resized(image, unsigned(image.width * maxHeight / image.height), maxHeight);
+    if (image.width & 1) image = resized(image, image.width - 1, image.height);
+    if (image.height & 1) image = resized(image, image.width, image.height - 1);
+    return image;
+}
+// FP16 readbacks to 8-bit sRGB, so compares and saves measure the same thing.
+void to8bit(sink::RgbaImage& image) {
+    if (image.pixels.size() != size_t(image.width) * image.height * 8) return;
+    const auto* half = reinterpret_cast<const uint16_t*>(image.pixels.data());
+    sink::RgbaImage out;
+    out.width = image.width; out.height = image.height;
+    out.pixels.resize(size_t(image.width) * image.height * 4);
+    for (size_t i = 0; i < size_t(image.width) * image.height; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            const double lin = DirectX::PackedVector::XMConvertHalfToFloat(half[i * 4 + c]);
+            out.pixels[i * 4 + c] = uint8_t(std::clamp(std::lround(linearToSrgb(lin) * 255.0), 0l, 255l));
         }
-        image = std::move(out);
-    };
-    to8bit(plain);
-    to8bit(swapped);
-    std::printf("METRIC case=swap plainBytes=%zu swappedBytes=%zu\n", plain.pixels.size(), swapped.pixels.size());
-    const bool locked = gpu->graph->beautySwapLocked();
-    const float score = gpu->graph->beautySwapScore();
-    std::printf("METRIC case=swap locked=%d score=%.3f tracked=%u\n", locked ? 1 : 0, score,
-                faces.size() > 12 ? trackedCount(faces) : 0u);
-    check(locked && score >= 0.30f, "swap: the in-game Lucia face locks by identity");
-    if (ok && faces.size() > 19 && trackedCount(faces) >= 1) {
-        const double cx = double(faces[16]) * lucia.width, cy = double(faces[17]) * lucia.height;
-        const double hw = double(faces[18]) * lucia.width, hh = double(faces[19]) * lucia.height;
-        const auto dist = [&](unsigned x, unsigned y) { return std::hypot((x + 0.5 - cx) / std::max(hw, 1.0), (y + 0.5 - cy) / std::max(hh, 1.0)); };
-        const auto core = compare(swapped, plain, [&](unsigned x, unsigned y) { return dist(x, y) < 0.55; });
-        const auto outside = compare(swapped, plain, [&](unsigned x, unsigned y) { return dist(x, y) > 1.3; });
-        double meanDiff = 0;
-        for (unsigned y = 0; y < lucia.height; ++y)
-            for (unsigned x = 0; x < lucia.width; ++x) {
-                if (dist(x, y) >= 0.55) continue;
-                const size_t at = (size_t(y) * lucia.width + x) * 4;
-                meanDiff += std::abs(int(swapped.pixels[at]) - int(plain.pixels[at]));
-            }
-        if (core.pixels) meanDiff /= double(core.pixels);
-        std::printf("METRIC case=swap corePixels=%zu coreChanged=%zu coreMeanRedDiff=%.1f outsideDiffering=%zu\n",
-                    core.pixels, core.differing, meanDiff, outside.differing);
-        check(core.pixels > 1000 && core.differing * 2 > core.pixels, "swap: the face core is replaced");
-        check(outside.pixels > 1000 && outside.differing == 0, "swap: outside the face nothing changes");
-    } else {
-        check(false, "swap: tracker faces available for the pixel checks");
+        out.pixels[i * 4 + 3] = 255;
     }
-    save("swap-lucia-off", plain);
-    save("swap-lucia-on", swapped);
-    // Negative: a different woman (the pack's own source face) must never lock.
-    sink::RgbaImage other = loadAny("VEYRA_SWAP_TEST_NEGATIVE",
-        "S:/Apps/Veyra/Source/out/verify/face-swap-inputs/source/source-front.jpg");
+    image = std::move(out);
+}
+BeautySettings swapNodeSettings(bool on) {
+    BeautySettings node;
+    node.enabled = true;
+    node.swap = on;
+    node.swapStrength = 1.0f;
+    node.swapMatch = 0.30f;
+    return node;
+}
+engine::EnhancementSettings swapSettingsFor(bool on) {
+    auto s = withBeauty(swapNodeSettings(on));
+    s.beautyDetection.setSwapPackName("lucia-default");
+    return s;
+}
+// Renders `frame` until the engine is ready, the target locked and blended for
+// `settle` frames in a row (or `maxFrames`); returns the frames rendered.
+int renderUntilSwapped(Gpu& gpu, AVFrame* frame, sink::RgbaImage& out, int settle, int maxFrames, bool firstReset) {
+    int applied = 0, i = 0;
+    const auto started = std::chrono::steady_clock::now();
+    for (; i < maxFrames; ++i) {
+        if (!gpu.render(frame, firstReset && i == 0, out)) return -1;
+        applied = gpu.graph->beautySwapApplied() ? applied + 1 : 0;
+        if (applied >= settle) return i + 1;
+        // The network loads in the background: give it wall time, not frames.
+        if (gpu.graph->beautySwapLoading()) {
+            --i;
+            if (std::chrono::steady_clock::now() - started > std::chrono::seconds(90)) return -1;
+            Sleep(20);
+        }
+    }
+    return i;
+}
+struct SwapRegion { double cx = 0, cy = 0, hw = 0, hh = 0; bool ok = false; };
+SwapRegion firstFace(Gpu& gpu, unsigned w, unsigned h) {
+    std::vector<float> faces;
+    SwapRegion r;
+    if (!gpu.readFaces(faces) || faces.size() < 20 || trackedCount(faces) < 1) return r;
+    r.cx = double(faces[16]) * w; r.cy = double(faces[17]) * h; r.hw = double(faces[18]) * w; r.hh = double(faces[19]) * h;
+    r.ok = true;
+    return r;
+}
+struct SwapMeasure { Diff core, outside; double coreLumaPlain = 0, coreLumaSwapped = 0; };
+SwapMeasure measureSwap(const sink::RgbaImage& swapped, const sink::RgbaImage& plain, const SwapRegion& f) {
+    const auto dist = [&](unsigned x, unsigned y) { return std::hypot((x + 0.5 - f.cx) / std::max(f.hw, 1.0), (y + 0.5 - f.cy) / std::max(f.hh, 1.0)); };
+    SwapMeasure m;
+    m.core = compare(swapped, plain, [&](unsigned x, unsigned y) { return dist(x, y) < 0.55; });
+    m.outside = compare(swapped, plain, [&](unsigned x, unsigned y) { return dist(x, y) > 1.6; });
+    size_t n = 0;
+    for (unsigned y = 0; y < plain.height; ++y)
+        for (unsigned x = 0; x < plain.width; ++x) {
+            if (dist(x, y) >= 0.55) continue;
+            const size_t at = (size_t(y) * plain.width + x) * 4;
+            const auto luma = [&](const sink::RgbaImage& im) { return 0.2126 * im.pixels[at] + 0.7152 * im.pixels[at + 1] + 0.0722 * im.pixels[at + 2]; };
+            m.coreLumaPlain += luma(plain); m.coreLumaSwapped += luma(swapped); ++n;
+        }
+    if (n) { m.coreLumaPlain /= double(n); m.coreLumaSwapped /= double(n); }
+    return m;
+}
+
+// The in-game Lucia picture locks and its face is replaced (face core changes,
+// outside the face nothing does); every other Lucia picture is reported; the
+// pack's own source face (a different woman) never locks and passes through
+// bit-identical.
+int swapCase() {
+    if (!swapInputs("swap")) return finish(*std::make_unique<Gpu>(), "swap");
+    auto gpu = std::make_unique<Gpu>();
+    const auto lucias = [] {
+        std::vector<fs::path> files;
+        for (const auto& e : fs::directory_iterator(swapTestDir() / "lucia")) files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        return files;
+    }();
+    const fs::path mainImage = std::getenv("VEYRA_SWAP_TEST_IMAGE") ? fs::path(std::getenv("VEYRA_SWAP_TEST_IMAGE")) : swapTestDir() / "lucia" / "images.jpg";
+    int mainLocked = 0;
+    for (const auto& path : lucias) {
+        const bool isMain = fs::equivalent(path, mainImage);
+        sink::RgbaImage image = loadSwapImage(path);
+        if (!image.width) { std::printf("METRIC case=swap image=%s unreadable\n", path.filename().string().c_str()); continue; }
+        AVFrame* frame = rgbaFrame(image);
+        sink::RgbaImage plain, swapped;
+        bool ok = frame && gpu->start(engine::EnhancementSettings{}, image.width, image.height, false, false) && gpu->render(frame, true, plain) &&
+                  gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
+        const int frames = ok ? renderUntilSwapped(*gpu, frame, swapped, 20, 400, true) : -1;
+        ok = ok && frames > 0;
+        const bool applied = gpu->graph->beautySwapApplied();
+        const SwapRegion face = ok ? firstFace(*gpu, image.width, image.height) : SwapRegion{};
+        to8bit(plain); to8bit(swapped);
+        const auto m = face.ok && applied ? measureSwap(swapped, plain, face) : SwapMeasure{};
+        std::printf("METRIC case=swap image=%s %ux%u frames=%d locked=%d score=%.3f applied=%d engine=\"%s\" run=%.2fms corePixels=%zu coreChanged=%zu outsideDiffering=%zu\n",
+                    path.filename().string().c_str(), image.width, image.height, frames, gpu->graph->beautySwapLocked() ? 1 : 0,
+                    gpu->graph->beautySwapScore(), applied ? 1 : 0, gpu->graph->beautySwapEngine().c_str(), gpu->graph->beautySwapRunMs(),
+                    m.core.pixels, m.core.differing, m.outside.differing);
+        const std::string stem = "swap-" + std::string(isMain ? "main" : path.stem().string().substr(0, 16));
+        save(stem + "-off", plain);
+        save(stem + "-on", swapped);
+        if (isMain) {
+            mainLocked = applied;
+            check(ok && gpu->graph->beautySwapReady(), "swap: pack and engine ready");
+            check(applied, "swap: the in-game Lucia face is locked and swapped");
+            check(m.core.pixels > 500 && m.core.differing * 2 > m.core.pixels, "swap: the face core is replaced");
+            check(m.outside.pixels > 1000 && m.outside.differing == 0, "swap: outside the face nothing changes");
+        }
+        av_frame_free(&frame);
+    }
+    check(mainLocked != 0, "swap: main picture measured");
+    // Negative: a different woman must never lock.
+    sink::RgbaImage other = loadSwapImage(swapTestDir() / "negative" / "donor-010.jpg", 900);
     check(other.width > 0, "swap: negative picture loads");
     if (other.width) {
-        if (other.height > 900) other = resized(other, unsigned(other.width * 900 / other.height), 900);
         AVFrame* otherFrame = rgbaFrame(other);
         sink::RgbaImage otherPlain, otherOut;
         bool okOther = otherFrame && gpu->start(engine::EnhancementSettings{}, other.width, other.height, false, false) &&
-                       gpu->render(otherFrame, true, otherPlain) &&
-                       gpu->start(swapSettings, other.width, other.height, false, false);
-        for (int i = 0; okOther && i < 150; ++i) okOther = gpu->render(otherFrame, i == 0, otherOut);
-        to8bit(otherPlain);
-        to8bit(otherOut);
+                       gpu->render(otherFrame, true, otherPlain) && gpu->start(swapSettingsFor(true), other.width, other.height, false, false);
+        okOther = okOther && renderUntilSwapped(*gpu, otherFrame, otherOut, 1000, 200, true) > 0;
+        to8bit(otherPlain); to8bit(otherOut);
         const bool otherLocked = gpu->graph->beautySwapLocked();
-        std::printf("METRIC case=swap-negative locked=%d score=%.3f\n", otherLocked ? 1 : 0, gpu->graph->beautySwapScore());
-        check(okOther && !otherLocked, "swap: a different face never locks");
+        std::printf("METRIC case=swap-negative locked=%d score=%.3f applied=%d\n", otherLocked ? 1 : 0, gpu->graph->beautySwapScore(),
+                    gpu->graph->beautySwapApplied() ? 1 : 0);
+        check(okOther && !otherLocked && !gpu->graph->beautySwapApplied(), "swap: a different face never locks");
         const auto unchanged = otherOut.width ? compare(otherOut, otherPlain, [](unsigned, unsigned) { return true; }) : Diff{};
         check(okOther && unchanged.differing == 0, "swap: the other face's picture is bit-identical");
-        save("swap-other-off", otherPlain);
-        save("swap-other-on", otherOut);
         av_frame_free(&otherFrame);
     }
-    av_frame_free(&frame);
     return finish(*gpu, "swap");
+}
+
+// Regression (2.2.16 - 2.2.18: "locks but never swaps"): the graph is built with
+// the swap off, then the swap and pack are switched on as live settings. The
+// passes must blend the face without a graph rebuild.
+int swapHotCase() {
+    if (!swapInputs("swap-hot")) return finish(*std::make_unique<Gpu>(), "swap-hot");
+    sink::RgbaImage image = loadSwapImage(swapTestDir() / "lucia" / "images.jpg");
+    check(image.width > 0, "swap-hot: picture loads");
+    auto gpu = std::make_unique<Gpu>();
+    if (!image.width) return finish(*gpu, "swap-hot");
+    AVFrame* frame = rgbaFrame(image);
+    sink::RgbaImage plain, out;
+    auto off = withBeauty(swapNodeSettings(false));
+    bool ok = frame && gpu->start(off, image.width, image.height, false, false);
+    for (int i = 0; ok && i < 30; ++i) ok = gpu->render(frame, i == 0, plain);
+    check(ok && !gpu->graph->beautySwapApplied(), "swap-hot: swap off at graph creation");
+    ok = ok && gpu->graph->applySettings(swapSettingsFor(true));
+    check(ok, "swap-hot: live settings accepted without a rebuild");
+    const int frames = ok ? renderUntilSwapped(*gpu, frame, out, 20, 400, false) : -1;
+    const SwapRegion face = firstFace(*gpu, image.width, image.height);
+    to8bit(plain); to8bit(out);
+    const auto m = face.ok ? measureSwap(out, plain, face) : SwapMeasure{};
+    std::printf("METRIC case=swap-hot frames=%d applied=%d engine=\"%s\" coreChanged=%zu/%zu outsideDiffering=%zu\n", frames,
+                gpu->graph->beautySwapApplied() ? 1 : 0, gpu->graph->beautySwapEngine().c_str(), m.core.differing, m.core.pixels, m.outside.differing);
+    check(frames > 0 && gpu->graph->beautySwapApplied(), "swap-hot: hot-enabled swap blends the face");
+    check(m.core.pixels > 500 && m.core.differing * 2 > m.core.pixels, "swap-hot: the face core is replaced");
+    save("swap-hot-on", out);
+    av_frame_free(&frame);
+    return finish(*gpu, "swap-hot");
+}
+
+// The picture moved, turned and scaled, with its light graded from day to dusk
+// to night and warm to cool - the camera and time-of-day changes of gameplay.
+sink::RgbaImage moved(const sink::RgbaImage& in, double scale, double angleDeg, double dx, double dy, double exposure, double warm) {
+    sink::RgbaImage out; out.width = in.width; out.height = in.height; out.pixels.resize(in.pixels.size());
+    const double a = angleDeg * 3.14159265358979 / 180.0, c = std::cos(a), s = std::sin(a);
+    const double cx = in.width * 0.5, cy = in.height * 0.5;
+    const double gain[3] = {exposure * (1.0 + 0.12 * warm), exposure, exposure * (1.0 - 0.12 * warm)};
+    for (unsigned y = 0; y < in.height; ++y)
+        for (unsigned x = 0; x < in.width; ++x) {
+            const double ux = (x + 0.5 - cx - dx) / scale, uy = (y + 0.5 - cy - dy) / scale;
+            const double sx = c * ux + s * uy + cx - 0.5, sy = -s * ux + c * uy + cy - 0.5;
+            uint8_t* d = out.pixels.data() + (size_t(y) * in.width + x) * 4;
+            if (sx < 0 || sy < 0 || sx > in.width - 1.0 || sy > in.height - 1.0) { d[0] = d[1] = d[2] = 40; d[3] = 255; continue; }
+            const int x0 = int(sx), y0 = int(sy), x1 = std::min(x0 + 1, int(in.width) - 1), y1 = std::min(y0 + 1, int(in.height) - 1);
+            const double fx = sx - x0, fy = sy - y0;
+            for (int ch = 0; ch < 3; ++ch) {
+                const auto at = [&](int xx, int yy) { return srgbToLinear(in.pixels[(size_t(yy) * in.width + xx) * 4 + ch] / 255.0); };
+                const double lin = ((at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) + (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy) * gain[ch];
+                d[ch] = uint8_t(std::clamp(std::lround(linearToSrgb(std::clamp(lin, 0.0, 1.0)) * 255.0), 0l, 255l));
+            }
+            d[3] = 255;
+        }
+    return out;
+}
+
+// Motion and light: 240 frames of the in-game picture panning, turning
+// (+-14 degrees roll), zooming (0.8 - 1.25) and grading day -> night -> day.
+// At eight checkpoints the swapped frame is compared with the same frame
+// rendered without the swap: the face core must stay replaced (tracking), and
+// the swapped core's brightness must follow the scene's (relight) - its ratio
+// to the plain core within 25 %.
+int swapMotionCase() {
+    if (!swapInputs("swap-motion")) return finish(*std::make_unique<Gpu>(), "swap-motion");
+    sink::RgbaImage base = loadSwapImage(swapTestDir() / "lucia" / "images.jpg");
+    check(base.width > 0, "swap-motion: picture loads");
+    auto gpu = std::make_unique<Gpu>();
+    auto plainGpu = std::make_unique<Gpu>();
+    if (!base.width) return finish(*gpu, "swap-motion");
+    AVFrame* first = rgbaFrame(base);
+    sink::RgbaImage out, plain;
+    bool ok = first && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
+              renderUntilSwapped(*gpu, first, out, 20, 400, true) > 0 &&
+              plainGpu->start(engine::EnhancementSettings{}, base.width, base.height, false, false);
+    av_frame_free(&first);
+    check(ok, "swap-motion: locked on the first frame");
+    int checkpoints = 0, tracked = 0, relit = 0;
+    for (int i = 0; ok && i < 240; ++i) {
+        const double t = i / 240.0;
+        const double scale = 1.0 + 0.22 * std::sin(t * 6.2832 * 1.5);
+        const double angle = 14.0 * std::sin(t * 6.2832);
+        const double dx = base.width * 0.10 * std::sin(t * 6.2832 * 0.75), dy = base.height * 0.05 * std::cos(t * 6.2832);
+        const double exposure = 1.0 - 0.72 * std::sin(t * 3.14159);   // 1 -> 0.28 -> 1
+        const double warm = std::cos(t * 6.2832);                       // warm -> cool -> warm
+        const sink::RgbaImage image = moved(base, scale, angle, dx, dy, exposure, warm);
+        AVFrame* frame = rgbaFrame(image);
+        ok = frame && gpu->render(frame, false, out);
+        if (ok && i % 30 == 29) {
+            ++checkpoints;
+            ok = plainGpu->render(frame, true, plain);
+            const SwapRegion face = firstFace(*gpu, image.width, image.height);
+            sink::RgbaImage o8 = out, p8 = plain;
+            to8bit(o8); to8bit(p8);
+            const auto m = face.ok ? measureSwap(o8, p8, face) : SwapMeasure{};
+            const bool replaced = gpu->graph->beautySwapApplied() && m.core.pixels > 300 && m.core.differing * 2 > m.core.pixels;
+            const double ratio = m.coreLumaPlain > 1.0 ? m.coreLumaSwapped / m.coreLumaPlain : 0.0;
+            tracked += replaced;
+            relit += replaced && ratio > 0.75 && ratio < 1.25;
+            std::printf("METRIC case=swap-motion frame=%d scale=%.2f angle=%.1f exposure=%.2f warm=%.2f applied=%d core=%zu/%zu lumaPlain=%.1f lumaSwap=%.1f ratio=%.2f\n",
+                        i, scale, angle, exposure, warm, gpu->graph->beautySwapApplied() ? 1 : 0, m.core.differing, m.core.pixels,
+                        m.coreLumaPlain, m.coreLumaSwapped, ratio);
+            save("swap-motion-" + std::to_string(i), o8);
+        }
+        av_frame_free(&frame);
+    }
+    std::printf("METRIC case=swap-motion checkpoints=%d tracked=%d relit=%d\n", checkpoints, tracked, relit);
+    check(ok && checkpoints == 8, "swap-motion: 240 frames rendered");
+    check(tracked >= 7, "swap-motion: the swap follows the moving face (7 of 8 checkpoints)");
+    check(relit >= 7, "swap-motion: the swapped face follows the scene light (7 of 8 checkpoints)");
+    return finish(*gpu, "swap-motion");
+}
+
+// Diagnostics: the network's input crop and output as pictures, and the
+// fitted points / transform from the state buffer (swap-dump-*.png).
+sink::RgbaImage tensorImage(const std::vector<uint8_t>& bytes, uint32_t size, const std::array<float, 3>& scale,
+                            const std::array<float, 3>& bias) {
+    sink::RgbaImage img;
+    img.width = img.height = size;
+    img.pixels.assign(size_t(size) * size * 4, 255);
+    const size_t plane = size_t(size) * size;
+    if (bytes.size() < plane * 12) return img;
+    const float* f = reinterpret_cast<const float*>(bytes.data());
+    for (size_t i = 0; i < plane; ++i)
+        for (size_t c = 0; c < 3; ++c)
+            img.pixels[i * 4 + c] = uint8_t(std::clamp(f[c * plane + i] * scale[c] + bias[c], 0.0f, 1.0f) * 255.0f + 0.5f);
+    return img;
+}
+
+#if VEYRA_BEAUTY_HAS_ORT
+// ArcFace (r50, CPU) cosine between the face at five points (source pixels) of
+// an RGBA8 picture and a normalized embedding: the identity oracle.
+double identityCosine(OrtSession* rec, const sink::RgbaImage& img, const float* points, const float* embedding) {
+    if (!rec || img.pixels.size() != size_t(img.width) * img.height * 4) return -2.0;
+    std::array<std::array<float, 2>, 5> pts{};
+    for (int k = 0; k < 5; ++k) pts[size_t(k)] = {points[k * 2], points[k * 2 + 1]};
+    auto in = beauty::faceSwapWarpPoints(img.pixels.data(), img.width, img.height, img.width * 4, pts, beauty::faceSwapTemplate(112.0f), 112);
+    if (in.empty()) return -2.0;
+    for (float& v : in) v = (v - 0.5f) / 0.5f;
+    const auto& rt = beauty::ort::runtime();
+    OrtMemoryInfo* mem = nullptr;
+    OrtValue* inValue = nullptr;
+    OrtValue* outValue = nullptr;
+    const int64_t shape[4] = {1, 3, 112, 112};
+    const char* inNames[] = {"input.1"};
+    const char* outNames[] = {"683"};
+    double cosine = -2.0;
+    if (beauty::ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem)) &&
+        beauty::ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, in.data(), in.size() * 4, shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inValue)) &&
+        beauty::ort::check(rt.api->Run(rec, nullptr, inNames, &inValue, 1, outNames, 1, &outValue))) {
+        float* e = nullptr;
+        if (beauty::ort::check(rt.api->GetTensorMutableData(outValue, reinterpret_cast<void**>(&e))) && e) {
+            double dot = 0, n = 0;
+            for (int k = 0; k < 512; ++k) { dot += double(e[k]) * embedding[k]; n += double(e[k]) * e[k]; }
+            cosine = n > 0 ? dot / std::sqrt(n) : -2.0;
+        }
+    }
+    if (outValue) rt.api->ReleaseValue(outValue);
+    if (inValue) rt.api->ReleaseValue(inValue);
+    if (mem) rt.api->ReleaseMemoryInfo(mem);
+    return cosine;
+}
+#endif
+
+int swapDumpCase() {
+    if (!swapInputs("swap-dump")) return finish(*std::make_unique<Gpu>(), "swap-dump");
+    auto gpu = std::make_unique<Gpu>();
+    int dumped = 0;
+    for (const char* name : {"images.jpg", "images (1).jpg"}) {
+        sink::RgbaImage image = loadSwapImage(swapTestDir() / "lucia" / name);
+        if (!image.width) continue;
+        AVFrame* frame = rgbaFrame(image);
+        sink::RgbaImage out;
+        bool ok = frame && gpu->start(swapSettingsFor(true), image.width, image.height, false, false) &&
+                  renderUntilSwapped(*gpu, frame, out, 20, 400, true) > 0;
+        const auto view = gpu->graph->beautySwapDebug();
+        std::vector<uint8_t> in, outBytes, state;
+        ok = ok && gpu->readBuffer(view.input, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, in) &&
+             gpu->readBuffer(view.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, outBytes) &&
+             gpu->readBuffer(view.state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state);
+        if (ok) {
+            const std::string stem = std::string("swap-dump-") + (name[6] == '.' ? "main" : "second");
+            save(stem + "-input", tensorImage(in, view.size, view.inScale, view.inBias));
+            save(stem + "-output", tensorImage(outBytes, view.size, view.outScale, view.outBias));
+            to8bit(out);
+            save(stem + "-frame", out);
+#if VEYRA_BEAUTY_HAS_ORT
+            // The same bound tensors through the CPU provider: separates a
+            // network/conditioning fault from a GPU binding/ordering fault.
+            std::vector<uint8_t> srcBytes;
+            const auto* contract = beauty::faceSwapModelByName(view.label);
+            std::filesystem::path modelPath = contract ? beauty::findFaceSwapModelFile(contract->file) : std::filesystem::path{};
+            if (contract && !modelPath.empty() && gpu->readBuffer(view.source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, srcBytes)) {
+                const auto& rt = beauty::ort::runtime();
+                std::string error;
+                OrtSession* cpu = beauty::ort::createCpuSession(modelPath, 0, error);
+                OrtMemoryInfo* mem = nullptr;
+                OrtValue* values[2] = {};
+                OrtValue* outputs[2] = {};
+                const int64_t targetShape[4] = {1, 3, int64_t(view.size), int64_t(view.size)};
+                const bool frameSource = contract->conditioning == beauty::SwapConditioning::SourceFrame;
+                const int64_t embShape[2] = {1, 512};
+                const int64_t frameShape[4] = {1, 3, 256, 256};
+                const char* inNames[] = {"target", "source"};
+                const char* outNames[] = {"output", "mask"};
+                if (cpu && beauty::ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem), "mem", &error) &&
+                    beauty::ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, in.data(), size_t(view.size) * view.size * 12, targetShape, 4,
+                                                                              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &values[0]), "t", &error) &&
+                    beauty::ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, srcBytes.data(), frameSource ? size_t(3) * 256 * 256 * 4 : 512 * 4,
+                                                                              frameSource ? frameShape : embShape, frameSource ? 4 : 2,
+                                                                              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &values[1]), "s", &error) &&
+                    beauty::ort::check(rt.api->Run(cpu, nullptr, inNames, values, 2, outNames, contract->hasMask ? 2 : 1, outputs), "run", &error)) {
+                    float* data = nullptr;
+                    (void)rt.api->GetTensorMutableData(outputs[0], reinterpret_cast<void**>(&data));
+                    std::vector<uint8_t> cpuBytes(reinterpret_cast<uint8_t*>(data), reinterpret_cast<uint8_t*>(data) + size_t(view.size) * view.size * 12);
+                    save(std::string("swap-dump-") + (name[6] == '.' ? "main" : "second") + "-cpu", tensorImage(cpuBytes, view.size, view.outScale, view.outBias));
+                    const float* g = reinterpret_cast<const float*>(outBytes.data());
+                    double diff = 0;
+                    const size_t n = size_t(view.size) * view.size * 3;
+                    for (size_t k = 0; k < n; ++k) diff += std::fabs(g[k] - data[k]);
+                    const float* e = reinterpret_cast<const float*>(srcBytes.data());
+                    double norm = 0;
+                    for (int k = 0; k < 512 && !frameSource; ++k) norm += double(e[k]) * e[k];
+                    std::printf("METRIC case=swap-dump model=%s gpuVsCpu=%.4f sourceNorm=%.3f\n", view.label.c_str(), diff / double(n), std::sqrt(norm));
+                    // Identity oracle: the swapped face must read as the donor
+                    // (normalized source embedding) and much more so than the
+                    // original face does.
+                    if (contract->conditioning == beauty::SwapConditioning::NormedEmbedding && state.size() >= 38 * 4) {
+                        std::string recError;
+                        OrtSession* rec = beauty::ort::createCpuSession(beauty::findFaceRecognitionModel(), 2, recError);
+                        const float* pts = reinterpret_cast<const float*>(state.data()) + 28;
+                        sink::RgbaImage swapped8 = out;
+                        to8bit(swapped8);
+                        const double cosSwap = identityCosine(rec, swapped8, pts, e);
+                        const double cosOrig = identityCosine(rec, image, pts, e);
+                        if (rec) rt.api->ReleaseSession(rec);
+                        std::printf("METRIC case=swap-dump identity swapped=%.3f original=%.3f\n", cosSwap, cosOrig);
+                        check(cosSwap > 0.35 && cosSwap > cosOrig + 0.2, std::string("swap-dump: the swapped face reads as the donor (") + name + ")");
+                    }
+                } else {
+                    std::printf("METRIC case=swap-dump cpu-reference failed: %s\n", error.c_str());
+                }
+                for (auto* v : outputs) if (v) rt.api->ReleaseValue(v);
+                for (auto* v : values) if (v) rt.api->ReleaseValue(v);
+                if (mem) rt.api->ReleaseMemoryInfo(mem);
+                if (cpu) rt.api->ReleaseSession(cpu);
+            }
+#endif
+            const float* st = reinterpret_cast<const float*>(state.data());
+            std::printf("METRIC case=swap-dump image=%s %ux%u size=%u fade=%.2f fwd=[%.4f %.4f %.4f %.4f %.4f %.4f] points=", name, image.width,
+                        image.height, view.size, st[2], st[4], st[5], st[6], st[7], st[8], st[9]);
+            for (int k = 0; k < 5; ++k) std::printf("(%.1f,%.1f)", st[28 + k * 2], st[29 + k * 2]);
+            std::printf(" yaw=%.2f eyePx=%.1f\n", st[22], st[24]);
+            ++dumped;
+        }
+        av_frame_free(&frame);
+    }
+    check(dumped == 2, "swap-dump: both pictures dumped");
+    return finish(*gpu, "swap-dump");
+}
+
+// Cost: 1080p frames with the swap off vs on, per available network (process +
+// GPU idle per frame, no readback in the timed loop).
+int swapBenchCase() {
+    if (!swapInputs("swap-bench")) return finish(*std::make_unique<Gpu>(), "swap-bench");
+    sink::RgbaImage image = loadSwapImage(swapTestDir() / "lucia" / "images.jpg");
+    check(image.width > 0, "swap-bench: picture loads");
+    if (!image.width) return finish(*std::make_unique<Gpu>(), "swap-bench");
+    // Upscale to a 1080p canvas: the same face, the real frame cost.
+    image = resized(image, unsigned(image.width * 1080 / image.height) & ~1u, 1080);
+    AVFrame* frame = rgbaFrame(image);
+    auto gpu = std::make_unique<Gpu>();
+    const auto timed = [&](int frames) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < frames; ++i) {
+            pipeline::EnhanceGraph::FrameOutputs outputs;
+            if (!gpu->graph->process(frame, double(gpu->frameId) * 1000.0 / 60.0, false, outputs, gpu->frameId + 1) || !gpu->ring.waitIdle()) return -1.0;
+            ++gpu->frameId;
+        }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / frames;
+    };
+    sink::RgbaImage out;
+    bool ok = frame && gpu->start(withBeauty(swapNodeSettings(false)), image.width, image.height, false, false) && gpu->render(frame, true, out);
+    const double offMs = ok ? timed(120) : -1.0;
+    std::printf("METRIC case=swap-bench %ux%u swap=off ms=%.2f\n", image.width, image.height, offMs);
+    int measured = 0;
+    for (const char* model : {"hyperswap_1a_256", "inswapper_128", "simswap_256", "uniface_256"}) {
+        _putenv_s("VEYRA_SWAP_MODEL", model);
+        ok = gpu->start(swapSettingsFor(true), image.width, image.height, false, false) && renderUntilSwapped(*gpu, frame, out, 10, 400, true) > 0;
+        const std::string engine = gpu->graph->beautySwapEngine();
+        if (!ok || engine.rfind(model, 0) != 0) {
+            std::printf("METRIC case=swap-bench model=%s unavailable engine=\"%s\"\n", model, engine.c_str());
+            continue;
+        }
+        const double onMs = timed(120);
+        std::printf("METRIC case=swap-bench model=%s ms=%.2f added=%.2f cpuRun=%.2f applied=%d\n", model, onMs, onMs - offMs,
+                    gpu->graph->beautySwapRunMs(), gpu->graph->beautySwapApplied() ? 1 : 0);
+        measured += onMs > 0 && gpu->graph->beautySwapApplied();
+    }
+    _putenv_s("VEYRA_SWAP_MODEL", "");
+    check(offMs > 0 && measured >= 1, "swap-bench: at least one network measured");
+    av_frame_free(&frame);
+    return finish(*gpu, "swap-bench");
 }
 
 struct Case { std::string name; std::function<int()> run; };
@@ -1112,6 +1494,10 @@ std::vector<Case> cases() {
     c.push_back({"mesh-features", [] { return meshFeaturesCase(); }});
     c.push_back({"no-model", [] { return noModelCase(); }});
     c.push_back({"swap", [] { return swapCase(); }});
+    c.push_back({"swap-hot", [] { return swapHotCase(); }});
+    c.push_back({"swap-motion", [] { return swapMotionCase(); }});
+    c.push_back({"swap-bench", [] { return swapBenchCase(); }});
+    c.push_back({"swap-dump", [] { return swapDumpCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

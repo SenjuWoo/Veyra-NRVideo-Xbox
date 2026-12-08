@@ -43,6 +43,7 @@ struct FaceSwapEntry {
 struct FaceSwapPack {
     uint32_t size = 256;
     float defaultMatch = 0.45f;             // enrollment-measured identity threshold suggestion
+    std::string model;                      // preferred swap network (v7 "model" line; empty = automatic)
     std::vector<FaceSwapEntry> entries;
     bool hasEmbeddings() const {
         return !entries.empty() && entries.front().hasEmbedding;

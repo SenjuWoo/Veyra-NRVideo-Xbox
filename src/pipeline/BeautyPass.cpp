@@ -56,10 +56,9 @@ bool BeautyPass::initialize(ID3D12Device* device, const engine::BeautySettings& 
 
 void BeautyPass::createViews(ID3D12Device* device, DescriptorStager& stager, ID3D12Resource* input, ID3D12Resource* output,
                              ID3D12Resource* original, ID3D12Resource* faces, ID3D12Resource* shapes,
-                             ID3D12Resource* swapArray, ID3D12Resource* swapTris, ID3D12Resource* swapPoints,
-                             ID3D12Resource* swapLandmarks, ID3D12Resource* swapGanTex)
+                             ID3D12Resource* swapState, ID3D12Resource* swapFace)
 {
-    input_ = input; output_ = output; original_ = original; faces_ = faces; shapes_ = shapes; swapSource_ = swapArray;
+    input_ = input; output_ = output; original_ = original; faces_ = faces; shapes_ = shapes; swapState_ = swapState;
     D3D12_SHADER_RESOURCE_VIEW_DESC texture{};
     texture.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     texture.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -107,32 +106,15 @@ void BeautyPass::createViews(ID3D12Device* device, DescriptorStager& stager, ID3
     tex(blur_, 1, 0, lowB_.Get()); tex(blur_, 1, 1, nullptr); common(blur_, 1); tex(blur_, 1, 4, nullptr); uav(blur_, 1, lowA_.Get());
     // Final pass: the coefficients end in A.
     tex(apply_, 0, 0, input); tex(apply_, 0, 1, original); common(apply_, 0); tex(apply_, 0, 4, lowA_.Get()); uav(apply_, 0, output);
-    // Targeted swap: the enrolled source crops as a texture array at t1, the
-    // node's own output read-modify-write at u0. Null views when no pack.
+    // Targeted swap: the engine's state buffer (raw, t0) and face texture (t7),
+    // the node's own output read-modify-write at u0. Null views without an engine.
     {
-        D3D12_SHADER_RESOURCE_VIEW_DESC array{};
-        array.Format = swapSource_ ? swapSource_->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
-        array.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-        array.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        array.Texture2DArray.MipLevels = swapSource_ ? swapSource_->GetDesc().MipLevels : 1;
-        array.Texture2DArray.ArraySize = swapSource_ ? swapSource_->GetDesc().DepthOrArraySize : 1;
-        stager.stageSrv(swapSource_, &array, swap_.pass.heap.Get(), 1);
+        D3D12_SHADER_RESOURCE_VIEW_DESC state = raw;
+        state.Buffer.NumElements = swapState_ ? UINT(swapState_->GetDesc().Width / 4) : 1;
+        stager.stageSrv(swapState_, &state, swap_.pass.heap.Get(), 0);
     }
-    common(swap_, 0); tex(swap_, 0, 4, nullptr); uav(swap_, 0, output);
-    // Delaunay topology (t4) and enrolled points (t0, unused by this stage) for the triangle warp.
-    const auto stageStructured = [&](ID3D12Resource* resource, UINT stride, UINT index) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC buffer{};
-        buffer.Format = DXGI_FORMAT_UNKNOWN;
-        buffer.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        buffer.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        buffer.Buffer.NumElements = resource ? UINT(resource->GetDesc().Width / stride) : 1;
-        buffer.Buffer.StructureByteStride = stride;
-        stager.stageSrv(resource, &buffer, swap_.pass.heap.Get(), index);
-    };
-    stageStructured(swapTris, 16, 4);
-    stageStructured(swapPoints, 8, 0);
-    stageStructured(swapLandmarks, 8, 6);
-    tex(swap_, 0, 7, swapGanTex);
+    tex(swap_, 0, 1, nullptr); common(swap_, 0); tex(swap_, 0, 4, nullptr); tex(swap_, 0, 6, nullptr);
+    tex(swap_, 0, 7, swapFace); uav(swap_, 0, output);
 }
 
 float BeautyPass::sigmaPixels() const
@@ -151,7 +133,7 @@ void BeautyPass::constants(uint32_t* c, bool hdrWorking, bool originalValid) con
     if (s.scope == engine::BeautyScope::AllSkin) flags |= kAllSkin;
     if (s.enabled && s.showMask) flags |= kShowMask;
     if (originalValid && original_) flags |= kOriginal;
-    if (s.swapActive() && swapSource_) flags |= kSwap;
+    if (s.swapActive() && swapState_ && swapOn_) flags |= kSwap;
     if (s.swapActive() && s.onlyTarget && swapSlot_ >= 0) flags |= kOnlyTarget;
     c[0] = width_; c[1] = height_; c[2] = sourceWidth_; c[3] = sourceHeight_;
     c[4] = lowWidth_; c[5] = lowHeight_; c[6] = scale_; c[7] = flags;
@@ -170,16 +152,12 @@ void BeautyPass::constants(uint32_t* c, bool hdrWorking, bool originalValid) con
     c[24] = bitsOf(s.lumaMin); c[25] = bitsOf(s.lumaMax); c[26] = bitsOf(s.softness); c[27] = 0;
     c[28] = 8; c[29] = c[30] = c[31] = 0;
     // Targeted swap block (shaders/BeautySwap.hlsl); other stages ignore it.
-    c[32] = uint32_t(swapEntry_); c[33] = uint32_t(swapSlot_);
-    c[34] = bitsOf(s.swapStrength); c[35] = bitsOf(swapFade_);
-    c[36] = bitsOf(swapAffine_[0]); c[37] = bitsOf(swapAffine_[1]);
-    c[38] = bitsOf(swapAffine_[2]); c[39] = bitsOf(swapAffine_[3]);
-    c[40] = bitsOf(swapAffine_[4]); c[41] = bitsOf(swapAffine_[5]);
-    c[42] = swapGan_ ? 1u : 0u; c[43] = 0;
-    c[44] = bitsOf(swapGain_[0]); c[45] = bitsOf(swapGain_[1]); c[46] = bitsOf(swapGain_[2]); c[47] = bitsOf(0.0f);
-    c[48] = bitsOf(swapEllipse_[0]); c[49] = bitsOf(swapEllipse_[1]);
-    c[50] = bitsOf(swapEllipse_[2]); c[51] = bitsOf(swapEllipse_[3]);
-    c[52] = swapPointBase_; c[53] = swapTriBase_; c[54] = swapTriCount_; c[55] = 0;
+    // The transform, slot and fade come from the engine's GPU state; the slot
+    // here only scopes the restore/smoothing masks ("only the target").
+    c[32] = 0; c[33] = uint32_t(swapSlot_);
+    c[34] = bitsOf(s.swapStrength); c[35] = bitsOf(1.0f);
+    for (int i = 36; i < 56; ++i) c[i] = 0;
+    c[47] = bitsOf(0.0f);   // bSwapExpand: contour growth of the blend region
 }
 
 bool BeautyPass::dispatch(ID3D12GraphicsCommandList* list, StateTracker& tracker, bool hdrWorking, bool originalValid)
@@ -193,16 +171,12 @@ bool BeautyPass::dispatch(ID3D12GraphicsCommandList* list, StateTracker& tracker
     const bool restore = settings_.restoreActive() && originalValid && original_;
     const bool smooth = settings_.smoothActive();
     const bool mask = settings_.enabled && settings_.showMask;
-    const bool swap = settings_.swapActive() && swapSource_ && swapSlot_ >= 0;
+    const bool swap = settings_.swapActive() && swapState_ && swapOn_;
     if (swap) {
         static bool swapLogged = false;
         if (!swapLogged) {
             swapLogged = true;
-            log::info("beauty-swap", "pass dispatch: slot=" + std::to_string(swapSlot_) +
-                " entry=" + std::to_string(swapEntry_) + " fade=" + std::to_string(swapFade_) +
-                " tris=" + std::to_string(swapTriCount_) + " triBase=" + std::to_string(swapTriBase_) +
-                " ptBase=" + std::to_string(swapPointBase_) +
-                " affine0=" + std::to_string(swapAffine_[0]) + " affine4=" + std::to_string(swapAffine_[4]));
+            log::info("beauty-swap", "pass dispatch: first swapped frame (slot " + std::to_string(swapSlot_) + ")");
         }
     }
     if (!restore && !smooth && !mask && !swap) {
@@ -251,7 +225,6 @@ bool BeautyPass::dispatch(ID3D12GraphicsCommandList* list, StateTracker& tracker
     if (swap) {
         // The swap reads and writes the output in place, then hands it back as
         // the shader resource the next pass expects.
-        tracker.queueTransition(list, swapSource_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         tracker.queueTransition(list, output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         tracker.flushBarriers(list);
         bind(swap_, 0);

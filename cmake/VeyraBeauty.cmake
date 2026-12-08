@@ -14,9 +14,11 @@ target_sources(veyra_pipeline PRIVATE
   src/beauty/FaceMeshGpu.cpp
   src/beauty/FaceTracker.cpp
   src/beauty/FaceSwapPack.cpp
+  src/beauty/FaceSwapModels.cpp
   src/beauty/FaceSwapGate.cpp
   src/beauty/FaceSwapScorer.cpp
-  src/beauty/FaceSwapper.cpp
+  src/beauty/FaceSwapEngine.cpp
+  src/beauty/OrtRuntime.cpp
   src/pipeline/BeautyPass.cpp)
 foreach(kernel Prep Stem Pointwise Depthwise Pool UpAdd Decode)
   string(TOLOWER "${kernel}" lower)
@@ -29,8 +31,9 @@ foreach(kernel Crop Conv Depthwise Pointwise Decode)
   veyra_add_compute_shader(veyra_shader_beauty_mesh_${lower} BeautyMesh${kernel})
   add_dependencies(veyra_pipeline veyra_shader_beauty_mesh_${lower})
 endforeach()
-# Face tracking and the node passes (region, statistics, blur, apply, swap).
-foreach(stage Track Roi Stats Blur Apply Swap)
+# Face tracking, the node passes (region, statistics, blur, apply, swap) and the
+# swap engine (align, pack, statistics, post).
+foreach(stage Track Roi Stats Blur Apply Swap SwapAlign SwapPack SwapStats SwapPost)
   string(TOLOWER "${stage}" lower)
   veyra_add_compute_shader(veyra_shader_beauty_${lower} Beauty${stage})
   add_dependencies(veyra_pipeline veyra_shader_beauty_${lower})
@@ -49,6 +52,10 @@ target_compile_features(veyra_beauty_gpu_tests PRIVATE cxx_std_20)
 target_compile_options(veyra_beauty_gpu_tests PRIVATE /utf-8)
 target_compile_definitions(veyra_beauty_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(veyra_beauty_gpu_tests PRIVATE veyra_engine)
+# The swap diagnostics compare the GPU-bound network run against a CPU run.
+if(EXISTS "${VEYRA_ORT_DML_ROOT}/ort/build/native/include/dml_provider_factory.h" AND EXISTS "${VEYRA_ORT_DML_ROOT}/dml/include/DirectML.h")
+  target_include_directories(veyra_beauty_gpu_tests PRIVATE "${VEYRA_ORT_DML_ROOT}/ort/build/native/include" "${VEYRA_ORT_DML_ROOT}/dml/include")
+endif()
 
 # Targeted face swap: pack loading, the identity gate, pose picking, the crop
 # affine and the v35 settings round-trip (pure CPU, no GPU needed).

@@ -1,0 +1,133 @@
+// Face-swap engine, step 1 (one thread): finds the locked face in this frame's
+// tracker output, fits the five-point similarity to the model's alignment
+// template from the live face mesh, and writes the transform, pose and fade
+// into the state buffer. Same frame as the landmarks - no CPU readback lag, so
+// the swap follows head turns and camera moves exactly.
+//
+// Five points (insightface order, image-left first): the eye centres (centre of
+// each 16-point eye ring's box), the nose tip (mesh point 1) and the mouth
+// corners (61, 291) - the same definition FaceSwapGate.cpp faceSwapLiveFive uses.
+#include "BeautyFaces.hlsli"
+#include "BeautySwapCommon.hlsli"
+
+cbuffer Params : register(b0) {
+    uint aLockedId; uint aSrcWidth; uint aSrcHeight; uint aReset;
+    float aMaxPose; float aMinConfidence; float aMinEyePx; float aRamp;
+    float2 aTpl0; float2 aTpl1; float2 aTpl2; float2 aTpl3; float2 aTpl4;   // template, uv units
+    float aJump; float aPad0;
+};
+
+StructuredBuffer<BeautyFace> Faces : register(t0);
+StructuredBuffer<float2> Landmarks : register(t1);   // 8 slots x 468, source fractions
+StructuredBuffer<float2> Shapes : register(t2);      // 8 slots x kShapeEntries
+RWByteAddressBuffer State : register(u0);
+
+static const uint kRightRing[16] = {33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246};   // image-left eye
+static const uint kLeftRing[16] = {263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466}; // image-right eye
+
+float2 RingCentre(uint base, bool imageLeft, float2 size) {
+    float2 lo = 1e30, hi = -1e30;
+    [unroll] for (uint i = 0; i < 16; ++i) {
+        const float2 p = Landmarks[base + (imageLeft ? kRightRing[i] : kLeftRing[i])] * size;
+        lo = min(lo, p); hi = max(hi, p);
+    }
+    return (lo + hi) * 0.5;
+}
+
+void Invalidate() {
+    State.Store(kSwapValid * 4, 0u);
+    // The temporal fade decays so a re-found face ramps in again.
+    SwapStoreF(State, kSwapFade, 0.0);
+    State.Store(kSwapFrames * 4, 0u);
+}
+
+[numthreads(1, 1, 1)]
+void main() {
+    const uint count = min(Faces[0].meta.x, kBeautyMaxFaces);   // compacted list
+    int slot = -1;
+    for (uint i = 0; i < count; ++i) {
+        if (aLockedId != 0 && Faces[1 + i].meta.x == aLockedId && Faces[1 + i].shape.w > 0.0) { slot = int(i); break; }
+    }
+    if (slot < 0) { Invalidate(); return; }
+    const BeautyFace f = Faces[1 + uint(slot)];
+    const uint shapeBase = uint(slot) * kShapeEntries;
+    if (f.shape.w <= 0.0 || f.shape.z < aMinConfidence || Shapes[shapeBase].x < 0.5) { Invalidate(); return; }
+
+    const float2 size = float2(aSrcWidth, aSrcHeight);
+    const uint lm = uint(slot) * 468u;
+    float2 src[5];
+    src[0] = RingCentre(lm, true, size);
+    src[1] = RingCentre(lm, false, size);
+    src[2] = Landmarks[lm + 1u] * size;
+    src[3] = Landmarks[lm + 61u] * size;
+    src[4] = Landmarks[lm + 291u] * size;
+    float2 dst[5] = {aTpl0, aTpl1, aTpl2, aTpl3, aTpl4};
+    [unroll] for (uint k = 0; k < 5; ++k) if (any(!isfinite(src[k]))) { Invalidate(); return; }
+
+    // Least-squares similarity src -> dst (Umeyama without reflection).
+    float2 ms = 0, md = 0;
+    [unroll] for (uint a = 0; a < 5; ++a) { ms += src[a]; md += dst[a]; }
+    ms /= 5.0; md /= 5.0;
+    float sa = 0, sb = 0, sn = 0;
+    [unroll] for (uint b = 0; b < 5; ++b) {
+        const float2 s = src[b] - ms, d = dst[b] - md;
+        sa += s.x * d.x + s.y * d.y;
+        sb += s.x * d.y - s.y * d.x;
+        sn += dot(s, s);
+    }
+    if (sn < 1e-6) { Invalidate(); return; }
+    const float c = sa / sn, s = sb / sn;               // dst = [c -s; s c] src + t
+    const float2 t = md - float2(c * ms.x - s * ms.y, s * ms.x + c * ms.y);
+    const float k2 = c * c + s * s;
+    if (k2 < 1e-12) { Invalidate(); return; }
+    // In source fractions: src = frac * size.
+    float fwd[6] = {c * size.x, -s * size.y, s * size.x, c * size.y, t.x, t.y};
+    const float i00 = c / (k2 * size.x), i01 = s / (k2 * size.x), i10 = -s / (k2 * size.y), i11 = c / (k2 * size.y);
+    float inv[6] = {i00, i01, i10, i11, -(i00 * t.x + i01 * t.y), -(i10 * t.x + i11 * t.y)};
+
+    // Pose from the five points: nose offset from the eye midpoint, along and
+    // across the eye line, in eye distances (0 / ~0.6 for a frontal face).
+    const float2 eyeVec = src[1] - src[0];
+    const float eyePx = length(eyeVec);
+    const float2 ex = eyeVec / max(eyePx, 1e-4), ey = float2(-ex.y, ex.x);
+    const float2 nose = src[2] - (src[0] + src[1]) * 0.5;
+    const float yaw = dot(nose, ex) / max(eyePx, 1e-4);
+    const float pitch = dot(nose, ey) / max(eyePx, 1e-4);
+
+    // Fade: full up to aMaxPose of yaw, out over the next 0.25; small faces
+    // (eye distance below aMinEyePx) fade out; tracker presence scales it.
+    const float poseFade = 1.0 - smoothstep(aMaxPose, aMaxPose + 0.25, abs(yaw));
+    const float sizeFade = smoothstep(aMinEyePx * 0.6, aMinEyePx, eyePx);
+    const float target = saturate(poseFade * sizeFade * saturate(f.shape.w));
+
+    // Reset on a new lock, a lost frame or a jump of the crop (cut / seek).
+    const bool wasValid = State.Load(kSwapValid * 4) != 0u;
+    const uint lastId = State.Load(kSwapLockedId * 4);
+    bool reset = aReset != 0u || !wasValid || lastId != aLockedId;
+    if (!reset) {
+        float prev[6];
+        [unroll] for (uint p = 0; p < 6; ++p) prev[p] = SwapLoadF(State, kSwapFwd + p);
+        const float2 centre = SwapApply(inv, float2(0.5, 0.5));
+        const float2 moved = SwapApply(prev, centre) - 0.5;
+        const float scalePrev = length(float2(prev[0], prev[2])), scaleNow = length(float2(fwd[0], fwd[2]));
+        const float ratio = scaleNow / max(scalePrev, 1e-9);
+        reset = length(moved) > aJump || ratio > 1.0 + aJump * 2.0 || ratio < 1.0 / (1.0 + aJump * 2.0);
+        [unroll] for (uint q = 0; q < 6; ++q) SwapStoreF(State, kSwapPrevFwd + q, prev[q]);
+    }
+    const float lastFade = reset ? 0.0 : SwapLoadF(State, kSwapFade);
+    const float fade = lerp(lastFade, target, aRamp);
+    const uint frames = reset ? 0u : State.Load(kSwapFrames * 4) + 1u;
+
+    State.Store(kSwapValid * 4, 1u);
+    State.Store(kSwapSlot * 4, uint(slot));
+    SwapStoreF(State, kSwapFade, fade);
+    State.Store(kSwapReset * 4, reset ? 1u : 0u);
+    [unroll] for (uint w = 0; w < 6; ++w) { SwapStoreF(State, kSwapFwd + w, fwd[w]); SwapStoreF(State, kSwapInv + w, inv[w]); }
+    SwapStoreF(State, kSwapYaw, yaw);
+    SwapStoreF(State, kSwapPitch, pitch);
+    SwapStoreF(State, kSwapEyePx, eyePx);
+    State.Store(kSwapLockedId * 4, aLockedId);
+    State.Store(kSwapFrames * 4, frames);
+    SwapStoreF(State, kSwapTargetFade, target);
+    [unroll] for (uint e = 0; e < 5; ++e) { SwapStoreF(State, kSwapPoints + e * 2, src[e].x); SwapStoreF(State, kSwapPoints + e * 2 + 1, src[e].y); }
+}
