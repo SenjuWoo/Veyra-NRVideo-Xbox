@@ -1409,7 +1409,8 @@ private:
     float swapLockedFade_ = 0.0f;
     float swapLockedIdentity_ = -1.0f;
     float swapBestIdentity_ = -1.0f;  // best known identity cosine this eval (for status/diagnostics when unlocked)
-    std::map<uint32_t, float> swapIdentityCache_;
+    struct SwapIdentityScore { float score = -1.0f; double ptsMs = 0.0; };
+    std::map<uint32_t, SwapIdentityScore> swapIdentityCache_;
     std::map<uint32_t, std::array<float, 3>> swapLiveMeanCache_;
     struct SwapLiveStats { std::array<float, 3> mean{}; std::array<float, 3> stddev{}; };
     std::map<uint32_t, SwapLiveStats> swapLiveStatsCache_;   // sRGB crop stats for GAN colour matching

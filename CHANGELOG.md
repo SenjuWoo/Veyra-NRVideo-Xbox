@@ -1,5 +1,10 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.2.18
+
+- Picking a pack at the factory-default identity threshold (0.45) now adopts the pack's enrollment-calibrated default (e.g. 0.23) instead of silently never locking: live cutscene scores land ~0.37, below the generic default. Manually set thresholds are preserved.
+- Identity scores expire after 4 s of media time and are rescored, so turning to a better pose/lighting can raise a marginal score instead of being stuck with the first measurement.
+
 ## 2.2.17
 
 - Critical live fix: face-recognition and GAN swapper models were not found in installed (managed-layout) builds — locators searched applicationRoot()/runtime_local/models, which is app/runtime_local/models in that layout (nonexistent), so identity scoring and both GANs silently fell back (largest-face warp, 0% similarity). Locators now also search userDataDirectory()/models and the package-root runtime_local. Build-tree tests masked it by walking up to the repo root.

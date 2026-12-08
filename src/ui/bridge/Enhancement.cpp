@@ -1,5 +1,6 @@
 // QML bridge: Enhancement responsibilities.
 #include "../QmlPlayerBridge_p.h"
+#include "veyra/beauty/FaceSwapPack.h"
 #include "veyra/sink/AudioGain.h"
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -1093,11 +1094,19 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     auto next = c.beautyDetection;
     next.setSwapPackName(name.toStdString());
     if (!next.validate().empty()) return false;
+    float packDefault = -1.0f;
+    if (!name.isEmpty()) {
+        beauty::FaceSwapPack probe;
+        std::string error;
+        if (beauty::loadFaceSwapPack(runtime::userDataDirectory() / "face-swap" / name.toStdString(), probe, error))
+            packDefault = probe.defaultMatch;
+    }
     if (next == c.beautyDetection) {
         bool needsSwap = false;
         if (!name.isEmpty())
             for (uint32_t i = 0; i < c.nodeCount; ++i)
-                if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled && !c.nodes[i].beauty.swap) needsSwap = true;
+                if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled &&
+                    (!c.nodes[i].beauty.swap || (packDefault > 0.0f && c.nodes[i].beauty.swapMatch == 0.45f))) needsSwap = true;
         if (!needsSwap) return true;
     }
     const auto before = c; const bool wasValid = chainValid();
@@ -1106,10 +1115,17 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     // for enabled beauty layers (previously the layer toggle alone left every
     // function off and the swap silently never ran). Clearing the pack ("无")
     // leaves toggles untouched.
-    if (!name.isEmpty())
+    if (!name.isEmpty()) {
         for (uint32_t i = 0; i < c.nodeCount; ++i)
-            if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled)
+            if (c.nodes[i].type == engine::EffectType::Beauty && c.nodes[i].enabled) {
                 c.nodes[i].beauty.swap = true;
+                // First pick at the factory-default threshold: adopt the pack's
+                // enrollment-calibrated default instead of the generic 0.45
+                // (live cutscene scores typically land well below 0.45).
+                if (packDefault > 0.0f && c.nodes[i].beauty.swapMatch == 0.45f)
+                    c.nodes[i].beauty.swapMatch = std::clamp(packDefault, 0.05f, 0.95f);
+            }
+    }
     if (!impl_->revalidate(true)) {
         const auto error = impl_->validation.message; c = before; impl_->revalidate(); emit notice(uiText(error), true); return false;
     }

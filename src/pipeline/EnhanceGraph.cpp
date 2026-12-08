@@ -1052,7 +1052,7 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
                 for (const auto& entry : swapPack_.entries)
                     if (entry.hasEmbedding) best = std::max(best, beauty::faceSwapCosine(embedding, entry.embedding));
                 if (best >= 0.0f) {
-                    swapIdentityCache_[roi.trackId] = best;
+                    swapIdentityCache_[roi.trackId] = {best, ptsMs};
                     log::info("beauty-swap", "identity scored: track=" + std::to_string(roi.trackId) +
                         " cosine=" + std::to_string(best));
                 }
@@ -1074,8 +1074,12 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
             const auto pose = swapPoseFromShapes(faceTracker_->shapesSnapshot(), i);
             track.yaw = pose.first; track.pitch = pose.second;
             if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end()) {
-                track.identityKnown = true;
-                track.identity = it->second;
+                // Scores expire after 4 s of media time so a better pose gets
+                // rescored (the locked track keeps its last score regardless).
+                if (ptsMs - it->second.ptsMs < 4000.0 || s.id == swapLockedId_) {
+                    track.identityKnown = true;
+                    track.identity = it->second.score;
+                }
             }
             tracks.push_back(track);
         }
