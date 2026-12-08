@@ -275,6 +275,10 @@ struct EnhanceGraphDesc {
     // nrReusePreview; export, image and diagnostic graphs leave it false and
     // infer every frame whatever nrReuse says. Off creates no reuse pass.
     bool nrReusePreview=false;
+    // Set by the realtime preview builder only (with nrReusePreview): work that
+    // may trail the frame (the face-swap network on its own queue) runs
+    // asynchronously; export, image and diagnostic graphs stay same-frame.
+    bool realtimePreview=false;
     engine::NrReuseMode nrReuse=engine::NrReuseMode::Off;
     // Colour grade (plan v4). When color.enabled is false the stage does not
     // exist: no tables are allocated, no constants are packed and the ingest
@@ -1038,6 +1042,7 @@ public:
     std::string beautySwapEngine() const { return swapEngine_.describe(); }
     double beautySwapRunMs() const { return swapEngine_.lastRunMs(); }
     beauty::FaceSwapEngine::DebugView beautySwapDebug() const { return swapEngine_.debugView(); }
+    const beauty::FaceSwapEngine& beautySwapRuntime() const { return swapEngine_; }
     bool beautyDetectorReady() const { return faceTracker_&&faceTracker_->ready(); }
     uint32_t beautyFaceCount() const { return faceTracker_?faceTracker_->faceCount():0; }
     uint64_t beautyDetections() const { return faceTracker_?faceTracker_->detections():0; }

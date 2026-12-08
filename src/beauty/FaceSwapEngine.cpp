@@ -338,17 +338,19 @@ struct FaceSwapEngine::Instance {
     ComPtr<IDMLDevice> dmlDevice;
     OrtSession* session = nullptr;
     OrtMemoryInfo* memory = nullptr;
-    OrtIoBinding* binding = nullptr;
+    OrtIoBinding* binding[2] = {};   // one per output buffer
     struct Tensor { ComPtr<ID3D12Resource> buffer; void* allocation = nullptr; OrtValue* value = nullptr; };
-    Tensor input, source, output, mask;
+    Tensor input, source, output[2], mask[2];
 #else
     struct Tensor { ComPtr<ID3D12Resource> buffer; };
-    Tensor input, source, output, mask;
+    Tensor input, source, output[2], mask[2];
 #endif
+    ComPtr<ID3D12Resource> crop;     // this frame's target crop (statistics; copied to input when a run starts)
     ComPtr<ID3D12Resource> upload;
     uint64_t sourceBytes = 0, fallbackBytes = 0;
     bool uploadPending = true;
-    pipeline::ComputePass pack, statsTarget, statsSwapped, post;
+    uint64_t lastDone = 0;           // network fence value of its last run (retire safety)
+    pipeline::ComputePass pack, statsTarget, statsSwapped, post;   // statsSwapped / post: one set per output
     std::array<float, 10> tpl{};
     std::array<float, 4> ellipse{};
 
@@ -356,8 +358,8 @@ struct FaceSwapEngine::Instance {
 #if VEYRA_BEAUTY_HAS_ORT
         const auto& r = ort::runtime();
         if (!r.api) return;
-        if (binding) r.api->ReleaseIoBinding(binding);
-        for (auto* t : {&input, &source, &output, &mask}) {
+        for (auto* b : binding) if (b) r.api->ReleaseIoBinding(b);
+        for (auto* t : {&input, &source, &output[0], &output[1], &mask[0], &mask[1]}) {
             if (t->value) r.api->ReleaseValue(t->value);
             if (t->allocation && r.dml) r.dml->FreeGPUAllocation(t->allocation);
         }
@@ -372,6 +374,12 @@ FaceSwapEngine::~FaceSwapEngine() { shutdown(); }
 
 void FaceSwapEngine::shutdown() {
     if (worker_.joinable()) worker_.join();
+    // The network queue may still run the last launch on this engine's buffers.
+    if (doneFence_ && doneFence_->GetCompletedValue() < doneValue_) {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event && SUCCEEDED(doneFence_->SetEventOnCompletion(doneValue_, event))) WaitForSingleObject(event, 5000);
+        if (event) CloseHandle(event);
+    }
     workerDone_ = false;
     {
         std::lock_guard lock(preparedMutex_);
@@ -384,6 +392,14 @@ void FaceSwapEngine::shutdown() {
     align_ = {}; pack_ = {}; stats_ = {}; post_ = {};
     packSources_.clear();
     configKey_.clear();
+    for (auto& l : netLists_) l.Reset();
+    for (auto& a : netAllocators_) a.Reset();
+    netQueries_.Reset(); netQueryReadback_.Reset();
+    launchFence_.Reset(); doneFence_.Reset(); delayFence_.Reset();
+    netQueue_.Reset();
+    inflight_ = launchPending_ = faceReady_ = false;
+    timedDone_ = 0;
+    latestOutput_ = -1;
     device_ = nullptr; queue_ = nullptr;
 }
 
@@ -398,6 +414,41 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     edge_ = envFloat("VEYRA_SWAP_EDGE", 0.12f, 0.01f, 0.5f);
     useMask_ = envFloat("VEYRA_SWAP_MASK", 0.0f, 0.0f, 1.0f) > 0.5f;
     selfCheck_ = envFloat("VEYRA_SWAP_SELFCHECK", 1.0f, 0.0f, 1.0f) > 0.5f;
+    maxDuty_ = envFloat("VEYRA_SWAP_DUTY", 0.6f, 0.05f, 1.0f);
+    testDelayMs_ = uint32_t(envFloat("VEYRA_SWAP_TEST_DELAY_MS", 0.0f, 0.0f, 2000.0f));
+    forceAsync_ = faceSwapEnv("VEYRA_SWAP_ASYNC") == "1";
+    forceSync_ = faceSwapEnv("VEYRA_SWAP_SYNC") == "1";
+    // The network's own compute queue (normal priority): its work overlaps the
+    // graph's instead of sitting in the frame's queue order. Without it the
+    // network records on the graph queue (same-frame, as offline).
+    {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        D3D12_QUERY_HEAP_DESC hd{};
+        hd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        hd.Count = 2;
+        bool ok = SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&netQueue_))) &&
+                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&launchFence_))) &&
+                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&doneFence_))) &&
+                  SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&delayFence_)));
+        if (ok) {
+            netQueue_->SetName(L"Veyra face swap network");
+            // GPU time of each run (two timestamps, read back after its fence).
+            netQueryReadback_ = makeBuffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            bool timed = netQueryReadback_ && SUCCEEDED(device->CreateQueryHeap(&hd, IID_PPV_ARGS(&netQueries_))) &&
+                         SUCCEEDED(netQueue_->GetTimestampFrequency(&netFrequency_));
+            for (int i = 0; timed && i < 2; ++i)
+                timed = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&netAllocators_[i]))) &&
+                        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, netAllocators_[i].Get(), nullptr,
+                                                            IID_PPV_ARGS(&netLists_[i]))) &&
+                        SUCCEEDED(netLists_[i]->Close());
+            if (!timed) { netQueries_.Reset(); for (auto& l : netLists_) l.Reset(); }
+        } else {
+            netQueue_.Reset();
+            log::warn("beauty-swap", "no separate network queue; the swap network runs in the frame (same-frame mode)");
+        }
+    }
     face_ = pipeline::makeTexture(device, kFaceSize, kFaceSize, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
     state_ = makeBuffer(device, kStateBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true);
     faceState_ = stateState_ = D3D12_RESOURCE_STATE_COMMON;
@@ -448,7 +499,7 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
             crops.push_back({e.sourceRgba, e.sourceLandmarks, e.yaw, e.hasSourceFfhq ? e.sourceFfhqRgba : std::vector<uint8_t>{}});
     const uint32_t packSize = pack.size;
     ID3D12Device* device = device_;
-    ID3D12CommandQueue* queue = queue_;
+    ID3D12CommandQueue* queue = netQueue_ ? netQueue_.Get() : queue_;
     worker_ = std::thread([this, fullKey, crops = std::move(crops), packSize, preferredModel, device, queue]() mutable {
         auto prepared = std::make_unique<Prepared>();
         prepared->key = fullKey;
@@ -772,7 +823,8 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
 
 bool FaceSwapEngine::poll() {
     ++frame_;
-    std::erase_if(retired_, [&](const auto& r) { return frame_ - r.first > 16; });
+    const uint64_t done = doneFence_ ? doneFence_->GetCompletedValue() : ~0ull;
+    std::erase_if(retired_, [&](const auto& r) { return frame_ - r.first > 16 && done >= r.second->lastDone; });
     std::unique_ptr<Prepared> prepared;
     {
         std::lock_guard lock(preparedMutex_);
@@ -805,15 +857,19 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     inst->ellipse = statsEllipse(inst->contract.alignment);
     const uint64_t planeBytes = uint64_t(inst->size) * inst->size * 4;
     inst->input.buffer = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
-    inst->output.buffer = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
-    inst->mask.buffer = makeBuffer(device, inst->model && inst->contract.hasMask ? planeBytes : 256, D3D12_HEAP_TYPE_DEFAULT,
-                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+    inst->crop = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+    for (int o = 0; o < 2; ++o) {
+        inst->output[o].buffer = makeBuffer(device, planeBytes * 3, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        inst->mask[o].buffer = makeBuffer(device, inst->model && inst->contract.hasMask ? planeBytes : 256, D3D12_HEAP_TYPE_DEFAULT,
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+    }
     inst->sourceBytes = inst->model ? prepared->source.size() * 4 : 0;
     inst->fallbackBytes = inst->model ? 0 : prepared->fallback.size() * 4;
     if (inst->sourceBytes)
         inst->source.buffer = makeBuffer(device, inst->sourceBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
     inst->upload = makeBuffer(device, inst->sourceBytes + inst->fallbackBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
-    if (!inst->input.buffer || !inst->output.buffer || !inst->mask.buffer || !inst->upload || (inst->sourceBytes && !inst->source.buffer)) {
+    if (!inst->input.buffer || !inst->crop || !inst->output[0].buffer || !inst->output[1].buffer || !inst->mask[0].buffer ||
+        !inst->mask[1].buffer || !inst->upload || (inst->sourceBytes && !inst->source.buffer)) {
         error_ = "swap tensor allocation failed";
         log::error("beauty-swap", error_);
         return false;
@@ -842,14 +898,18 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
         const int64_t image[4] = {1, 3, s, s}, maskShape[4] = {1, 1, s, s}, emb[2] = {1, 512}, frame[4] = {1, 3, 256, 256};
         const bool sourceFrame = inst->contract.conditioning == SwapConditioning::SourceFrame;
         bool ok = ort::check(rt.api->CreateMemoryInfo("DML", OrtDeviceAllocator, 0, OrtMemTypeDefault, &inst->memory), "memory info", &error) &&
-                  tensor(inst->input, image, 4, planeBytes * 3) && tensor(inst->output, image, 4, planeBytes * 3) &&
-                  tensor(inst->source, sourceFrame ? frame : emb, sourceFrame ? 4 : 2, inst->sourceBytes) &&
-                  (!inst->contract.hasMask || tensor(inst->mask, maskShape, 4, planeBytes)) &&
-                  ort::check(rt.api->CreateIoBinding(inst->session, &inst->binding), "IoBinding", &error) &&
-                  ort::check(rt.api->BindInput(inst->binding, "target", inst->input.value), "bind target", &error) &&
-                  ort::check(rt.api->BindInput(inst->binding, "source", inst->source.value), "bind source", &error) &&
-                  ort::check(rt.api->BindOutput(inst->binding, "output", inst->output.value), "bind output", &error) &&
-                  (!inst->contract.hasMask || ort::check(rt.api->BindOutput(inst->binding, "mask", inst->mask.value), "bind mask", &error));
+                  tensor(inst->input, image, 4, planeBytes * 3) &&
+                  tensor(inst->source, sourceFrame ? frame : emb, sourceFrame ? 4 : 2, inst->sourceBytes);
+        // One binding per output buffer: a run writes the buffer the post pass
+        // is not reading.
+        for (int o = 0; ok && o < 2; ++o)
+            ok = tensor(inst->output[o], image, 4, planeBytes * 3) &&
+                 (!inst->contract.hasMask || tensor(inst->mask[o], maskShape, 4, planeBytes)) &&
+                 ort::check(rt.api->CreateIoBinding(inst->session, &inst->binding[o]), "IoBinding", &error) &&
+                 ort::check(rt.api->BindInput(inst->binding[o], "target", inst->input.value), "bind target", &error) &&
+                 ort::check(rt.api->BindInput(inst->binding[o], "source", inst->source.value), "bind source", &error) &&
+                 ort::check(rt.api->BindOutput(inst->binding[o], "output", inst->output[o].value), "bind output", &error) &&
+                 (!inst->contract.hasMask || ort::check(rt.api->BindOutput(inst->binding[o], "mask", inst->mask[o].value), "bind mask", &error));
         if (!ok) {
             error_ = "swap model binding failed: " + error;
             log::error("beauty-swap", error_);
@@ -860,12 +920,12 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     // Descriptor heaps of this instance (the previous instance's stay alive
     // with it until frames that used them are done).
     if (!clonePass(device, pack_, sets_ * 3, inst->pack) || !clonePass(device, stats_, 3, inst->statsTarget) ||
-        !clonePass(device, stats_, 3, inst->statsSwapped) || !clonePass(device, post_, 5, inst->post)) {
+        !clonePass(device, stats_, 6, inst->statsSwapped) || !clonePass(device, post_, 10, inst->post)) {
         error_ = "swap descriptor heaps failed";
         return false;
     }
     for (uint32_t set = 0; set < sets_; ++set) {
-        rawUav(device, inst->input.buffer.Get(), cpuAt(inst->pack, set * 3 + 1));
+        rawUav(device, inst->crop.Get(), cpuAt(inst->pack, set * 3 + 1));
         rawUav(device, state_.Get(), cpuAt(inst->pack, set * 3 + 2));
     }
     std::fill(packSources_.begin(), packSources_.end(), nullptr);
@@ -874,17 +934,26 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     nullTex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     nullTex.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     nullTex.Texture2D.MipLevels = 1;
-    for (auto* pass : {&inst->statsTarget, &inst->statsSwapped, &inst->post}) stager_.stageSrv(nullptr, &nullTex, pass->heap.Get(), 0);
-    rawUav(device, inst->input.buffer.Get(), cpuAt(inst->statsTarget, 1));
+    stager_.stageSrv(nullptr, &nullTex, inst->statsTarget.heap.Get(), 0);
+    rawUav(device, inst->crop.Get(), cpuAt(inst->statsTarget, 1));
     rawUav(device, state_.Get(), cpuAt(inst->statsTarget, 2));
-    rawUav(device, inst->output.buffer.Get(), cpuAt(inst->statsSwapped, 1));
-    rawUav(device, state_.Get(), cpuAt(inst->statsSwapped, 2));
-    rawUav(device, inst->output.buffer.Get(), cpuAt(inst->post, 1));
-    rawUav(device, inst->mask.buffer.Get(), cpuAt(inst->post, 2));
-    pipeline::makeUav(device, face_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(inst->post, 3));
-    rawUav(device, state_.Get(), cpuAt(inst->post, 4));
+    for (UINT o = 0; o < 2; ++o) {
+        stager_.stageSrv(nullptr, &nullTex, inst->statsSwapped.heap.Get(), o * 3);
+        rawUav(device, inst->output[o].buffer.Get(), cpuAt(inst->statsSwapped, o * 3 + 1));
+        rawUav(device, state_.Get(), cpuAt(inst->statsSwapped, o * 3 + 2));
+        stager_.stageSrv(nullptr, &nullTex, inst->post.heap.Get(), o * 5);
+        rawUav(device, inst->output[o].buffer.Get(), cpuAt(inst->post, o * 5 + 1));
+        rawUav(device, inst->mask[o].buffer.Get(), cpuAt(inst->post, o * 5 + 2));
+        pipeline::makeUav(device, face_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(inst->post, o * 5 + 3));
+        rawUav(device, state_.Get(), cpuAt(inst->post, o * 5 + 4));
+    }
     retire(std::move(current_));
     current_ = std::move(inst);
+    // The previous instance's outputs are not this model's: nothing usable
+    // until a run of this instance finishes (the static face is ready at once).
+    inflight_ = launchPending_ = false;
+    latestOutput_ = current_->model ? -1 : 0;
+    faceReady_ = false;
     error_.clear();
     log::info("beauty-swap", std::format("swap engine ready: {} ({}{}) {}", current_->label, current_->model ? "network" : "static source face",
                                          current_->model ? std::format(" {}x{}", current_->size, current_->size) : "", prepared->notes));
@@ -916,11 +985,61 @@ void FaceSwapEngine::uavBarrier(ID3D12GraphicsCommandList* list, std::initialize
     if (n) list->ResourceBarrier(n, b);
 }
 
+bool FaceSwapEngine::pollNetwork() {
+    readTimestamps();
+    if (!inflight_ || !doneFence_ || doneFence_->GetCompletedValue() < inflightDone_) return false;
+    inflight_ = false;
+    latestOutput_ = int(inflightOutput_);
+    latestGen_ = inflightGen_;
+    ++netRuns_;
+    // Formal cross-queue order for the graph's reads of this output (already
+    // complete: a no-op wait on the GPU).
+    queue_->Wait(doneFence_.Get(), inflightDone_);
+    return true;
+}
+
+void FaceSwapEngine::readTimestamps() {
+    // The timed run's resolve is complete once the done fence passed it (both
+    // modes; never waits).
+    if (!timedDone_ || !doneFence_ || doneFence_->GetCompletedValue() < timedDone_) return;
+    timedDone_ = 0;
+    if (netQueries_ && netQueryReadback_) {
+        uint64_t* t = nullptr;
+        D3D12_RANGE range{0, 16}, none{0, 0};
+        if (SUCCEEDED(netQueryReadback_->Map(0, &range, reinterpret_cast<void**>(&t))) && t) {
+            if (t[1] > t[0] && netFrequency_) {
+                netGpuMs_ = double(t[1] - t[0]) * 1000.0 / double(netFrequency_);
+                netGpuEma_ = netGpuEma_ <= 0.0 ? netGpuMs_ : netGpuEma_ * 0.8 + netGpuMs_ * 0.2;
+            }
+            netQueryReadback_->Unmap(0, &none);
+        }
+    }
+}
+
+void FaceSwapEngine::launchTimestamps(bool begin) {
+    if (!netQueries_) return;
+    auto& allocator = netAllocators_[begin ? 0 : 1];
+    auto& list = netLists_[begin ? 0 : 1];
+    // Only one run is in flight, and a launch waits for the last one to finish.
+    if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return;
+    list->EndQuery(netQueries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, begin ? 0 : 1);
+    if (!begin) list->ResolveQueryData(netQueries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, netQueryReadback_.Get(), 0);
+    if (FAILED(list->Close())) return;
+    ID3D12CommandList* lists[] = {list.Get()};
+    netQueue_->ExecuteCommandLists(1, lists);
+}
+
 bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, const Frame& frame) {
     ranThisFrame_ = false;
     preRecorded_ = false;
+    launchPending_ = false;
     auto* inst = current_.get();
     if (!inst || !list || !frame.source || !frame.lockedId) return false;
+    pollNetwork();
+    // A new lock (or a seek / cut) starts a new generation: outputs of the
+    // previous target are never pasted on this one.
+    if (frame.reset || frame.lockedId != lastLockedId_) ++gen_;
+    lastLockedId_ = frame.lockedId;
     const uint32_t set = frame.slot % sets_;
     if (packSources_[set] != frame.source) {
         // This set's previous frame is fenced by the ring before the slot is reused.
@@ -936,14 +1055,14 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
     transition(list, state_.Get(), stateState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (inst->uploadPending) {
         // One-time copy of the source conditioning (or the static face).
-        ID3D12Resource* dst = inst->model ? inst->source.buffer.Get() : inst->output.buffer.Get();
+        ID3D12Resource* dst = inst->model ? inst->source.buffer.Get() : inst->output[0].buffer.Get();
         D3D12_RESOURCE_STATES s = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         transition(list, dst, s, D3D12_RESOURCE_STATE_COPY_DEST);
         list->CopyBufferRegion(dst, 0, inst->upload.Get(), 0, inst->model ? inst->sourceBytes : inst->fallbackBytes);
         transition(list, dst, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         inst->uploadPending = false;
     }
-    // Align (every frame: the paste follows the face even when the network skips).
+    // Align (every frame: the paste follows the face whatever the network does).
     {
         uint32_t c[20]{};
         c[0] = frame.lockedId; c[1] = frame.width; c[2] = frame.height; c[3] = frame.reset ? 1u : 0u;
@@ -955,29 +1074,23 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
         uavBarrier(list, {state_.Get()});
     }
     preRecorded_ = true;
-    if (frame.reset) frameCounterSinceRun_ = 0;
-    const bool due = frame.reset || (frameCounterSinceRun_++ % runEvery_) == 0;
-    if (!due) return false;
+    lastHdr_ = frame.hdr;
+    // Pack this frame's target crop (network normalisation; the static face
+    // only needs it for the light statistics).
     const float mean[3] = {inst->contract.mean[0], inst->contract.mean[1], inst->contract.mean[2]};
     const float stddev[3] = {inst->contract.stddev[0], inst->contract.stddev[1], inst->contract.stddev[2]};
-    if (inst->model) {
+    {
         uint32_t c[12]{};
         c[0] = inst->size; c[1] = frame.width; c[2] = frame.height; c[3] = frame.hdr ? 1u : 0u;
-        c[4] = bits(frame.workingToWhite); c[5] = bits(mean[0]); c[6] = bits(mean[1]); c[7] = bits(mean[2]);
-        c[8] = bits(stddev[0]); c[9] = bits(stddev[1]); c[10] = bits(stddev[2]);
+        c[4] = bits(frame.workingToWhite);
+        c[5] = bits(inst->model ? mean[0] : 0.0f); c[6] = bits(inst->model ? mean[1] : 0.0f); c[7] = bits(inst->model ? mean[2] : 0.0f);
+        c[8] = bits(inst->model ? stddev[0] : 1.0f); c[9] = bits(inst->model ? stddev[1] : 1.0f); c[10] = bits(inst->model ? stddev[2] : 1.0f);
         inst->pack.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->pack, set * 3), gpuAt(inst->pack, set * 3 + 1));
         list->Dispatch((inst->size + 7) / 8, (inst->size + 7) / 8, 1);
-        uavBarrier(list, {inst->input.buffer.Get(), state_.Get()});
-    } else {
-        // The static face: the target crop for statistics still comes from the frame.
-        uint32_t c[12]{};
-        c[0] = inst->size; c[1] = frame.width; c[2] = frame.height; c[3] = frame.hdr ? 1u : 0u;
-        c[4] = bits(frame.workingToWhite); c[8] = bits(1.0f); c[9] = bits(1.0f); c[10] = bits(1.0f);
-        inst->pack.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->pack, set * 3), gpuAt(inst->pack, set * 3 + 1));
-        list->Dispatch((inst->size + 7) / 8, (inst->size + 7) / 8, 1);
-        uavBarrier(list, {inst->input.buffer.Get(), state_.Get()});
+        uavBarrier(list, {inst->crop.Get(), state_.Get()});
     }
-    // Target statistics from the packed tensor (value = tensor * std + mean).
+    // Target statistics from the crop (value = tensor * std + mean), every frame:
+    // the relight follows the scene's light at the frame rate.
     {
         uint32_t c[16]{};
         c[0] = inst->size; c[2] = 64; c[3] = frame.hdr ? 1u : 0u;
@@ -995,23 +1108,108 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
         uavBarrier(list, {state_.Get()});
     }
     ranThisFrame_ = true;
-    lastHdr_ = frame.hdr;
-    return inst->model;
+    if (!inst->model) return false;
+    // Start a run? Offline: every frame (same-frame result). Realtime: when
+    // none is in flight, every runEvery_ frames, and within the duty cap
+    // (measured GPU time / maxDuty between starts, so a slow network leaves
+    // the frame its GPU share).
+    const bool async = netQueue_ && !forceSync_ && (frame.async || forceAsync_);
+    launchAsync_ = async;
+    if (frame.reset) frameCounterSinceRun_ = 0;
+    ++frameCounterSinceRun_;
+    if (async) {
+        if (inflight_) return false;
+        const bool fresh = latestOutput_ < 0 || latestGen_ != gen_;
+        if (!fresh) {
+            if (frameCounterSinceRun_ < runEvery_) return false;
+            const double sinceMs = std::chrono::duration<double, std::milli>(Clock::now() - lastLaunch_).count();
+            if (netGpuEma_ > 0.0 && sinceMs < netGpuEma_ / maxDuty_) return false;
+        }
+        launchOutput_ = latestOutput_ == 0 ? 1u : 0u;
+    } else {
+        if (inflight_) {
+            // Switched from realtime: take the run in flight (GPU-side wait).
+            queue_->Wait(doneFence_.Get(), inflightDone_);
+            inflight_ = false;
+            latestOutput_ = int(inflightOutput_);
+            latestGen_ = inflightGen_;
+        }
+        launchOutput_ = 0;
+    }
+    // The network reads its own input buffer: the crop goes there only when a
+    // run starts (a run in flight keeps reading a stable input).
+    D3D12_RESOURCE_STATES inState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, cropState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    transition(list, inst->input.buffer.Get(), inState, D3D12_RESOURCE_STATE_COPY_DEST);
+    transition(list, inst->crop.Get(), cropState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(inst->input.buffer.Get(), 0, inst->crop.Get(), 0, uint64_t(inst->size) * inst->size * 12);
+    transition(list, inst->input.buffer.Get(), inState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(list, inst->crop.Get(), cropState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    frameCounterSinceRun_ = 0;
+    launchPending_ = true;
+    return true;
 }
 
 bool FaceSwapEngine::run() {
 #if VEYRA_BEAUTY_HAS_ORT
     auto* inst = current_.get();
-    if (!inst || !inst->model || !ranThisFrame_) return false;
+    if (!inst || !inst->model || !launchPending_) return false;
+    launchPending_ = false;
     const auto started = Clock::now();
     std::string error;
-    if (!ort::check(ort::runtime().api->RunWithBinding(inst->session, nullptr, inst->binding), "RunWithBinding", &error)) {
+    OrtIoBinding* binding = inst->binding[launchOutput_];
+    if (!netQueue_) {
+        // Same-frame on the graph queue (no network queue on this device).
+        if (!ort::check(ort::runtime().api->RunWithBinding(inst->session, nullptr, binding), "RunWithBinding", &error)) {
+            static int failures = 0;
+            if (failures++ < 3) log::error("beauty-swap", "swap network run failed: " + error);
+            return false;
+        }
+        latestOutput_ = int(launchOutput_);
+        latestGen_ = gen_;
+        ++netRuns_;
+        lastRunMs_ = msSince(started);
+        return true;
+    }
+    // Graph work so far (the crop -> input copy) before the network starts.
+    queue_->Signal(launchFence_.Get(), ++launchValue_);
+    netQueue_->Wait(launchFence_.Get(), launchValue_);
+    // Timestamps only when the previous run (and its lists) finished.
+    const bool timed = netQueries_ && doneFence_->GetCompletedValue() >= doneValue_;
+    if (timed) launchTimestamps(true);
+    if (!ort::check(ort::runtime().api->RunWithBinding(inst->session, nullptr, binding), "RunWithBinding", &error)) {
         static int failures = 0;
         if (failures++ < 3) log::error("beauty-swap", "swap network run failed: " + error);
-        ranThisFrame_ = false;
+        netQueue_->Signal(doneFence_.Get(), ++doneValue_);   // keep the fence sequence whole
         return false;
     }
+    if (timed) launchTimestamps(false);
+    if (testDelayMs_) {
+        // Test hook: a network this much slower (the frame must not notice).
+        const uint64_t v = ++delayValue_;
+        netQueue_->Wait(delayFence_.Get(), v);
+        std::thread([fence = delayFence_, v, ms = testDelayMs_] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            fence->Signal(v);
+        }).detach();
+    }
+    netQueue_->Signal(doneFence_.Get(), ++doneValue_);
+    inst->lastDone = doneValue_;
+    if (timed) timedDone_ = doneValue_;
+    lastLaunch_ = Clock::now();
     lastRunMs_ = msSince(started);
+    if (launchAsync_) {
+        inflight_ = true;
+        inflightOutput_ = launchOutput_;
+        inflightDone_ = doneValue_;
+        inflightGen_ = gen_;
+    } else {
+        // Offline: the graph queue waits (GPU-side) for this frame's output.
+        queue_->Wait(doneFence_.Get(), doneValue_);
+        inflight_ = false;
+        latestOutput_ = int(launchOutput_);
+        latestGen_ = gen_;
+        ++netRuns_;
+    }
     return true;
 #else
     return false;
@@ -1021,28 +1219,30 @@ bool FaceSwapEngine::run() {
 bool FaceSwapEngine::recordPost(ID3D12GraphicsCommandList* list) {
     auto* inst = current_.get();
     if (!list) return false;
-    if (inst && ranThisFrame_) {
+    faceReady_ = false;
+    const bool usable = inst && ranThisFrame_ && latestOutput_ >= 0 && (!inst->model || latestGen_ == gen_);
+    if (usable) {
+        const UINT o = UINT(latestOutput_);
         const float scale[3] = {inst->contract.denormalizeOutput ? inst->contract.stddev[0] : 1.0f,
                                 inst->contract.denormalizeOutput ? inst->contract.stddev[1] : 1.0f,
                                 inst->contract.denormalizeOutput ? inst->contract.stddev[2] : 1.0f};
         const float bias[3] = {inst->contract.denormalizeOutput ? inst->contract.mean[0] : 0.0f,
                                inst->contract.denormalizeOutput ? inst->contract.mean[1] : 0.0f,
                                inst->contract.denormalizeOutput ? inst->contract.mean[2] : 0.0f};
-        // ONNX Runtime wrote the output on this queue; make it visible.
-        uavBarrier(list, {inst->output.buffer.Get(), inst->mask.buffer.Get(), state_.Get()});
+        uavBarrier(list, {inst->output[o].buffer.Get(), inst->mask[o].buffer.Get(), state_.Get()});
         {
-            // The static face holds sRGB [0, 1] without the HDR knee.
+            // Light of the output being pasted (the static face: sRGB [0, 1] without the knee).
             uint32_t c[16]{};
             c[0] = inst->size; c[2] = 64 + 648; c[3] = inst->model && lastHdr_ ? 1u : 0u;
             c[4] = bits(scale[0]); c[5] = bits(scale[1]); c[6] = bits(scale[2]);
             c[7] = bits(bias[0]); c[8] = bits(bias[1]); c[9] = bits(bias[2]);
             c[10] = bits(inst->ellipse[0]); c[11] = bits(inst->ellipse[1]); c[12] = bits(inst->ellipse[2]); c[13] = bits(inst->ellipse[3]);
             c[1] = 0;
-            inst->statsSwapped.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->statsSwapped, 0), gpuAt(inst->statsSwapped, 1));
+            inst->statsSwapped.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->statsSwapped, o * 3), gpuAt(inst->statsSwapped, o * 3 + 1));
             list->Dispatch(8, 8, 1);
             uavBarrier(list, {state_.Get()});
             c[1] = 1;
-            inst->statsSwapped.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->statsSwapped, 0), gpuAt(inst->statsSwapped, 1));
+            inst->statsSwapped.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->statsSwapped, o * 3), gpuAt(inst->statsSwapped, o * 3 + 1));
             list->Dispatch(1, 1, 1);
             uavBarrier(list, {state_.Get()});
         }
@@ -1054,12 +1254,14 @@ bool FaceSwapEngine::recordPost(ID3D12GraphicsCommandList* list) {
             c[4] = bits(scale[0]); c[5] = bits(scale[1]); c[6] = bits(scale[2]);
             c[7] = bits(bias[0]); c[8] = bits(bias[1]); c[9] = bits(bias[2]);
             c[10] = bits(relight_); c[11] = bits(ema_); c[12] = bits(edge_); c[13] = 0;
-            inst->post.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->post, 0), gpuAt(inst->post, 1));
+            inst->post.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->post, o * 5), gpuAt(inst->post, o * 5 + 1));
             list->Dispatch(kFaceSize / 8, kFaceSize / 8, 1);
         }
+        faceReady_ = true;
         if (!loggedFirst_) {
             loggedFirst_ = true;
-            log::info("beauty-swap", std::format("first swap frame: {} cpu-run {:.2f} ms", inst->label, lastRunMs_));
+            log::info("beauty-swap", std::format("first swap frame: {} ({}, cpu-run {:.2f} ms)", inst->label,
+                                                 !inst->model ? "static" : launchAsync_ ? "network queue, asynchronous" : netQueue_ ? "network queue, same frame" : "graph queue", lastRunMs_));
         }
     }
     transition(list, face_.Get(), faceState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1074,7 +1276,7 @@ FaceSwapEngine::DebugView FaceSwapEngine::debugView() const {
     const auto* inst = current_.get();
     if (!inst) return v;
     v.input = inst->input.buffer.Get();
-    v.output = inst->output.buffer.Get();
+    v.output = inst->output[std::max(latestOutput_, 0)].buffer.Get();
     v.source = inst->model ? inst->source.buffer.Get() : nullptr;
     v.label = inst->model ? inst->label : std::string();
     v.size = inst->size;

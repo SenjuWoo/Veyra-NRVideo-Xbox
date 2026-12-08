@@ -1543,7 +1543,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     desc.vfgFastFallback=desc.vfgAsyncSubmission&&vfgWantsFastFallback(selected.snapshot(),isImage,avoidVfgMedium,adaAdapter);
                     // NR inference reuse belongs to the realtime preview only:
                     // export, the image path and the paused frame infer every frame.
-                    desc.nrReusePreview=!isImage;
+                    desc.nrReusePreview=!isImage;desc.realtimePreview=!isImage;
                     desc.videoHdr=selected.settings.videoHdr;
                     desc.hdrOutput=selected.settings.useHdrPreview(desc.hdrInput,displayHdrActive());
                     // Auto is optional and preview-only; fixed/export policies
@@ -4543,7 +4543,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         settings=next.snapshot();
                         desc.hdrOutput=settings.useHdrPreview(desc.hdrInput,displayHdrActive());
                         desc.compatibilityPreflight=capturePreflight;
-                        desc.nrReusePreview=true;
+                        desc.nrReusePreview=true;desc.realtimePreview=true;
                         desc.deferRdna3Init=false;  // this preparation is already off the presentation thread
                         desc.vfgAsyncSubmission=settings.frameGenerationBackend==FrameGenerationBackend::Vfg&&
                             GetEnvironmentVariableW(L"VEYRA_TEST_VFG_SYNC_SUBMIT",nullptr,0)==0;

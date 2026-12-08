@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <initializer_list>
 #include <cstdint>
 #include <memory>
@@ -18,21 +19,30 @@
 
 namespace veyra::beauty {
 
-// Real-time targeted face swap, GPU-resident and same-frame.
+// Real-time targeted face swap, GPU-resident.
 //
-// Per frame (while a target is locked), on the graph's own queue:
+// Per frame (while a target is locked), on the graph queue:
 //   align  (BeautySwapAlign)  locked face -> 5-point similarity to the model
 //                             template from the live mesh, pose, fade
-//   pack   (BeautySwapPack)   aligned crop from the working texture -> input tensor
+//   pack   (BeautySwapPack)   aligned crop from the working texture -> crop tensor
 //   stats  (BeautySwapStats)  target crop lighting (mean, deviation, 8x8 luma)
-//   -- the graph submits, ONNX Runtime runs the network (DirectML, IoBinding
-//      on GPU buffers, recorded on the same queue), the graph resumes --
-//   stats                     swapped crop lighting
-//   post   (BeautySwapPost)   relight to the target, edge mask, temporal
-//                             average -> the face texture (template space)
+//   stats                     lighting of the newest finished network output
+//   post   (BeautySwapPost)   relight that output to this frame's target light,
+//                             edge mask, temporal average -> the face texture
+//                             (template space)
 // and the beauty node's swap stage (BeautySwap.hlsl) blends the face texture
-// through this frame's transform. No pixel readback, no CPU wait, no extra
-// thread at run time: the only CPU work is recording.
+// through this frame's transform. Geometry and light follow every frame.
+//
+// The network (ONNX Runtime DirectML, IoBinding on GPU buffers) runs on its
+// own compute queue, fenced against the graph queue and never waited on by
+// the CPU:
+//   realtime (Frame::async)  a run starts when none is in flight (and the duty
+//                            cap allows); its output (ping-pong buffers) is
+//                            used from the frame its fence is seen complete.
+//                            A slow network lowers the face update rate, not
+//                            the frame rate.
+//   offline / stills         the graph queue waits (GPU-side) for this frame's
+//                            run before the post pass: same-frame result.
 //
 // The model loads on a worker thread (session creation takes seconds); the
 // source identity (ArcFace embedding averaged over the pack's source crops,
@@ -77,23 +87,32 @@ public:
         float maxPose = 0.6f;               // yaw (eye distances) where the fade starts
         float minConfidence = 0.5f;
         uint32_t slot = 0;                  // ring slot (descriptor set)
+        bool async = false;                 // realtime preview: never wait for the network
     };
-    // Records align (+ pack and target statistics when the network runs this
-    // frame). Returns true when a network Run must follow (submit, run(), then
-    // recordPost on the next list); false when recordPost can follow directly.
+    // Records align, pack and the target statistics (+ the crop -> network
+    // input copy when a run starts this frame). Returns true when run() must
+    // follow after the graph submits this list (then recordPost on the next
+    // list); false when recordPost can follow on the same list.
     bool recordPre(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, const Frame& frame);
-    // ONNX Runtime Run on the graph queue (between the two command lists).
+    // Starts the network on the network queue after the graph's submitted
+    // work (offline: and makes the graph queue wait for it).
     bool run();
-    // Records the swapped statistics and the post pass (or only the state
-    // transition when nothing ran) and leaves both outputs as non-pixel SRVs.
+    // Records the output statistics and the post pass from the newest usable
+    // network output and leaves the face texture and state as non-pixel SRVs.
     bool recordPost(ID3D12GraphicsCommandList* list);
     // recordPre aligned this frame (the state buffer describes this frame's face).
     bool alignedThisFrame() const { return preRecorded_; }
+    // The face texture holds a swap of the current target (an output of this
+    // lock exists): the paste may blend.
+    bool faceReady() const { return faceReady_; }
 
     // Diagnostics.
     std::string describe() const;
     const std::string& error() const { return error_; }
     double lastRunMs() const { return lastRunMs_; }
+    double networkGpuMs() const { return netGpuMs_; }      // last measured network GPU time
+    uint64_t networkRuns() const { return netRuns_; }       // finished runs since the engine was created
+    bool asyncQueue() const { return netQueue_ != nullptr; }
     // Test hook: the network tensors (UAV state between frames) and how to
     // decode them (sRGB = value * scale + bias), plus the state buffer.
     struct DebugView {
@@ -117,8 +136,39 @@ private:
                     D3D12_RESOURCE_STATES to);
     void uavBarrier(ID3D12GraphicsCommandList* list, std::initializer_list<ID3D12Resource*> resources);
 
+    bool pollNetwork();
+    void readTimestamps();
+    void launchTimestamps(bool begin);
+
     ID3D12Device* device_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
+    // The network queue (compute) and its fences: graph -> network (input
+    // ready) and network -> graph (output finished).
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> netQueue_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> launchFence_, doneFence_, delayFence_;
+    uint64_t launchValue_ = 0, doneValue_ = 0, delayValue_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> netQueries_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> netQueryReadback_;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> netAllocators_[2];
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> netLists_[2];
+    uint64_t netFrequency_ = 0;
+    // In-flight / finished network outputs (ping-pong) and lock generations.
+    bool inflight_ = false;
+    uint32_t inflightOutput_ = 0;
+    uint64_t inflightDone_ = 0, inflightGen_ = 0;
+    int latestOutput_ = -1;          // -1: none usable
+    uint64_t latestGen_ = 0, gen_ = 1;
+    uint32_t launchOutput_ = 0;      // output the pending run() writes
+    bool launchPending_ = false, launchAsync_ = true;
+    bool faceReady_ = false;
+    uint32_t lastLockedId_ = 0;
+    std::chrono::steady_clock::time_point lastLaunch_{};
+    double netGpuMs_ = 0.0, netGpuEma_ = 0.0;
+    uint64_t timedDone_ = 0;               // done value of the run whose timestamps are pending
+    uint64_t netRuns_ = 0;
+    float maxDuty_ = 0.6f;
+    uint32_t testDelayMs_ = 0;
+    bool forceAsync_ = false, forceSync_ = false;
     uint32_t sets_ = 1;
     Microsoft::WRL::ComPtr<ID3D12Resource> face_, state_;
     D3D12_RESOURCE_STATES faceState_ = D3D12_RESOURCE_STATE_COMMON, stateState_ = D3D12_RESOURCE_STATE_COMMON;

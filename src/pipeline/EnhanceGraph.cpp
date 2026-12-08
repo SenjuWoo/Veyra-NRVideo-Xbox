@@ -5233,9 +5233,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 if (!ensureSwapPack()) faceTracker_->setSwapReadback(false);
                 else {
                     updateSwapGate(list, faces, srcW_, srcH_, ptsMs);
-                    // Swap engine, same frame: align/pack on this list, the
-                    // network between two submits on the graph queue (no CPU
-                    // wait, the RIFE / Video Effects split), post on the next list.
+                    // Swap engine: align/pack/light on this list; the network
+                    // starts on its own queue after this list is submitted
+                    // (realtime: used from the frame it finishes; offline and
+                    // stills: the graph queue waits for it GPU-side), post on
+                    // the next list. No CPU wait either way.
                     if (swapEngineCreated_ && swapEngine_.poll() && swapLockedId_) {
                         const auto* settings = swapSettings();
                         beauty::FaceSwapEngine::Frame sf;
@@ -5244,6 +5246,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                         sf.lockedId = swapLockedId_; sf.reset = reset || swapLockedId_ != swapEngineLockedId_;
                         sf.maxPose = settings ? settings->swapMaxPose : 0.6f;
                         sf.minConfidence = beautyMinConfidence(); sf.slot = slot;
+                        sf.async = desc_.realtimePreview && !desc_.stillImage;
                         swapEngineLockedId_ = swapLockedId_;
                         if (swapEngine_.recordPre(list, tracker_, sf)) {
                             if (!submitGraph(slot)) return false;
@@ -5251,8 +5254,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                             list = ring_->acquireNext(slot, st);
                             if (!list) return false;
                         }
-                        swapEngineOn_ = swapEngine_.alignedThisFrame();
                         swapEngine_.recordPost(list);
+                        swapEngineOn_ = swapEngine_.alignedThisFrame() && swapEngine_.faceReady();
                     }
                 }
             }

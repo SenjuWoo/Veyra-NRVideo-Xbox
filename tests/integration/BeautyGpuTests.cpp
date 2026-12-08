@@ -79,11 +79,12 @@ struct Picture { sink::RgbaImage image; std::vector<Face> faces; };
 
 bool loadPicture(const std::string& stem, Picture& p) {
     fs::path file;
-    for (const auto& f : fs::directory_iterator(gRefs / "originals"))
+    std::error_code ec;   // a missing reference folder fails the check, not the process
+    for (const auto& f : fs::directory_iterator(gRefs / "originals", ec))
         if (f.path().stem().string() == stem) file = f.path();
     if (file.empty() || !sink::loadImage(file.wstring(), p.image)) return false;
     // OpenCV's faces at the balanced detector size (512 on the long side), scaled to the picture.
-    for (const auto& f : fs::directory_iterator(gRefs)) {
+    for (const auto& f : fs::directory_iterator(gRefs, ec)) {
         const auto name = f.path().filename().string();
         if (!f.is_directory() || name.rfind(stem + "-", 0) != 0) continue;
         uint32_t w = 0, h = 0, pw = 0, ph = 0;
@@ -1248,6 +1249,8 @@ int swapMotionCase() {
     av_frame_free(&first);
     check(ok, "swap-motion: locked on the first frame");
     int checkpoints = 0, tracked = 0, relit = 0;
+    std::vector<double> frameMs;
+    const uint64_t runsBefore = gpu->graph ? gpu->graph->beautySwapRuntime().networkRuns() : 0;
     for (int i = 0; ok && i < 240; ++i) {
         const double t = i / 240.0;
         const double scale = 1.0 + 0.22 * std::sin(t * 6.2832 * 1.5);
@@ -1257,7 +1260,9 @@ int swapMotionCase() {
         const double warm = std::cos(t * 6.2832);                       // warm -> cool -> warm
         const sink::RgbaImage image = moved(base, scale, angle, dx, dy, exposure, warm);
         AVFrame* frame = rgbaFrame(image);
+        const auto t0 = std::chrono::steady_clock::now();
         ok = frame && gpu->render(frame, false, out);
+        frameMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         if (ok && i % 30 == 29) {
             ++checkpoints;
             ok = plainGpu->render(frame, true, plain);
@@ -1277,6 +1282,28 @@ int swapMotionCase() {
         av_frame_free(&frame);
     }
     std::printf("METRIC case=swap-motion checkpoints=%d tracked=%d relit=%d\n", checkpoints, tracked, relit);
+    // Frame cost (render + readback, wall clock) and finished network runs:
+    // with VEYRA_SWAP_TEST_DELAY_MS the network takes that long, so a realtime
+    // engine keeps the frame time and runs the network less often, while a
+    // same-frame engine pays the delay every frame.
+    if (!frameMs.empty() && gpu->graph) {
+        std::vector<double> sorted = frameMs;
+        std::sort(sorted.begin(), sorted.end());
+        const auto pct = [&](double q) { return sorted[std::min(sorted.size() - 1, size_t(q * double(sorted.size() - 1) + 0.5))]; };
+        const auto& eng = gpu->graph->beautySwapRuntime();
+        const uint64_t runs = eng.networkRuns() - runsBefore;
+        std::printf("METRIC case=swap-motion frameMs p50=%.2f p99=%.2f max=%.2f networkRuns=%llu networkGpuMs=%.2f asyncQueue=%d\n",
+                    pct(0.5), pct(0.99), sorted.back(), static_cast<unsigned long long>(runs), eng.networkGpuMs(), eng.asyncQueue() ? 1 : 0);
+        char delayText[32] = {};
+        const DWORD delayLen = GetEnvironmentVariableA("VEYRA_SWAP_TEST_DELAY_MS", delayText, sizeof(delayText));
+        char asyncText[8] = {};
+        const bool asyncOn = GetEnvironmentVariableA("VEYRA_SWAP_ASYNC", asyncText, sizeof(asyncText)) > 0 && asyncText[0] == '1';
+        const double delay = delayLen > 0 && delayLen < sizeof(delayText) ? std::atof(delayText) : 0.0;
+        if (delay > 0.0 && asyncOn) {
+            check(pct(0.5) < delay * 0.5, "swap-motion: a slow network does not hold the frame (p50 under half the delay)");
+            check(runs > 0 && runs < frameMs.size(), "swap-motion: the slow network ran fewer times than frames");
+        }
+    }
     check(ok && checkpoints == 8, "swap-motion: 240 frames rendered");
     check(tracked >= 7, "swap-motion: the swap follows the moving face (7 of 8 checkpoints)");
     check(relit >= 7, "swap-motion: the swapped face follows the scene light (7 of 8 checkpoints)");
@@ -1314,14 +1341,18 @@ double identityCosine(OrtSession* rec, const sink::RgbaImage& img, const float* 
     OrtValue* inValue = nullptr;
     OrtValue* outValue = nullptr;
     const int64_t shape[4] = {1, 3, 112, 112};
-    const char* inNames[] = {"input.1"};
-    const char* outNames[] = {"683"};
+    std::string shapeError;
+    const auto ins = beauty::ort::sessionShapes(rec, true, shapeError);
+    const auto outs = beauty::ort::sessionShapes(rec, false, shapeError);
+    if (ins.empty() || outs.empty()) return -2.0;
+    const char* inNames[] = {ins[0].name.c_str()};
+    const char* outNames[] = {outs[0].name.c_str()};
     double cosine = -2.0;
-    if (beauty::ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem)) &&
-        beauty::ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, in.data(), in.size() * 4, shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inValue)) &&
-        beauty::ort::check(rt.api->Run(rec, nullptr, inNames, &inValue, 1, outNames, 1, &outValue))) {
+    if (beauty::ort::check(rt.api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem), "rec mem") &&
+        beauty::ort::check(rt.api->CreateTensorWithDataAsOrtValue(mem, in.data(), in.size() * 4, shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inValue), "rec in") &&
+        beauty::ort::check(rt.api->Run(rec, nullptr, inNames, &inValue, 1, outNames, 1, &outValue), "rec run")) {
         float* e = nullptr;
-        if (beauty::ort::check(rt.api->GetTensorMutableData(outValue, reinterpret_cast<void**>(&e))) && e) {
+        if (beauty::ort::check(rt.api->GetTensorMutableData(outValue, reinterpret_cast<void**>(&e)), "rec out") && e) {
             double dot = 0, n = 0;
             for (int k = 0; k < 512; ++k) { dot += double(e[k]) * embedding[k]; n += double(e[k]) * e[k]; }
             cosine = n > 0 ? dot / std::sqrt(n) : -2.0;
