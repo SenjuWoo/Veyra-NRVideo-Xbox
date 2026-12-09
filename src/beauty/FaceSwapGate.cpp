@@ -9,6 +9,7 @@ constexpr float kLockHysteresis = 0.12f;   // identity may dip this far below th
 constexpr int kLockHits = 2;               // consecutive candidate evaluations to lock
 constexpr int kLockMisses = 3;             // consecutive non-candidate evaluations to unlock
 constexpr int kRelockEvals = 90;           // a lost target's spot is inherited this long (~1.5 s at 60 fps)
+constexpr int kSoleRelockEvals = 900;      // the only face in the picture inherits a lost lock this long (~15 s)
 
 // A new track where the lost target was: same place (centre within a face
 // width) and about the same size.
@@ -71,8 +72,26 @@ FaceSwapDecision FaceSwapGate::update(const std::vector<FaceSwapTrack>& tracks, 
         }
     }
     if (lockedSlot_ < 0 && lockedId_ == 0 && lostEvals_ >= 0) {
-        if (lostEvals_++ > kRelockEvals) {
+        // The only face in the picture after the target was lost (turned away,
+        // cut, detector miss) is the target coming back: recognition on game
+        // faces is too unsteady to demand a match when nobody else is there.
+        int sole = -1, eligibleCount = 0;
+        for (int i = 0; i < int(tracks.size()); ++i)
+            if (eligible(tracks[size_t(i)], minConfidence)) { ++eligibleCount; sole = i; }
+        if (lostEvals_ > kSoleRelockEvals) {
             lostEvals_ = -1;
+        } else if (eligibleCount == 1) {
+            const FaceSwapTrack& track = tracks[size_t(sole)];
+            lockedId_ = track.id;
+            lockedSlot_ = sole;
+            misses_ = 0;
+            lostEvals_ = -1;
+            lastLocked_ = track;
+            if (track.identityKnown) lockedIdentity_ = track.identity;
+            candidateId_ = 0;
+            candidateHits_ = 0;
+        } else if (lostEvals_++ > kRelockEvals) {
+            // past the same-place window: only the sole-face rule applies
         } else {
             for (int i = 0; i < int(tracks.size()); ++i) {
                 const FaceSwapTrack& track = tracks[size_t(i)];

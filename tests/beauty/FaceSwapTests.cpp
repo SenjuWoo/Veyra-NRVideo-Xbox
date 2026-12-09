@@ -140,10 +140,28 @@ static void testGate() {
     for (int i = 0; i < 3; ++i) lost.update({}, 0.6f);
     CHECK(!lost.locked());
     auto far = track(9); far.cx = 0.1f;
-    CHECK(lost.update({far}, 0.6f).slot == -1);                         // somewhere else: no
-    CHECK(lost.update({track(8, 0.1f)}, 0.6f).slot == -1);              // same spot but someone else: no
+    auto far2 = track(10); far2.cx = 0.9f;
+    CHECK(lost.update({far, far2}, 0.6f).slot == -1);                   // two faces, neither at the spot: no
+    CHECK(lost.update({far, track(8, 0.1f)}, 0.6f).slot == -1);         // same spot but someone else: no
     const auto inherited = lost.update({far, track(8)}, 0.6f);
     CHECK(inherited.slot == 1 && inherited.id == 8u);
+    // The only face in the picture inherits a lost lock anywhere, for ~15 s,
+    // whatever its (unsteady) recognition score.
+    FaceSwapGate sole;
+    sole.configure(0.5f, true);
+    sole.update({track(7, 0.9f)}, 0.6f);
+    CHECK(sole.update({track(7, 0.9f)}, 0.6f).slot == 0);
+    for (int i = 0; i < 3; ++i) sole.update({}, 0.6f);
+    for (int i = 0; i < 300; ++i) sole.update({}, 0.6f);
+    auto alone = track(11, 0.05f); alone.cx = 0.2f;
+    const auto back = sole.update({alone}, 0.6f);
+    CHECK(back.slot == 0 && back.id == 11u && sole.locked());
+    FaceSwapGate stale;
+    stale.configure(0.5f, true);
+    stale.update({track(7, 0.9f)}, 0.6f);
+    stale.update({track(7, 0.9f)}, 0.6f);
+    for (int i = 0; i < 1000; ++i) stale.update({}, 0.6f);
+    CHECK(stale.update({alone}, 0.6f).slot == -1);                      // long gone: a new face needs a match
     // A lock dropped for showing someone else is not inherited.
     FaceSwapGate shown;
     shown.configure(0.5f, true);
@@ -152,6 +170,27 @@ static void testGate() {
     for (int i = 0; i < 3; ++i) shown.update({track(7, 0.1f)}, 0.6f);
     CHECK(!shown.locked());
     CHECK(shown.update({track(8)}, 0.6f).slot == -1);
+}
+
+static void testNoHandoffAlone() {
+    // Nobody else in the picture: a run of non-matching results never hands off.
+    const float threshold = 0.5f;
+    const auto pack = [&](const FaceSwapEmbedding& e) { return e[0]; };
+    FaceSwapIdentityTrack t;
+    auto e = FaceSwapEmbedding{}; e[0] = 1.0f;
+    for (int i = 0; i < 6; ++i) faceSwapIdentityStep(t, e, pack, 1.0f, -1.0f, threshold, 1.0f, 1000.0 + i * 250.0, i * 250.0, false, false);
+    bool handed = false;
+    for (int i = 0; i < 12; ++i) {
+        auto other = FaceSwapEmbedding{}; other[1 + (i % 3)] = 1.0f;
+        handed = handed || faceSwapIdentityStep(t, other, pack, 0.0f, -1.0f, threshold, 1.0f, 3000.0 + i * 250.0, 3000.0 + i * 250.0, true, false).handoff;
+    }
+    CHECK(!handed);
+    bool handedWithOthers = false;
+    for (int i = 0; i < 12; ++i) {
+        auto other = FaceSwapEmbedding{}; other[1 + (i % 3)] = 1.0f;
+        handedWithOthers = handedWithOthers || faceSwapIdentityStep(t, other, pack, 0.0f, -1.0f, threshold, 1.0f, 6000.0 + i * 250.0, 6000.0 + i * 250.0, true, true).handoff;
+    }
+    CHECK(handedWithOthers);
 }
 
 static void testGateFallback() {
@@ -594,6 +633,7 @@ void testLayout() {
 int main() {
     testPackLoad();
     testGate();
+    testNoHandoffAlone();
     testGateFallback();
     testPosePick();
     testAffine();

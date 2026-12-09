@@ -869,7 +869,7 @@ void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 5
     auto& entry = swapIdentityCache_[trackId];
     const float before = entry.score;
     const auto step = beauty::faceSwapIdentityStep(entry.evidence, e, referenceScore, pack, learned, threshold, visibility, lockedFor, ptsMs,
-                                                   swapSceneChangeLeft_ > 0);
+                                                   swapSceneChangeLeft_ > 0, swapOtherFaces_);
     if (locked && swapSceneChangeLeft_ > 0) --swapSceneChangeLeft_;
     entry.ptsMs = ptsMs;
     if (locked && !step.handoff) {
@@ -1009,9 +1009,13 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
                 const float ratio = now.hw / prev.hw;
                 if (std::fabs(now.cx - prev.cx) > prev.hw || std::fabs(now.cy - prev.cy) > prev.hh || ratio < 0.7f || ratio > 1.4f)
                     swapSceneChange_ = true;
-            } else if (prev.id != now.id) {
-                swapSceneChange_ = true;   // a new lock: judge its first results normally
             }
+            // A new lock is not a scene change by itself: the tracker restarts
+            // the same face under a new id (turns, blur), and judging its first
+            // results as after a cut unlocked it on a single bad score.
+            swapOtherFaces_ = false;
+            for (const auto& t : tracks)
+                if (t.id != now.id && t.presence >= 0.5f) swapOtherFaces_ = true;
             for (const auto& t : tracks)
                 if (t.id != now.id && std::fabs(t.cx - now.cx) < 1.5f * (t.hw + now.hw) && std::fabs(t.cy - now.cy) < 1.5f * (t.hh + now.hh))
                     swapSceneChange_ = true;
@@ -1020,6 +1024,7 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
             if (swapSceneChange_) { swapSceneChangeLeft_ = 4; swapSceneChange_ = false; }
         } else {
             swapPrevLocked_ = {};
+            swapOtherFaces_ = false;
         }
         if (decision.slot >= 0) {
             swapLockedId_ = decision.id;

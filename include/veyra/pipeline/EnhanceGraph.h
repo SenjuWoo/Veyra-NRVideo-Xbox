@@ -1458,6 +1458,7 @@ private:
     // box jumped or resized like a cut, or another face came close to it.
     beauty::FaceSwapTrack swapPrevLocked_{};
     bool swapSceneChange_ = false;
+    bool swapOtherFaces_ = false;   // another face besides the locked one is in the picture (handoff possible)
     int swapSceneChangeLeft_ = 0;   // identity results that still count as after a scene change
     struct SwapRoiPending {
         ComPtr<ID3D12Resource> readback;

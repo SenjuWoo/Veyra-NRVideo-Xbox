@@ -177,7 +177,7 @@ ColumnLayout {
         }
         PercentRow {
             key: "swapShape"; label: qsTr("头型"); from: 0; to: 2; defaultValue: 1.15; visible: editor.swapOn
-            hint: qsTr("把替换脸的下颌、下巴、脸颊轮廓和五官布局（眼距、鼻宽、嘴的位置）套到角色脸上（需要人脸解析模型）；0 关闭，100% 为实测轮廓，脸型变形太重时调低")
+            hint: qsTr("把替换脸的下颌、下巴和脸颊轮廓套到角色脸上（需要人脸解析模型）；0 关闭，100% 为实测轮廓，脸型变形太重时调低")
         }
         VRow {
             label: qsTr("仅处理目标脸")

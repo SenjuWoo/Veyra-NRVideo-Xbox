@@ -64,7 +64,7 @@ private:
     // instead of waiting for an identity score (a profile may never give one).
     FaceSwapTrack lastLocked_{};
     bool lastContradicted_ = false;
-    int lostEvals_ = -1;     // evaluations since the lock was lost (-1: no lost lock to inherit)
+    int lostEvals_ = -1;     // (sole-face relock uses the same counter, for longer)     // evaluations since the lock was lost (-1: no lost lock to inherit)
 };
 
 // Nearest enrolled entry to a pose, and its distance (0 = exact pose match).

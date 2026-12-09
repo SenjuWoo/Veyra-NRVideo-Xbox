@@ -81,7 +81,10 @@ struct FaceSwapIdentityStep {
 FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const FaceSwapEmbedding& normalized,
                                           const std::function<float(const FaceSwapEmbedding&)>& referenceScore, float packScore,
                                           float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs,
-                                          bool sceneChange = true);
+                                          bool sceneChange = true, bool mayHandOff = true);
+// mayHandOff=false (no other face in the picture): the locked face is never
+// judged to be someone else; recognition drops on game faces (light, angle)
+// must not switch the swap off when there is nobody else it could be.
 
 
 // ---- Head shape transfer -------------------------------------------------

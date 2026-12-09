@@ -1851,7 +1851,7 @@ int swapShapeCase() {
     // Feature layout: the same graph with the layout warp on, against the
     // outline-only picture. The inner face moves (eyes, nose, mouth toward the
     // donor's layout), a little; far outside the face nothing changes.
-    _wputenv_s(L"VEYRA_SWAP_LAYOUT", L"");
+    _wputenv_s(L"VEYRA_SWAP_LAYOUT", L"1");
     sink::RgbaImage laid;
     bool lok = ok && gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
     if (lok) gpu->graph->setBeautySwapShapeStrength(1.0f);

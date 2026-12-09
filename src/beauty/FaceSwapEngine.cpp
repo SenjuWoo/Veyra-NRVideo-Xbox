@@ -896,7 +896,9 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     ema_ = envFloat("VEYRA_SWAP_EMA", 0.25f, 0.0f, 0.95f);
     relight_ = envFloat("VEYRA_SWAP_RELIGHT", 1.0f, 0.0f, 1.0f);
     edge_ = envFloat("VEYRA_SWAP_EDGE", 0.12f, 0.01f, 0.5f);
-    layoutEnv_ = envFloat("VEYRA_SWAP_LAYOUT", 1.0f, 0.0f, 2.0f);
+    // Off by default: in play the feature-layout warp read as the face wrapping
+    // (user test, 2.3.1); VEYRA_SWAP_LAYOUT=1 turns it on for comparison.
+    layoutEnv_ = envFloat("VEYRA_SWAP_LAYOUT", 0.0f, 0.0f, 2.0f);
     useMask_ = envFloat("VEYRA_SWAP_MASK", 0.0f, 0.0f, 1.0f) > 0.5f;
     selfCheck_ = envFloat("VEYRA_SWAP_SELFCHECK", 1.0f, 0.0f, 1.0f) > 0.5f;
     maxDuty_ = envFloat("VEYRA_SWAP_DUTY", 0.6f, 0.05f, 1.0f);

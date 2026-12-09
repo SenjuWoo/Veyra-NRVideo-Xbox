@@ -127,7 +127,7 @@ bool FaceSwapLooks::save(const std::filesystem::path& file, std::string& error) 
 FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const FaceSwapEmbedding& normalized,
                                           const std::function<float(const FaceSwapEmbedding&)>& referenceScore, float packScore,
                                           float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs,
-                                          bool sceneChange) {
+                                          bool sceneChange, bool mayHandOff) {
     FaceSwapIdentityStep step;
     step.chain = track.hasLast ? cosine(normalized, track.last) : 1.0f;
     const bool locked = lockedForMs >= 0.0;
@@ -165,6 +165,7 @@ FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const Fa
         // unlocks: single results drop to ~0 on blur, harsh light or a turn.
         step.handoff = sceneChange ? track.breakStreak >= (track.breakUnknown ? 3 : 2) || track.lowStreak >= 3
                                    : track.breakStreak >= kSteadyBreaks || track.lowStreak >= kSteadyLows;
+        if (!mayHandOff) step.handoff = false;
         if (!step.handoff) {
             step.learn = visibility >= kVisibleForLearn && step.chain >= kChainSame && track.bestPack >= std::max(threshold, kLearnFloor) &&
                          lockedForMs >= kLearnAfterMs && std::max(packScore, learnedBest) < FaceSwapLooks::kNovelBelow;
