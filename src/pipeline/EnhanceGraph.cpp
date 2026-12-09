@@ -799,6 +799,7 @@ bool EnhanceGraph::ensureSwapPack()
     swapIdentityCache_.clear();
     swapLockedSlot_ = -1; swapLockedId_ = 0; swapEngineLockedId_ = 0; swapLockedIdentity_ = -1;
     swapLastEvalPtsMs_ = -1e9;
+    swapPrevLocked_ = {}; swapSceneChange_ = false; swapSceneChangeLeft_ = 0;
     log::info("beauty-swap", "pack '" + name + "' ready: " + std::to_string(swapPack_.entries.size()) + " entries, " +
                               std::to_string(swapPack_.size) + "x" + std::to_string(swapPack_.size) +
                               ", identity=" + (identityMode ? "arcface" : "largest-face fallback") +
@@ -843,7 +844,15 @@ void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 5
     if (locked && swapLockedSinceId_ == trackId && ptsMs < swapLockedSincePts_) swapLockedSincePts_ = ptsMs;
     const double lockedFor = locked && swapLockedSinceId_ == trackId ? ptsMs - swapLockedSincePts_ : -1.0;
     // The paste mask's visible share belongs to the face the engine swaps.
-    const float visibility = locked && swapEngineLockedId_ == trackId ? swapEngine_.faceVisibility() : -1.0f;
+    float visibility = locked && swapEngineLockedId_ == trackId ? swapEngine_.faceVisibility() : -1.0f;
+    // A pose far from every enrolled one (a profile, looking up or down) gives
+    // the recognizer little to go on: its result is weighed like a half-covered
+    // face, so it neither unlocks the target nor is learned as a new look.
+    if (locked && swapPrevLocked_.id == trackId && !swapPack_.entries.empty()) {
+        float poseDistance = 0.0f;
+        beauty::pickFaceSwapEntry(swapPack_, swapPrevLocked_.yaw, swapPrevLocked_.pitch, poseDistance);
+        if (poseDistance > 0.25f) visibility = visibility < 0.0f ? 0.5f : std::min(visibility, 0.5f);
+    }
     // Bounded history: long footage meets many NPC track ids. Entries not scored
     // for 30 s of media time go (the locked track is rescored every 250 ms).
     if (swapIdentityCache_.size() >= 32 && !swapIdentityCache_.count(trackId)) {
@@ -859,7 +868,9 @@ void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 5
     }
     auto& entry = swapIdentityCache_[trackId];
     const float before = entry.score;
-    const auto step = beauty::faceSwapIdentityStep(entry.evidence, e, referenceScore, pack, learned, threshold, visibility, lockedFor, ptsMs);
+    const auto step = beauty::faceSwapIdentityStep(entry.evidence, e, referenceScore, pack, learned, threshold, visibility, lockedFor, ptsMs,
+                                                   swapSceneChangeLeft_ > 0);
+    if (locked && swapSceneChangeLeft_ > 0) --swapSceneChangeLeft_;
     entry.ptsMs = ptsMs;
     if (locked && !step.handoff) {
         // Sticky while locked: a look change, a mask or bad light never
@@ -990,6 +1001,25 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
         if (decision.slot >= 0 && lockedBefore == 0) {
             log::info("beauty-swap", "target locked: id=" + std::to_string(decision.id) +
                 " identity=" + std::to_string(decision.identity));
+        }
+        if (decision.slot >= 0 && size_t(decision.slot) < tracks.size()) {
+            const auto& now = tracks[size_t(decision.slot)];
+            const auto& prev = swapPrevLocked_;
+            if (prev.id == now.id && prev.hw > 0.0f) {
+                const float ratio = now.hw / prev.hw;
+                if (std::fabs(now.cx - prev.cx) > prev.hw || std::fabs(now.cy - prev.cy) > prev.hh || ratio < 0.7f || ratio > 1.4f)
+                    swapSceneChange_ = true;
+            } else if (prev.id != now.id) {
+                swapSceneChange_ = true;   // a new lock: judge its first results normally
+            }
+            for (const auto& t : tracks)
+                if (t.id != now.id && std::fabs(t.cx - now.cx) < 1.5f * (t.hw + now.hw) && std::fabs(t.cy - now.cy) < 1.5f * (t.hh + now.hh))
+                    swapSceneChange_ = true;
+            swapPrevLocked_ = now;
+            // The evidence window covers the next results (a handoff needs 2-3).
+            if (swapSceneChange_) { swapSceneChangeLeft_ = 4; swapSceneChange_ = false; }
+        } else {
+            swapPrevLocked_ = {};
         }
         if (decision.slot >= 0) {
             swapLockedId_ = decision.id;

@@ -1454,6 +1454,11 @@ private:
     uint32_t swapLockedSinceId_ = 0;
     uint32_t swapHandoffs_ = 0;
     uint64_t swapIdentityResults_ = 0;
+    // Handoff evidence from the tracker between identity results: the locked
+    // box jumped or resized like a cut, or another face came close to it.
+    beauty::FaceSwapTrack swapPrevLocked_{};
+    bool swapSceneChange_ = false;
+    int swapSceneChangeLeft_ = 0;   // identity results that still count as after a scene change
     struct SwapRoiPending {
         ComPtr<ID3D12Resource> readback;
         uint32_t left = 0, top = 0, width = 0, height = 0, rowPitch = 0, bytesPerPixel = 8;

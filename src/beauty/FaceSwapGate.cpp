@@ -8,6 +8,15 @@ namespace {
 constexpr float kLockHysteresis = 0.12f;   // identity may dip this far below the threshold while locked
 constexpr int kLockHits = 2;               // consecutive candidate evaluations to lock
 constexpr int kLockMisses = 3;             // consecutive non-candidate evaluations to unlock
+constexpr int kRelockEvals = 90;           // a lost target's spot is inherited this long (~1.5 s at 60 fps)
+
+// A new track where the lost target was: same place (centre within a face
+// width) and about the same size.
+bool samePlace(const FaceSwapTrack& lost, const FaceSwapTrack& t) {
+    const float w = std::max(lost.hw, 1e-4f), h = std::max(lost.hh, 1e-4f);
+    const float ratio = t.hw / w;
+    return std::fabs(t.cx - lost.cx) < 2.0f * w && std::fabs(t.cy - lost.cy) < 2.0f * h && ratio > 0.6f && ratio < 1.6f;
+}
 }
 
 bool FaceSwapGate::eligible(const FaceSwapTrack& track, float minConfidence) {
@@ -26,7 +35,9 @@ FaceSwapDecision FaceSwapGate::update(const std::vector<FaceSwapTrack>& tracks, 
     FaceSwapDecision decision;
     // The locked track keeps its lock while present and not contradicted.
     int lockedIndex = -1;
-    if (lockedSlot_ >= 0) {
+    // Looked up while the lock is held or within its miss budget: one frame
+    // where the face dips (presence, score) must not cost the lock.
+    if (lockedId_ != 0) {
         for (int i = 0; i < int(tracks.size()); ++i) {
             const FaceSwapTrack& track = tracks[size_t(i)];
             if (track.id != lockedId_) continue;
@@ -34,22 +45,49 @@ FaceSwapDecision FaceSwapGate::update(const std::vector<FaceSwapTrack>& tracks, 
             if (eligible(track, minConfidence) && !contradicted) {
                 lockedIndex = i;
                 if (track.identityKnown) lockedIdentity_ = track.identity;
+                lastLocked_ = track;
             }
+            lastContradicted_ = contradicted;
             break;
         }
     }
     if (lockedIndex >= 0) {
         misses_ = 0;
         lockedSlot_ = lockedIndex;
+        lostEvals_ = -1;
     } else {
         // Misses only count against a lock that was held; while searching they
         // must not reset the candidate hit count below.
         lockedSlot_ = -1;
         if (lockedId_ != 0 && ++misses_ >= kLockMisses) {
+            // Lost from view (not unlocked for showing someone else): its spot
+            // can be inherited by the tracker's restart of the same face.
+            lostEvals_ = lastContradicted_ ? -1 : 0;
+            lastContradicted_ = false;
             lockedId_ = 0;
             candidateId_ = 0;
             candidateHits_ = 0;
             lockedIdentity_ = -1.0f;
+        }
+    }
+    if (lockedSlot_ < 0 && lockedId_ == 0 && lostEvals_ >= 0) {
+        if (lostEvals_++ > kRelockEvals) {
+            lostEvals_ = -1;
+        } else {
+            for (int i = 0; i < int(tracks.size()); ++i) {
+                const FaceSwapTrack& track = tracks[size_t(i)];
+                if (track.id == lastLocked_.id || !eligible(track, minConfidence) || !samePlace(lastLocked_, track)) continue;
+                if (embeddings_ && track.identityKnown && track.identity < threshold_ - kLockHysteresis) continue;
+                lockedId_ = track.id;
+                lockedSlot_ = i;
+                misses_ = 0;
+                lostEvals_ = -1;
+                lastLocked_ = track;
+                if (track.identityKnown) lockedIdentity_ = track.identity;
+                candidateId_ = 0;
+                candidateHits_ = 0;
+                break;
+            }
         }
     }
     if (lockedSlot_ < 0) {
@@ -70,6 +108,8 @@ FaceSwapDecision FaceSwapGate::update(const std::vector<FaceSwapTrack>& tracks, 
             if (candidateHits_ >= kLockHits) {
                 lockedId_ = id;
                 lockedSlot_ = best;
+                lastLocked_ = tracks[size_t(best)];
+                lostEvals_ = -1;
                 misses_ = 0;
                 lockedIdentity_ = tracks[size_t(best)].identityKnown ? tracks[size_t(best)].identity : -1.0f;
                 candidateId_ = 0;

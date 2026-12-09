@@ -1,5 +1,15 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.3.1
+
+Face swap stays on: no more "no face detected" while the character is in plain view, and no dropouts on turns, blur or profiles.
+
+- **Fixed: faces were not tracked at normal frame rates.** The face tracker dropped every face still fading in, so at 30-60 fps a new face restarted on every frame and was never reported (a face only got through after a long frame by luck). Faces fading in or briefly missed now stay tracked, so the target is picked up within a few frames and keeps its track through a missed detection.
+- **Fixed: one dipped frame cost the lock.** A single frame where the locked face fell below the tracker's presence or score dropped the lock for good; it now holds through short dips.
+- **Lost target is picked up again at once.** When the tracker loses the face for a moment and restarts it at the same spot, the new track inherits the lock immediately instead of waiting for a new identity score (which a profile may never give).
+- **No false "someone else" unlocks.** The swap only unlocks quickly when the tracker saw a cut or another face come close. While the same face is followed continuously, only a sustained run of mismatches (about 1.5-3 s) unlocks. Recognizer results from a pose far from the enrolled ones (profiles, looking up or down) no longer count as evidence and are not learned as new looks.
+- Tests: a new GPU case (`tracking-enter`) fades a face into a running 60 fps video and checks it is reported within a few frames and stays reported (the previous tracker never reported it); gate and identity unit tests cover the short-dip hold, the position re-lock and the steady-unlock rules.
+
 ## 2.3.0
 
 Targeted face swap rebuilt for real-time play.

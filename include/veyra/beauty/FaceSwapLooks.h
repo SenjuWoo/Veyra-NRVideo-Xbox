@@ -73,10 +73,15 @@ struct FaceSwapIdentityStep {
 // embedding against the pack and the learned looks (gated), `packScore` the
 // pack alone. `visibility`: visible share of the locked face's inner region
 // from the occlusion masks (-1 unknown). `lockedForMs`: how long this track
-// has been the locked target (< 0 when it is not locked).
+// has been the locked target (< 0 when it is not locked). `sceneChange`: the
+// tracker saw what a handoff needs (the locked box jumped or resized like a
+// cut, or another face came close) since the last result. Without it the same
+// face is being followed continuously, so only sustained evidence unlocks: a
+// profile, motion blur or harsh light can drop single scores to ~0.
 FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const FaceSwapEmbedding& normalized,
                                           const std::function<float(const FaceSwapEmbedding&)>& referenceScore, float packScore,
-                                          float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs);
+                                          float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs,
+                                          bool sceneChange = true);
 
 
 // ---- Head shape transfer -------------------------------------------------

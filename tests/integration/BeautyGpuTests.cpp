@@ -1624,6 +1624,49 @@ int swapLooksCase() {
 // calibrates the target reference from the picture itself); the inner face
 // (eyes, nose, mouth) stays where it was, and far outside the face nothing
 // changes.
+// A face entering a running 60 fps video (no reset) fades in over a few frames
+// and must be reported once half present. Before 2.3.1 the tracker dropped
+// faces still fading in, so at 60 fps a face was never reported.
+int trackingEnterCase() {
+    if (!swapInputs("tracking-enter")) return finish(*std::make_unique<Gpu>(), "tracking-enter");
+    auto gpu = std::make_unique<Gpu>();
+    sink::RgbaImage image = loadSwapImage(swapTestDir() / "lucia" / "images.jpg");
+    check(image.width > 0, "tracking-enter: picture loads");
+    if (!image.width) return finish(*gpu, "tracking-enter");
+    auto settings = withBeauty(restoreNode(1.0f));
+    bool ok = gpu->start(settings, image.width, image.height, false, false);
+    check(ok, "tracking-enter: video-timed graph runs");
+    sink::RgbaImage blank = image;
+    for (size_t i = 0; i < blank.pixels.size(); ++i) blank.pixels[i] = (i % 4 == 3) ? 255 : 96;
+    std::vector<float> faces;
+    sink::RgbaImage out;
+    AVFrame* empty = rgbaFrame(blank);
+    // The graph treats the frame after a reset as a reset too: a few empty
+    // frames first, so the face enters a running video.
+    for (int i = 0; ok && i < 4; ++i)
+        ok = empty && gpu->render(empty, i == 0, out) && gpu->readFaces(faces) && trackedCount(faces) == 0;
+    av_frame_free(&empty);
+    check(ok, "tracking-enter: an empty first frame has no face");
+    // The face appears gradually (a cross-fade over 12 frames, like walking out
+    // of shadow), so the graph sees no cut and the tracker's fade-in applies.
+    int reportedAt = -1, kept = 0;
+    for (int i = 0; ok && i < 40; ++i) {
+        sink::RgbaImage mixed = image;
+        const float a = std::min(1.0f, float(i + 1) / 12.0f);
+        for (size_t k = 0; k < mixed.pixels.size(); ++k)
+            mixed.pixels[k] = uint8_t(std::lround(blank.pixels[k] + (float(image.pixels[k]) - blank.pixels[k]) * a));
+        AVFrame* f = rgbaFrame(mixed);
+        ok = f && gpu->render(f, false, out) && gpu->readFaces(faces);
+        av_frame_free(&f);
+        if (!ok) break;
+        if (trackedCount(faces) >= 1) { if (reportedAt < 0) reportedAt = i; ++kept; }
+    }
+    std::printf("METRIC case=tracking-enter framesToReport=%d framesReported=%d/40\n", reportedAt + 1, kept);
+    check(ok && reportedAt >= 0 && reportedAt <= 15, "tracking-enter: the face is reported while it fades into a running 60 fps video");
+    check(ok && reportedAt >= 0 && kept == 40 - reportedAt, "tracking-enter: once reported it stays reported");
+    return finish(*gpu, "tracking-enter");
+}
+
 int swapShapeCase() {
     if (!swapInputs("swap-shape")) return finish(*std::make_unique<Gpu>(), "swap-shape");
     auto gpu = std::make_unique<Gpu>();
@@ -1856,6 +1899,7 @@ std::vector<Case> cases() {
     c.push_back({"swap-occlusion", [] { return swapOcclusionCase(); }});
     c.push_back({"swap-looks", [] { return swapLooksCase(); }});
     c.push_back({"swap-shape", [] { return swapShapeCase(); }});
+    c.push_back({"tracking-enter", [] { return trackingEnterCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

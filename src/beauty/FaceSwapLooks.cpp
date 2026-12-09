@@ -28,6 +28,8 @@ constexpr float kVisibleForBreak = 0.75f;   // a chain break (and each confirmat
 constexpr float kVisibleForLearn = 0.60f;   // a look is learned only while mostly visible (not a full mask)
 constexpr float kLearnFloor = 0.33f;        // the track must have matched the pack this well at some point
 constexpr double kLearnAfterMs = 1000.0;    // and held the lock this long
+constexpr int kSteadyBreaks = 6;            // break confirmations without a scene change (~1.5 s)
+constexpr int kSteadyLows = 12;             // near-zero scores without a scene change (~3 s)
 
 } // namespace
 
@@ -124,7 +126,8 @@ bool FaceSwapLooks::save(const std::filesystem::path& file, std::string& error) 
 
 FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const FaceSwapEmbedding& normalized,
                                           const std::function<float(const FaceSwapEmbedding&)>& referenceScore, float packScore,
-                                          float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs) {
+                                          float learnedBest, float threshold, float visibility, double lockedForMs, double ptsMs,
+                                          bool sceneChange) {
     FaceSwapIdentityStep step;
     step.chain = track.hasLast ? cosine(normalized, track.last) : 1.0f;
     const bool locked = lockedForMs >= 0.0;
@@ -158,7 +161,10 @@ FaceSwapIdentityStep faceSwapIdentityStep(FaceSwapIdentityTrack& track, const Fa
             track.breakUnknown = false;
         }
         track.lowStreak = track.frame < kLowScore && visibility >= kVisibleForLow ? track.lowStreak + 1 : 0;
-        step.handoff = track.breakStreak >= (track.breakUnknown ? 3 : 2) || track.lowStreak >= 3;
+        // Followed continuously (no scene change), only a sustained run
+        // unlocks: single results drop to ~0 on blur, harsh light or a turn.
+        step.handoff = sceneChange ? track.breakStreak >= (track.breakUnknown ? 3 : 2) || track.lowStreak >= 3
+                                   : track.breakStreak >= kSteadyBreaks || track.lowStreak >= kSteadyLows;
         if (!step.handoff) {
             step.learn = visibility >= kVisibleForLearn && step.chain >= kChainSame && track.bestPack >= std::max(threshold, kLearnFloor) &&
                          lockedForMs >= kLearnAfterMs && std::max(packScore, learnedBest) < FaceSwapLooks::kNovelBelow;

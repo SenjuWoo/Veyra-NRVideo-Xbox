@@ -122,6 +122,36 @@ static void testGate() {
     auto ghost = track(3, 0.9f);
     ghost.presence = 0.2f;
     for (int i = 0; i < 3; ++i) CHECK(faint.update({ghost}, 0.6f).slot == -1);
+    // One frame where the locked face dips below eligibility keeps the lock.
+    FaceSwapGate dip;
+    dip.configure(0.5f, true);
+    dip.update({track(7, 0.9f)}, 0.6f);
+    CHECK(dip.update({track(7, 0.9f)}, 0.6f).slot == 0);
+    auto dipped = track(7, 0.9f);
+    dipped.presence = 0.3f;
+    CHECK(dip.update({dipped}, 0.6f).slot == -1);
+    CHECK(dip.update({track(7)}, 0.6f).slot == 0 && dip.locked());
+    // The tracker loses the target and restarts it with a new id at the same
+    // spot: the new track inherits the lock at once, without an identity.
+    FaceSwapGate lost;
+    lost.configure(0.5f, true);
+    lost.update({track(7, 0.9f)}, 0.6f);
+    CHECK(lost.update({track(7, 0.9f)}, 0.6f).slot == 0);
+    for (int i = 0; i < 3; ++i) lost.update({}, 0.6f);
+    CHECK(!lost.locked());
+    auto far = track(9); far.cx = 0.1f;
+    CHECK(lost.update({far}, 0.6f).slot == -1);                         // somewhere else: no
+    CHECK(lost.update({track(8, 0.1f)}, 0.6f).slot == -1);              // same spot but someone else: no
+    const auto inherited = lost.update({far, track(8)}, 0.6f);
+    CHECK(inherited.slot == 1 && inherited.id == 8u);
+    // A lock dropped for showing someone else is not inherited.
+    FaceSwapGate shown;
+    shown.configure(0.5f, true);
+    shown.update({track(7, 0.9f)}, 0.6f);
+    shown.update({track(7, 0.9f)}, 0.6f);
+    for (int i = 0; i < 3; ++i) shown.update({track(7, 0.1f)}, 0.6f);
+    CHECK(!shown.locked());
+    CHECK(shown.update({track(8)}, 0.6f).slot == -1);
 }
 
 static void testGateFallback() {
@@ -465,6 +495,22 @@ static void testIdentityStep() {
         s = faceSwapIdentityStep(maskOn, identity(9, 0, 0.05f), pack, pack(identity(9, 0, 0.05f)), -1.0f, threshold, 0.25f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
         CHECK(!s.handoff && !s.learn);
     }
+    // Followed continuously (no scene change): results matching nothing unlock
+    // only after a sustained run, not after the 2-3 a cut needs.
+    FaceSwapIdentityTrack profile = lk;
+    int lowHandoff = -1;
+    for (int i = 0; i < 20 && lowHandoff < 0; ++i)
+        if (faceSwapIdentityStep(profile, identity(5), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i, false).handoff)
+            lowHandoff = i;
+    CHECK(lowHandoff == 5);    // the jump away opened a break streak: 6 confirmations (~1.5 s)
+    // Unstable embeddings matching nothing without a scene change: only a
+    // sustained run unlocks (6 confirmed breaks), not the 2 a cut needs.
+    FaceSwapIdentityTrack steady = lk;
+    int firstHandoff = -1;
+    for (int i = 0; i < 12 && firstHandoff < 0; ++i)
+        if (faceSwapIdentityStep(steady, identity(i % 2 ? 5 : 6), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i, false).handoff)
+            firstHandoff = i;
+    CHECK(firstHandoff >= 5);
 }
 
 int main() {

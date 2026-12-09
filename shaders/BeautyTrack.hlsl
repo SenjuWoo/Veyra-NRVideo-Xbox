@@ -125,7 +125,10 @@ void main(uint t : SV_GroupIndex) {
     // A frame without a step on the timeline (reset, picture) shows its faces at once.
     const bool instant = reset || still || dt <= 0.0;
     BeautyFace header = Faces[0];
-    uint count = (reset || still) ? 0u : min(header.meta.x, kBeautyMaxFaces);
+    // The whole track state (fading-in and fading-out faces included) lives in
+    // the first header.motion.x entries; header.meta.x only counts the faces
+    // at least half present, which come first (what downstream passes read).
+    uint count = (reset || still) ? 0u : min(asuint(header.motion.x), kBeautyMaxFaces);
     uint nextId = reset ? 1u : max(header.meta.y, 1u);
     BeautyFace tracks[kBeautyMaxFaces];
     float4 predicted[kBeautyMaxFaces];
@@ -212,13 +215,21 @@ void main(uint t : SV_GroupIndex) {
     // The reported count (UI + downstream passes) only includes faces at
     // least half present; fading ghosts below that stay in the state array
     // but do not count as detected (no stale "1 face" after turning away).
+    // Present faces first, then the faint ones, which stay in the state so a
+    // face can fade in over several frames and a briefly missed one keeps its
+    // id. (Dropping them restarted a new face every frame whenever the frame
+    // step was shorter than half the fade-in: at 30-60 fps a face was never
+    // reported until a lucky long frame let it through.)
+    BeautyFace ordered[kBeautyMaxFaces];
     uint counted = 0;
-    for (uint m = 0; m < kept; ++m) {
-        if (tracks[m].shape.w < 0.5) continue;
-        const BeautyFace f = tracks[m];
-        tracks[counted++] = f;
-    }
+    for (uint m = 0; m < kept; ++m)
+        if (tracks[m].shape.w >= 0.5) ordered[counted++] = tracks[m];
+    uint total = counted;
+    for (uint m = 0; m < kept; ++m)
+        if (tracks[m].shape.w < 0.5) ordered[total++] = tracks[m];
+    for (uint m = 0; m < kept; ++m) tracks[m] = ordered[m];
     header.meta = uint4(counted, nextId, header.meta.z + 1u, n);
+    header.motion.x = asfloat(kept);
     Faces[0] = header;
     for (uint w = 0; w < kBeautyMaxFaces; ++w) {
         BeautyFace f = tracks[w];

@@ -2,7 +2,7 @@
 
 **Xbox Remote Play on a Windows PC with an NVIDIA RTX GPU, with 1440p streaming, NVIDIA frame generation and AI video enhancement, and a real-time GPU face swap that follows the character through every angle, light and look.**
 
-Veyra Xbox NVIDIA is built on [Veyra](https://github.com/Likely7/Veyra-NRVideo) and installs beside the official package. The current release is **2.3.0**, built on official Veyra 2.2.5.
+Veyra Xbox NVIDIA is built on [Veyra](https://github.com/Likely7/Veyra-NRVideo) and installs beside the official package. The current release is **2.3.1**, built on official Veyra 2.2.5.
 
 > [!WARNING]
 > **Download security alert.** `veyra-nrv[.]com` impersonates Veyra, and users report a trojanized launcher from that site. Download this build only from this repository's [Releases](https://github.com/SenjuWoo/Veyra-Xbox-NVIDIA/releases), and the official Veyra builds only from [Likely7/Veyra-NRVideo Releases](https://github.com/Likely7/Veyra-NRVideo/releases). Compare the file's SHA-256 with `SHA256SUMS.txt` from the same release before running anything. Setup verifies the official package against a pinned hash.

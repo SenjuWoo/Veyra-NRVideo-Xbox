@@ -58,6 +58,13 @@ private:
     int lockedSlot_ = -1;
     float lockedIdentity_ = -1.0f;
     int misses_ = 0;
+    // Where the locked face was last seen. A tracker that loses the face for a
+    // moment (blur, a fast turn, a frame without a detection) restarts it with
+    // a new id at the same spot; that new track inherits the lock at once
+    // instead of waiting for an identity score (a profile may never give one).
+    FaceSwapTrack lastLocked_{};
+    bool lastContradicted_ = false;
+    int lostEvals_ = -1;     // evaluations since the lock was lost (-1: no lost lock to inherit)
 };
 
 // Nearest enrolled entry to a pose, and its distance (0 = exact pose match).
