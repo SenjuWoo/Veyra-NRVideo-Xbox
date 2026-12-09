@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -149,6 +150,11 @@ public:
         bool valid = false;
     };
     bool shapeTransfer(ShapeTransfer& out);
+    // Feature-layout transfer gain (FaceSwapLooks.h FaceSwapLayoutWarp): 0 off,
+    // 1 the measured donor layout. Calibrates with the head-shape samples
+    // (shapeTransfer must still be called every frame).
+    void setLayoutStrength(float s) { layoutStrength_ = std::clamp(s, 0.0f, 2.0f); }
+    bool layoutActive() const { return layoutWarp_.valid && layoutStrength_ * layoutEnv_ > 0.0f; }
 
     // Diagnostics.
     std::string describe() const;
@@ -212,6 +218,14 @@ private:
     uint32_t launchOutput_ = 0;      // output the pending run() writes
     static constexpr uint32_t kVisStride = 1024;   // visibility readback bytes per output slot (+ outline profile)
     FaceSwapShapeReference shapeRef_;
+    FaceSwapLayoutReference layoutRef_;
+    FaceSwapLayoutWarp layoutWarp_;
+    bool layoutDirty_ = true;
+    float layoutStrength_ = 1.0f, layoutEnv_ = 1.0f;   // node gain, VEYRA_SWAP_LAYOUT multiplier
+    static constexpr uint32_t kStateLayoutDword = 1400;   // BeautySwapCommon.hlsli kSwapLayout
+    static constexpr uint32_t kLayoutUploads = 8;
+    Microsoft::WRL::ComPtr<ID3D12Resource> layoutUploads_[kLayoutUploads];
+    uint32_t layoutUploadNext_ = 0;
     FaceSwapShapeRatios shapeRatios_;
     uint64_t shapeSeenDone_ = 0;
     std::atomic<bool> shapeFrozen_{false};      // read by the launch thread (mode 4 stops)

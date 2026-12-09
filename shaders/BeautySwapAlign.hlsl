@@ -94,10 +94,19 @@ void main() {
     const float yaw = dot(nose, ex) / max(eyePx, 1e-4);
     const float pitch = dot(nose, ey) / max(eyePx, 1e-4);
 
-    // Fade: full up to aMaxPose of yaw, out over the next 0.25; small faces
-    // (eye distance below aMinEyePx) fade out; tracker presence scales it.
-    const float poseFade = 1.0 - smoothstep(aMaxPose, aMaxPose + 0.25, abs(yaw));
-    const float sizeFade = smoothstep(aMinEyePx * 0.6, aMinEyePx, eyePx);
+    // Fade by head turn. The yaw proxy is (nose depth / eye distance) x tan(turn),
+    // ~0.45 tan(turn) on real and game faces, so it is turned into degrees: the
+    // node's pose tolerance (0.05 .. 1.5, default 0.6) starts the fade at
+    // 45 + 50 x tolerance degrees (default 75) and ends it 15 degrees later.
+    // HyperSwap holds up to near profile; the far eye's mesh points go first.
+    const float turnDeg = degrees(atan(abs(yaw) / 0.45));
+    const float fadeStart = 45.0 + 50.0 * aMaxPose;
+    const float poseFade = 1.0 - smoothstep(fadeStart, fadeStart + 15.0, turnDeg);
+    // Small faces fade out. The size is the fitted similarity's scale (all five
+    // points) expressed as a frontal eye distance, so it does not shrink when the
+    // eyes foreshorten on a turned head; tracker presence scales it.
+    const float facePx = length(aTpl1 - aTpl0) / sqrt(k2);
+    const float sizeFade = smoothstep(aMinEyePx * 0.6, aMinEyePx, facePx);
     const float target = saturate(poseFade * sizeFade * saturate(f.shape.w));
 
     // Reset on a new lock, a lost frame or a jump of the crop (cut / seek).

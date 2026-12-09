@@ -731,6 +731,7 @@ struct FaceSwapEngine::Prepared {
     std::shared_ptr<MaskModels> masks;   // occluder / parser (optional)
     std::shared_ptr<IdentityModel> identity;   // gate recognizer on DirectML (optional)
     std::shared_ptr<FaceSwapShapeProfile> donorShape;   // donor outline in the swap template (parser, CPU)
+    FaceSwapLayout donorLayout;                         // donor feature layout in the swap template (parser, CPU)
     std::string notes;
     std::string error;
     ~Prepared() {
@@ -774,6 +775,7 @@ struct FaceSwapEngine::Instance {
     ComPtr<ID3D12Resource> visReadback;   // per output slot (kVisStride bytes): visibility, then the outline profile
     const float* visMapped = nullptr;
     std::shared_ptr<FaceSwapShapeProfile> donorShape;   // head-shape transfer (null: no parser / no donor outline)
+    FaceSwapLayout donorLayout;                         // feature layout transfer (invalid: no parser / features not found)
     float shapeCx = 0.5f, shapeMouthY = 0.7f, shapeEyeY = 0.45f;   // template uv of the centre column, mouth and eye rows
     // Gate recognizer: crops written on the graph queue, embeddings copied to
     // the readback on the network queue (one request at a time).
@@ -844,6 +846,9 @@ void FaceSwapEngine::shutdown() {
     }
     shapeRef_.clear();
     shapeRatios_ = {};
+    layoutRef_.clear();
+    layoutWarp_ = {};
+    layoutDirty_ = true;
     shapeSeenDone_ = 0;
     shapeFrozen_ = false;
     shapeLogged_ = false;
@@ -891,6 +896,7 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     ema_ = envFloat("VEYRA_SWAP_EMA", 0.25f, 0.0f, 0.95f);
     relight_ = envFloat("VEYRA_SWAP_RELIGHT", 1.0f, 0.0f, 1.0f);
     edge_ = envFloat("VEYRA_SWAP_EDGE", 0.12f, 0.01f, 0.5f);
+    layoutEnv_ = envFloat("VEYRA_SWAP_LAYOUT", 1.0f, 0.0f, 2.0f);
     useMask_ = envFloat("VEYRA_SWAP_MASK", 0.0f, 0.0f, 1.0f) > 0.5f;
     selfCheck_ = envFloat("VEYRA_SWAP_SELFCHECK", 1.0f, 0.0f, 1.0f) > 0.5f;
     maxDuty_ = envFloat("VEYRA_SWAP_DUTY", 0.6f, 0.05f, 1.0f);
@@ -1373,6 +1379,20 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
                         for (auto v : shape->valid) rows += v;
                         if (rows >= kShapeRows / 4) prepared->donorShape = std::move(shape);
                         masks->notes += std::format(", donor outline {} rows chin {:.3f}", rows, prepared->donorShape ? prepared->donorShape->chin : -1.0f);
+                        // The donor's feature layout, on the same grid the GPU pass uses.
+                        const auto classAt = [&](int x, int y) {
+                            const size_t i = size_t(y) * side + size_t(x);
+                            size_t best = 0;
+                            for (size_t c = 1; c < classes; ++c) if (donorLogits[c * parserPlane + i] > donorLogits[best * parserPlane + i]) best = c;
+                            return int(best);
+                        };
+                        const auto sums = faceSwapLayoutSums(classAt, int(side), 0.5f * (tpl[6] + tpl[8]));
+                        prepared->donorLayout = faceSwapLayoutFromSums(sums.data());
+                        const auto& dl = prepared->donorLayout;
+                        masks->notes += dl.valid() ? std::format(", donor layout eyes {:.3f}/{:.3f} {:.3f} nose {:.3f},{:.3f} mouth {:.3f},{:.3f} w {:.3f}",
+                                                                 dl.f[2].mx, dl.f[3].mx, 0.5f * (dl.f[2].my + dl.f[3].my), dl.f[4].mx, dl.f[4].my,
+                                                                 dl.f[5].mx, dl.f[5].my, dl.f[5].sx)
+                                                   : std::string(", donor layout not found");
                     }
                 }
             } else if (occPath.empty() && parserPath.empty()) {
@@ -1571,6 +1591,7 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
                 inst->masks = prepared->masks;
                 inst->masksReady = true;
                 inst->donorShape = prepared->donorShape;
+                inst->donorLayout = prepared->donorLayout;
                 inst->visReadback = makeBuffer(device, kVisStride * 2, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
                 void* mapped = nullptr;
                 D3D12_RANGE all{0, kVisStride * 2};
@@ -1647,6 +1668,9 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     // A new pack or model: the head-shape reference starts over.
     shapeRef_.clear();
     shapeRatios_ = {};
+    layoutRef_.clear();
+    layoutWarp_ = {};
+    layoutDirty_ = true;
     shapeSeenDone_ = 0;
     shapeFrozen_ = false;
     shapeLogged_ = false;
@@ -1757,6 +1781,30 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
         packSources_[set] = frame.source;
     }
     tracker.transition(list, frame.source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (layoutDirty_) {
+        // The feature-layout anchors (kSwapLayout), copied in when the calibration
+        // changes. A small ring of upload buffers: a slot is reused only after
+        // kLayoutUploads changes, long after the frame that read it finished.
+        constexpr UINT64 bytes = (4 + kLayoutMaxAnchors * 4) * 4;
+        auto& upload = layoutUploads_[layoutUploadNext_ % kLayoutUploads];
+        if (!upload) upload = makeBuffer(device_, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        void* mapped = nullptr;
+        D3D12_RANGE none{0, 0};
+        if (upload && SUCCEEDED(upload->Map(0, &none, &mapped)) && mapped) {
+            std::array<float, 4 + kLayoutMaxAnchors * 4> data{};
+            const uint32_t count = layoutWarp_.valid ? layoutWarp_.count : 0u;
+            std::memcpy(&data[0], &count, 4);
+            data[1] = layoutWarp_.sigma;
+            for (uint32_t i = 0; i < count; ++i)
+                for (int k = 0; k < 4; ++k) data[4 + i * 4 + k] = layoutWarp_.anchor[i][size_t(k)];
+            std::memcpy(mapped, data.data(), bytes);
+            upload->Unmap(0, nullptr);
+            transition(list, state_.Get(), stateState_, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyBufferRegion(state_.Get(), uint64_t(kStateLayoutDword) * 4, upload.Get(), 0, bytes);
+            ++layoutUploadNext_;
+            layoutDirty_ = false;
+        }
+    }
     transition(list, state_.Get(), stateState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (inst->uploadPending) {
         // One-time copy of the source conditioning (or the static face).
@@ -2082,6 +2130,24 @@ bool FaceSwapEngine::shapeTransfer(ShapeTransfer& out) {
                     log::info("beauty-swap", std::format("head shape sample: visible {:.2f}, {} rows, mean centre offset {:.3f}, chin {:.3f}, frontal {}",
                                                          visible, rows, rows ? off / rows : 0.0, p.chin, frontal));
                 }
+                if (frontal && shapeRef_.samples < FaceSwapShapeReference::kMaxSamples && inst->donorLayout.valid()) {
+                    const FaceSwapLayout live = faceSwapLayoutFromSums(v + 200);
+                    if (layoutRef_.add(live) && layoutRef_.samples >= FaceSwapShapeReference::kMinSamples) {
+                        const FaceSwapLayout mean = layoutRef_.mean();
+                        layoutWarp_ = faceSwapLayoutWarp(inst->donorLayout, mean);
+                        layoutDirty_ = true;
+                        if (layoutWarp_.valid && (layoutRef_.samples == FaceSwapShapeReference::kMinSamples ||
+                                                  layoutRef_.samples + 1 >= FaceSwapShapeReference::kMaxSamples)) {
+                            const auto& d = inst->donorLayout;
+                            log::info("beauty-swap", std::format(
+                                "feature layout ({} target samples): {} anchors, largest shift {:.4f}; eye spacing donor {:.3f} target {:.3f}, "
+                                "eye row {:.3f}/{:.3f}, nose bottom {:.3f}/{:.3f} width {:.3f}/{:.3f}, mouth row {:.3f}/{:.3f} width {:.3f}/{:.3f}",
+                                layoutRef_.samples, layoutWarp_.count, layoutWarp_.maxShift, d.f[3].mx - d.f[2].mx, mean.f[3].mx - mean.f[2].mx,
+                                0.5f * (d.f[2].my + d.f[3].my), 0.5f * (mean.f[2].my + mean.f[3].my), d.f[4].my + 1.7f * d.f[4].sy,
+                                mean.f[4].my + 1.7f * mean.f[4].sy, d.f[4].sx, mean.f[4].sx, d.f[5].my, mean.f[5].my, d.f[5].sx, mean.f[5].sx));
+                        }
+                    }
+                }
                 if (frontal && shapeRef_.add(p)) {
                     shapeRatios_ = faceSwapShapeRatios(*inst->donorShape, shapeRef_, inst->shapeMouthY);
                     if (shapeRef_.samples >= FaceSwapShapeReference::kMaxSamples) shapeFrozen_ = true;
@@ -2304,6 +2370,7 @@ bool FaceSwapEngine::recordPost(ID3D12GraphicsCommandList* list) {
             c[7] = bits(bias[0]); c[8] = bits(bias[1]); c[9] = bits(bias[2]);
             c[10] = bits(relight_); c[11] = bits(ema_); c[12] = bits(edge_); c[13] = 0;
             c[14] = inst->model && inst->masksReady ? 1u : 0u;
+            c[15] = bits(layoutWarp_.valid ? layoutStrength_ * layoutEnv_ : 0.0f);
             inst->post.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst->post, o * 6), gpuAt(inst->post, o * 6 + 1));
             list->Dispatch(kFaceSize / 8, kFaceSize / 8, 1);
         }

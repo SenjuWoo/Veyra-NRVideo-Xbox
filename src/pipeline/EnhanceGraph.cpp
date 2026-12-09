@@ -1206,6 +1206,10 @@ void EnhanceGraph::applySwapTarget(BeautyPass& pass)
                               : swapShapeEnv_ >= 0.0f ? swapShapeEnv_ : std::clamp(pass.settings().swapShape, 0.0f, 2.0f);
     BeautyPass::SwapShape shape;
     beauty::FaceSwapEngine::ShapeTransfer st;
+    // The 头型 slider drives both halves of the face-shape transfer: the outline
+    // warp at its own gain and the feature layout scaled so the default is the
+    // measured donor layout (1.0).
+    if (swapEngineCreated_) swapEngine_.setLayoutStrength(shapeStrength / engine::BeautySettings::kDefaultSwapShape);
     if (swapEngineCreated_ && swapEngineOn_ && shapeStrength > 0.0f && swapEngine_.shapeTransfer(st)) {
         shape.width = st.width;
         shape.chin = st.chin;

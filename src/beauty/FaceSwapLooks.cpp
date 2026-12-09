@@ -350,4 +350,152 @@ FaceSwapShapeRatios faceSwapShapeRatios(const FaceSwapShapeProfile& donor, const
     return out;
 }
 
+int faceSwapLayoutFeature(int c, float x, float cx) {
+    const int side = x < cx ? 0 : 1;
+    if (c == 2 || c == 3) return 0 + side;      // brows
+    if (c == 4 || c == 5) return 2 + side;      // eyes
+    if (c == 10) return 4;                      // nose
+    if (c >= 11 && c <= 13) return 5;           // mouth, upper and lower lip
+    return -1;
+}
+
+bool FaceSwapLayout::valid() const { return f[2].valid && f[3].valid && f[4].valid && f[5].valid; }
+
+FaceSwapLayout faceSwapLayoutFromSums(const float* s) {
+    FaceSwapLayout l;
+    // A feature needs a dozen grid texels (an eye is ~100 on a frontal face).
+    constexpr float kMinTexels = 12.0f;
+    for (int i = 0; i < kLayoutFeatures; ++i) {
+        const float* v = s + i * kLayoutSums;
+        auto& f = l.f[size_t(i)];
+        if (!(v[0] >= kMinTexels) || !std::isfinite(v[1] + v[2] + v[3] + v[4])) continue;
+        f.mx = v[1] / v[0];
+        f.my = v[2] / v[0];
+        f.sx = std::sqrt(std::max(v[3] / v[0] - f.mx * f.mx, 0.0f));
+        f.sy = std::sqrt(std::max(v[4] / v[0] - f.my * f.my, 0.0f));
+        f.valid = f.sx > 1e-3f && f.sy > 1e-3f;
+    }
+    return l;
+}
+
+std::array<float, kLayoutFeatures * kLayoutSums> faceSwapLayoutSums(const std::function<int(int, int)>& classAt, int side, float cx) {
+    std::array<float, kLayoutFeatures * kLayoutSums> s{};
+    if (side < 16) return s;
+    for (int gy = 0; gy < kLayoutGrid; ++gy)
+        for (int gx = 0; gx < kLayoutGrid; ++gx) {
+            const float x = (float(gx) + 0.5f) / float(kLayoutGrid), y = (float(gy) + 0.5f) / float(kLayoutGrid);
+            const int px = std::min(gx * side / kLayoutGrid, side - 1), py = std::min(gy * side / kLayoutGrid, side - 1);
+            const int f = faceSwapLayoutFeature(classAt(px, py), x, cx);
+            if (f < 0) continue;
+            float* v = s.data() + f * kLayoutSums;
+            v[0] += 1.0f; v[1] += x; v[2] += y; v[3] += x * x; v[4] += y * y;
+        }
+    return s;
+}
+
+bool FaceSwapLayoutReference::add(const FaceSwapLayout& l) {
+    if (!l.valid()) return false;
+    for (size_t i = 0; i < size_t(kLayoutFeatures); ++i) {
+        if (!l.f[i].valid) continue;
+        sum[i].mx += l.f[i].mx; sum[i].my += l.f[i].my; sum[i].sx += l.f[i].sx; sum[i].sy += l.f[i].sy;
+        ++count[i];
+    }
+    ++samples;
+    return true;
+}
+
+FaceSwapLayout FaceSwapLayoutReference::mean() const {
+    FaceSwapLayout l;
+    for (size_t i = 0; i < size_t(kLayoutFeatures); ++i) {
+        // A feature seen in under half the samples (a brow under the hair) is left out.
+        if (!count[i] || count[i] * 2 < samples) continue;
+        const float n = float(count[i]);
+        l.f[i] = {sum[i].mx / n, sum[i].my / n, sum[i].sx / n, sum[i].sy / n, true};
+    }
+    return l;
+}
+
+FaceSwapLayoutWarp faceSwapLayoutWarp(const FaceSwapLayout& donor, const FaceSwapLayout& target) {
+    FaceSwapLayoutWarp w;
+    if (!donor.valid() || !target.valid()) return w;
+    // Across the face the parser's positions are reliable (eye spacing, nose and
+    // mouth width). Down the face they mix the layout with the head's pitch in
+    // the photo (a selfie from above lengthens the nose in the crop), so
+    // vertical shifts count a third and are capped tighter.
+    constexpr float kMaxShiftX = 0.030f, kMaxShiftY = 0.012f, kVertical = 0.35f;
+    constexpr float kSpan = 1.7f;   // a uniform run of half-length L has std L / sqrt(3)
+    struct Pt { float tx, ty, dx, dy; };
+    std::vector<Pt> pts;
+    const auto add = [&](int i, std::initializer_list<std::array<float, 2>> offsets) {
+        const auto& d = donor.f[size_t(i)];
+        const auto& t = target.f[size_t(i)];
+        if (!d.valid || !t.valid) return;
+        const float kx = std::clamp(d.sx / t.sx, 0.7f, 1.4f), ky = 1.0f + (std::clamp(d.sy / t.sy, 0.7f, 1.4f) - 1.0f) * kVertical;
+        for (const auto& o : offsets) {
+            const float tx = t.mx + o[0] * kSpan * t.sx, ty = t.my + o[1] * kSpan * t.sy;
+            const float dx = d.mx + o[0] * kSpan * t.sx * kx, dy = t.my + (d.my - t.my) * kVertical + o[1] * kSpan * t.sy * ky;
+            pts.push_back({tx, ty, std::clamp(dx - tx, -kMaxShiftX, kMaxShiftX), std::clamp(dy - ty, -kMaxShiftY, kMaxShiftY)});
+        }
+    };
+    add(0, {{-1, 0}, {1, 0}});
+    add(1, {{-1, 0}, {1, 0}});
+    add(2, {{0, 0}, {-1, 0}, {1, 0}});
+    add(3, {{0, 0}, {-1, 0}, {1, 0}});
+    add(4, {{0, 0}, {-1, 0}, {1, 0}, {0, 1}});
+    add(5, {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}});
+    const size_t n = std::min(pts.size(), size_t(kLayoutMaxAnchors));
+    if (n < 4) return w;
+    // Anchors at the donor's points (target + shift): reading the swapped face at
+    // anchor - shift fetches the target's feature there.
+    std::vector<double> a(n * n), bx(n), by(n);
+    const double inv2s2 = 1.0 / (2.0 * double(w.sigma) * w.sigma);
+    for (size_t i = 0; i < n; ++i) {
+        const double xi = pts[i].tx + pts[i].dx, yi = pts[i].ty + pts[i].dy;
+        for (size_t j = 0; j < n; ++j) {
+            const double xj = pts[j].tx + pts[j].dx, yj = pts[j].ty + pts[j].dy;
+            a[i * n + j] = std::exp(-((xi - xj) * (xi - xj) + (yi - yj) * (yi - yj)) * inv2s2) + (i == j ? 1e-4 : 0.0);
+        }
+        bx[i] = pts[i].dx; by[i] = pts[i].dy;
+        w.maxShift = std::max(w.maxShift, std::hypot(pts[i].dx, pts[i].dy));
+    }
+    // Gaussian elimination, partial pivoting (symmetric positive definite + ridge).
+    for (size_t c = 0; c < n; ++c) {
+        size_t piv = c;
+        for (size_t r = c + 1; r < n; ++r) if (std::fabs(a[r * n + c]) > std::fabs(a[piv * n + c])) piv = r;
+        if (std::fabs(a[piv * n + c]) < 1e-12) return FaceSwapLayoutWarp{};
+        if (piv != c) {
+            for (size_t k = 0; k < n; ++k) std::swap(a[c * n + k], a[piv * n + k]);
+            std::swap(bx[c], bx[piv]); std::swap(by[c], by[piv]);
+        }
+        for (size_t r = c + 1; r < n; ++r) {
+            const double m = a[r * n + c] / a[c * n + c];
+            if (m == 0.0) continue;
+            for (size_t k = c; k < n; ++k) a[r * n + k] -= m * a[c * n + k];
+            bx[r] -= m * bx[c]; by[r] -= m * by[c];
+        }
+    }
+    for (size_t c = n; c-- > 0;) {
+        for (size_t k = c + 1; k < n; ++k) { bx[c] -= a[c * n + k] * bx[k]; by[c] -= a[c * n + k] * by[k]; }
+        bx[c] /= a[c * n + c]; by[c] /= a[c * n + c];
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(bx[i]) || !std::isfinite(by[i])) return FaceSwapLayoutWarp{};
+        w.anchor[i] = {pts[i].tx + pts[i].dx, pts[i].ty + pts[i].dy, float(bx[i]), float(by[i])};
+    }
+    w.count = uint32_t(n);
+    w.valid = true;
+    return w;
+}
+
+std::array<float, 2> faceSwapLayoutDisplacement(const FaceSwapLayoutWarp& w, float x, float y) {
+    float dx = 0.0f, dy = 0.0f;
+    const float inv2s2 = 1.0f / (2.0f * w.sigma * w.sigma);
+    for (uint32_t i = 0; i < w.count; ++i) {
+        const auto& a = w.anchor[i];
+        const float g = std::exp(-((x - a[0]) * (x - a[0]) + (y - a[1]) * (y - a[1])) * inv2s2);
+        dx += a[2] * g; dy += a[3] * g;
+    }
+    return {dx, dy};
+}
+
 } // namespace veyra::beauty

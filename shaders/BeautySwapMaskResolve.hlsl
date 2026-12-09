@@ -16,7 +16,10 @@
 //           (FaceSwapLooks.h faceSwapShapeProfile, same rules): per template
 //           row the parser's face run through the centre column -> tmp[64 +
 //           row] (left uv, -1 none), tmp[128 + row] (right uv); the chin
-//           (template y, -1 none) -> tmp[192]. Read back with the visibility.
+//           (template y, -1 none) -> tmp[192]; the feature layout sums
+//           (FaceSwapLooks.h faceSwapLayoutSums: per brow, eye, nose and
+//           mouth the texel count, sum x, sum y, sum x^2, sum y^2 on a 256
+//           grid) -> tmp[200 .. 229]. Read back with the visibility.
 // Parser regions kept (CelebAMask-HQ / BiSeNet ids, FaceFusion's set minus
 // glasses): skin 1, brows 2-3, eyes 4-5, nose 10, mouth 11, lips 12-13.
 // Everything else - glasses 6, ears, hair 17, hat 18, neck, cloth,
@@ -40,6 +43,25 @@ static const int kRadius = 15;
 
 bool FaceClass(uint c) { return c == 1u || c == 2u || c == 3u || c == 4u || c == 5u || (c >= 10u && c <= 13u); }
 
+uint ParserClass(uint2 p) {
+    const uint plane = pParserSize * pParserSize, index = p.y * pParserSize + p.x;
+    uint best = 0;
+    float bestValue = asfloat(Parser.Load(index * 4));
+    for (uint c = 1; c < pParserClasses; ++c) {
+        const float v = asfloat(Parser.Load((c * plane + index) * 4));
+        if (v > bestValue) { bestValue = v; best = c; }
+    }
+    return best;
+}
+// FaceSwapLooks.cpp faceSwapLayoutFeature.
+int LayoutFeature(uint c, float x) {
+    const int side = x < pShapeCx ? 0 : 1;
+    if (c == 2u || c == 3u) return side;
+    if (c == 4u || c == 5u) return 2 + side;
+    if (c == 10u) return 4;
+    if (c >= 11u && c <= 13u) return 5;
+    return -1;
+}
 float ParserFace(uint2 p) {
     const uint plane = pParserSize * pParserSize, index = p.y * pParserSize + p.x;
     uint best = 0;
@@ -56,6 +78,7 @@ float Gauss(int d) { return exp(-float(d * d) / (2.0 * 25.0)); }
 groupshared float gsSum[64];
 groupshared float gsWeight[64];
 groupshared uint gsBand[512];
+groupshared float gsLayout[64 * 30];
 
 static const int kShapeRows = 64;
 static const float kShapeY0 = 0.30, kShapeY1 = 1.0;
@@ -69,6 +92,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (pHasParser == 0u || side > 512) {
             if (gi < 64u) { Tmp.Store((64u + gi) * 4, asuint(-1.0)); Tmp.Store((128u + gi) * 4, asuint(-1.0)); }
             if (gi == 0u) Tmp.Store(192u * 4, asuint(-1.0));
+            if (gi < 30u) Tmp.Store((200u + gi) * 4, asuint(0.0));
             return;
         }
         // Row gi of the profile.
@@ -104,6 +128,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 if (gsBand[y] != 0u) { last = y; miss = 0; } else ++miss;
             }
             Tmp.Store(192u * 4, asuint(last >= 0 ? (float(last) + 0.5) / float(side) : -1.0));
+        }
+        // Feature layout: four grid rows per thread, then 30 threads add up one sum each.
+        float sums[30];
+        [unroll] for (uint k = 0; k < 30u; ++k) sums[k] = 0.0;
+        for (uint gy = gi * 4u; gy < gi * 4u + 4u; ++gy)
+            for (uint gx = 0; gx < 256u; ++gx) {
+                const float x = (float(gx) + 0.5) / 256.0, y = (float(gy) + 0.5) / 256.0;
+                const uint2 pp = min(uint2(gx, gy) * uint(side) / 256u, uint(side) - 1u);
+                const int f = LayoutFeature(ParserClass(pp), x);
+                if (f < 0) continue;
+                [unroll] for (int q = 0; q < 6; ++q) {
+                    if (q != f) continue;
+                    sums[q * 5 + 0] += 1.0; sums[q * 5 + 1] += x; sums[q * 5 + 2] += y; sums[q * 5 + 3] += x * x; sums[q * 5 + 4] += y * y;
+                }
+            }
+        [unroll] for (uint k2 = 0; k2 < 30u; ++k2) gsLayout[gi * 30u + k2] = sums[k2];
+        GroupMemoryBarrierWithGroupSync();
+        if (gi < 30u) {
+            float total = 0.0;
+            for (uint t2 = 0; t2 < 64u; ++t2) total += gsLayout[t2 * 30u + gi];
+            Tmp.Store((200u + gi) * 4, asuint(total));
         }
         return;
     }

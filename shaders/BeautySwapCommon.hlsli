@@ -21,6 +21,11 @@ static const uint kSwapLockedId = 25;  // uint: track id of the last frame
 static const uint kSwapFrames = 26;    // uint: frames since the last reset
 static const uint kSwapTargetFade = 27;// float: this frame's fade before the temporal ramp
 static const uint kSwapPoints = 28;    // 10 floats: the five fitted points, source pixels (diagnostics)
+// Feature layout warp (FaceSwapLooks.h FaceSwapLayoutWarp), written by the CPU
+// when the calibration changes: anchor count (uint), sigma, then per anchor
+// x, y, weight x, weight y from kSwapLayout + 4 (up to 24 anchors).
+static const uint kSwapLayout = 1400;
+static const uint kSwapLayoutMax = 24;
 
 // Statistics blocks (BeautySwapStats.hlsl): the target crop before the network
 // and the swapped crop after it. Values are display-linear (white = 1).

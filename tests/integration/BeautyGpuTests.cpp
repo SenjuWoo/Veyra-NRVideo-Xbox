@@ -1066,11 +1066,14 @@ BeautySettings swapNodeSettings(bool on) {
     node.swap = on;
     node.swapStrength = 1.0f;
     node.swapMatch = 0.30f;
+    if (const char* v = std::getenv("VEYRA_TEST_SWAP_POSE")) node.swapMaxPose = float(std::atof(v));
+    if (const char* v = std::getenv("VEYRA_TEST_SWAP_SHAPE")) node.swapShape = float(std::atof(v));
     return node;
 }
 engine::EnhancementSettings swapSettingsFor(bool on) {
     auto s = withBeauty(swapNodeSettings(on));
     s.beautyDetection.setSwapPackName("lucia-default");
+    if (const char* v = std::getenv("VEYRA_TEST_STABILITY")) s.beautyDetection.stability = float(std::atof(v));
     return s;
 }
 // Renders `frame` until the engine is ready, the target locked and blended for
@@ -1667,6 +1670,141 @@ int trackingEnterCase() {
     return finish(*gpu, "tracking-enter");
 }
 
+// Temporal smear: the locked face settles, then its mouth and chin change
+// (the lower face stretched 8 % down, like the mouth opening) without a cut.
+// Each frame after the change is compared with the settled result of the new
+// face: the share of the change still missing in the lower face is the smear
+// (the old face showing through the temporal smoothing and the network's
+// latency). It must be gone within a few frames.
+int swapGhostCase() {
+    if (!swapInputs("swap-ghost")) return finish(*std::make_unique<Gpu>(), "swap-ghost");
+    auto gpu = std::make_unique<Gpu>();
+    sink::RgbaImage a = loadSwapImage(swapTestDir() / "lucia" / "images.jpg");
+    check(a.width > 0, "swap-ghost: picture loads");
+    if (!a.width) return finish(*gpu, "swap-ghost");
+    AVFrame* fa = rgbaFrame(a);
+    sink::RgbaImage outA, outB, settled;
+    bool ok = fa && gpu->start(swapSettingsFor(true), a.width, a.height, false, false) && renderUntilSwapped(*gpu, fa, outA, 30, 400, true) > 0;
+    // Past the head-shape / layout calibration (60 frontal samples, then frozen),
+    // so only the per-frame path is measured.
+    for (int i = 0; ok && i < 90; ++i) ok = gpu->render(fa, false, outA);
+    const SwapRegion face = ok ? firstFace(*gpu, a.width, a.height) : SwapRegion{};
+    ok = ok && face.ok;
+    check(ok, "swap-ghost: the face locks and swaps");
+    if (!ok) { av_frame_free(&fa); return finish(*gpu, "swap-ghost"); }
+    // B: rows below the nose line stretched 8 % downwards inside the face box.
+    sink::RgbaImage b = a;
+    const int top = int(face.cy), bottom = std::min(int(a.height) - 1, int(face.cy + face.hh * 1.2));
+    const int left = std::max(0, int(face.cx - face.hw)), right = std::min(int(a.width) - 1, int(face.cx + face.hw));
+    for (int y = top; y <= bottom; ++y) {
+        const float sy = float(top) + float(y - top) / 1.08f;
+        const int y0 = int(sy), y1 = std::min(y0 + 1, bottom);
+        const float ty = sy - float(y0);
+        for (int x = left; x <= right; ++x) {
+            // Feather the band's sides so no hard seam appears.
+            const float edge = std::min(1.0f, std::min(float(x - left), float(right - x)) / float(std::max(1.0, face.hw * 0.25)));
+            for (int c = 0; c < 3; ++c) {
+                const size_t at = (size_t(y) * a.width + x) * 4 + c;
+                const float v = a.pixels[(size_t(y0) * a.width + x) * 4 + c] * (1 - ty) + a.pixels[(size_t(y1) * a.width + x) * 4 + c] * ty;
+                b.pixels[at] = uint8_t(std::lround(a.pixels[at] + (v - a.pixels[at]) * edge));
+            }
+        }
+    }
+    // The settled result of B on its own (same graph, after 40 frames of B).
+    AVFrame* fb = rgbaFrame(b);
+    std::vector<sink::RgbaImage> after;
+    for (int i = 0; ok && i < 40; ++i) {
+        sink::RgbaImage o;
+        ok = gpu->render(fb, false, o);
+        if (i < 6 || i % 8 == 7) after.push_back(o);
+        if (i == 39) settled = o;
+    }
+    // The lower face core: where A's and B's settled swaps differ.
+    to8bit(outA); to8bit(settled);
+    for (auto& o : after) to8bit(o);
+    double changeSum = 0.0;
+    size_t n = 0;
+    std::vector<double> missing(after.size(), 0.0);
+    for (int y = top; y <= bottom; ++y)
+        for (int x = int(face.cx - face.hw * 0.5); x <= int(face.cx + face.hw * 0.5); ++x) {
+            if (x < 0 || x >= int(a.width)) continue;
+            const size_t at = (size_t(y) * a.width + x) * 4;
+            double dAB = 0;
+            for (int c = 0; c < 3; ++c) dAB += std::abs(double(settled.pixels[at + c]) - outA.pixels[at + c]);
+            if (dAB < 30.0) continue;   // only pixels the change really moved
+            changeSum += dAB; ++n;
+            for (size_t k = 0; k < after.size(); ++k) {
+                double d = 0;
+                for (int c = 0; c < 3; ++c) d += std::abs(double(settled.pixels[at + c]) - after[k].pixels[at + c]);
+                missing[k] += d;
+            }
+        }
+    std::string row;
+    for (size_t k = 0; k < after.size(); ++k) row += std::format(" {:.2f}", n && changeSum > 0 ? missing[k] / changeSum : -1.0);
+    std::printf("METRIC case=swap-ghost changedPixels=%zu missingShareByFrame=%s\n", n, row.c_str());
+    check(ok && n > 200, "swap-ghost: the change moves the swapped lower face");
+    check(ok && n > 200 && after.size() >= 4 && missing[3] / changeSum < 0.25, "swap-ghost: under a quarter of the change is missing 4 frames later");
+    save("swap-ghost-frame1", after.size() > 1 ? after[1] : settled);
+    av_frame_free(&fa); av_frame_free(&fb);
+    return finish(*gpu, "swap-ghost");
+}
+
+// Visual A/B (manual, not part of the default run): every picture in
+// VEYRA_SWAP_AB_DIR is swapped from a cold start; the face crop before and
+// after is saved side by side (ab-<name>.png) with the engine's fade and pose.
+// Knobs: VEYRA_SWAP_RELIGHT / VEYRA_SWAP_EMA (engine), VEYRA_TEST_SWAP_POSE /
+// VEYRA_TEST_SWAP_SHAPE (node).
+int swapAbCase() {
+    const char* dir = std::getenv("VEYRA_SWAP_AB_DIR");
+    if (!dir || !swapInputs("swap-ab")) { std::printf("NOT RUN swap-ab: VEYRA_SWAP_AB_DIR not set\n"); return finish(*std::make_unique<Gpu>(), "swap-ab"); }
+    auto gpu = std::make_unique<Gpu>();
+    std::vector<fs::path> files;
+    for (const auto& e : fs::directory_iterator(dir)) if (e.is_regular_file()) files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+    for (const auto& path : files) {
+        sink::RgbaImage image = loadSwapImage(path);
+        if (!image.width) continue;
+        AVFrame* frame = rgbaFrame(image);
+        sink::RgbaImage plain, swapped;
+        bool ok = frame && gpu->start(engine::EnhancementSettings{}, image.width, image.height, false, false) && gpu->render(frame, true, plain) &&
+                  gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
+        const int frames = ok ? renderUntilSwapped(*gpu, frame, swapped, 20, 300, true) : -1;
+        av_frame_free(&frame);
+        const SwapRegion face = firstFace(*gpu, image.width, image.height);
+        std::vector<uint8_t> state;
+        float valid = 0, fade = -1, yaw = 0, pitch = 0, eye = 0;
+        if (gpu->readBuffer(gpu->graph->beautySwapDebug().state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state) && state.size() >= 27 * 4) {
+            const uint32_t* u = reinterpret_cast<const uint32_t*>(state.data());
+            const float* f = reinterpret_cast<const float*>(state.data());
+            valid = float(u[0]); fade = f[2]; yaw = f[22]; pitch = f[23]; eye = f[24];
+        }
+        std::printf("METRIC case=swap-ab image=%s frames=%d locked=%d applied=%d score=%.3f valid=%.0f fade=%.3f yaw=%.3f pitch=%.3f eyePx=%.1f\n",
+                    path.filename().string().c_str(), frames, gpu->graph->beautySwapLocked() ? 1 : 0, gpu->graph->beautySwapApplied() ? 1 : 0,
+                    gpu->graph->beautySwapScore(), valid, fade, yaw, pitch, eye);
+        // Locked faces turned up to ~65 degrees (yaw proxy 0.45 tan(turn)) keep the
+        // full swap at the default pose tolerance (fade from 75 degrees).
+        if (gpu->graph->beautySwapLocked() && valid > 0.5f && std::fabs(yaw) < 0.96f && !std::getenv("VEYRA_TEST_SWAP_POSE"))
+            check(fade > 0.9f, "swap-ab: " + path.filename().string() + " keeps the full swap at its head turn");
+        to8bit(plain); to8bit(swapped);
+        if (!face.ok || plain.width != swapped.width) continue;
+        const int half = int(std::max(face.hw, face.hh) * 1.7);
+        const int x0 = std::max(0, int(face.cx) - half), y0 = std::max(0, int(face.cy) - half);
+        const int x1 = std::min(int(image.width), int(face.cx) + half), y1 = std::min(int(image.height), int(face.cy) + half);
+        sink::RgbaImage sheet;
+        sheet.width = unsigned((x1 - x0) * 2); sheet.height = unsigned(y1 - y0);
+        sheet.pixels.assign(size_t(sheet.width) * sheet.height * 4, 255);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    const size_t src = (size_t(y) * image.width + x) * 4 + c;
+                    sheet.pixels[(size_t(y - y0) * sheet.width + (x - x0)) * 4 + c] = plain.pixels[src];
+                    sheet.pixels[(size_t(y - y0) * sheet.width + (x - x0) + (x1 - x0)) * 4 + c] = swapped.pixels[src];
+                }
+        save("ab-" + path.stem().string(), sheet);
+    }
+    return finish(*gpu, "swap-ab");
+}
+
 int swapShapeCase() {
     if (!swapInputs("swap-shape")) return finish(*std::make_unique<Gpu>(), "swap-shape");
     auto gpu = std::make_unique<Gpu>();
@@ -1676,6 +1814,9 @@ int swapShapeCase() {
     if (!image.width) return finish(*gpu, "swap-shape");
     AVFrame* frame = rgbaFrame(image);
     sink::RgbaImage flat, shaped;
+    // The outline warp alone first: the feature-layout warp (same slider) is
+    // held off here and checked on its own below.
+    _wputenv_s(L"VEYRA_SWAP_LAYOUT", L"0");
     bool ok = frame && gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
     if (ok) gpu->graph->setBeautySwapShapeStrength(0.0f);
     ok = ok && renderUntilSwapped(*gpu, frame, flat, 20, 400, true) > 0;
@@ -1707,6 +1848,23 @@ int swapShapeCase() {
     check(inner.pixels > 300 && inner.meanAbs < 3.0, "swap-shape: eyes, nose and mouth stay put");
     check(ring.pixels > 300 && ring.differing * 10 > ring.pixels, "swap-shape: the jaw and cheek outline moves");
     check(outer.pixels > 1000 && outer.differing == 0, "swap-shape: far outside the face nothing changes");
+    // Feature layout: the same graph with the layout warp on, against the
+    // outline-only picture. The inner face moves (eyes, nose, mouth toward the
+    // donor's layout), a little; far outside the face nothing changes.
+    _wputenv_s(L"VEYRA_SWAP_LAYOUT", L"");
+    sink::RgbaImage laid;
+    bool lok = ok && gpu->start(swapSettingsFor(true), image.width, image.height, false, false);
+    if (lok) gpu->graph->setBeautySwapShapeStrength(1.0f);
+    // Past the calibration (60 frontal samples, then frozen).
+    lok = lok && renderUntilSwapped(*gpu, frame, laid, 90, 600, true) > 0;
+    to8bit(laid);
+    const Diff lInner = lok && face.ok ? compare(laid, shaped, [&](unsigned x, unsigned y) { return dist(x, y) < 0.45; }) : Diff{};
+    const Diff lOuter = lok && face.ok ? compare(laid, shaped, [&](unsigned x, unsigned y) { return dist(x, y) > 2.2; }) : Diff{};
+    std::printf("METRIC case=swap-shape layout inner=%zu/%zu (mean %.2f max %d) outer=%zu/%zu\n", lInner.differing, lInner.pixels, lInner.meanAbs, lInner.maxDiff,
+                lOuter.differing, lOuter.pixels);
+    save("swap-shape-layout", laid);
+    check(lok && lInner.pixels > 300 && lInner.meanAbs > 0.5 && lInner.meanAbs < 25.0, "swap-shape: the feature layout moves the inner face toward the donor's, moderately");
+    check(lok && lOuter.pixels > 1000 && lOuter.differing == 0, "swap-shape: the feature layout leaves everything far outside the face alone");
     av_frame_free(&frame);
     return finish(*gpu, "swap-shape");
 }
@@ -1900,6 +2058,8 @@ std::vector<Case> cases() {
     c.push_back({"swap-looks", [] { return swapLooksCase(); }});
     c.push_back({"swap-shape", [] { return swapShapeCase(); }});
     c.push_back({"tracking-enter", [] { return trackingEnterCase(); }});
+    c.push_back({"swap-ab", [] { return swapAbCase(); }});
+    c.push_back({"swap-ghost", [] { return swapGhostCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

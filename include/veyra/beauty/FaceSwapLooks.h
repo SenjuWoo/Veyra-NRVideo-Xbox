@@ -148,4 +148,55 @@ struct FaceSwapShapeRatios {
 // target's jaw and a pointed donor chin lengthens and narrows its chin.
 FaceSwapShapeRatios faceSwapShapeRatios(const FaceSwapShapeProfile& donor, const FaceSwapShapeReference& target, float mouthY);
 
+// Feature layout transfer ("composition"): the swap network keeps the target's
+// eye spacing, brow line, nose size and mouth placement, so the swapped face
+// still sits on the target's proportions. The face parser (BiSeNet classes)
+// measures where those features are, on the donor crop once and on uncovered
+// frontal target crops (averaged, then frozen with the head-shape reference);
+// the swapped face is then warped (BeautySwapPost.hlsl) so each feature lands
+// where the donor's would be. Fixed averages, so the live expression (a smile,
+// a blink) still comes through. Template uv throughout.
+inline constexpr int kLayoutFeatures = 6;       // brow L, brow R, eye L, eye R, nose, mouth (image sides of the centre column)
+inline constexpr int kLayoutSums = 5;           // texels, sum x, sum y, sum x^2, sum y^2 (BeautySwapMaskResolve.hlsl mode 4)
+inline constexpr int kLayoutGrid = 256;         // the grid the sums are taken on
+inline constexpr int kLayoutMaxAnchors = 24;
+// Parser class (CelebAMask-HQ / BiSeNet) at template x -> feature, -1 none.
+int faceSwapLayoutFeature(int parserClass, float x, float cx);
+
+struct FaceSwapLayout {
+    struct Feature { float mx = 0, my = 0, sx = 0, sy = 0; bool valid = false; };
+    std::array<Feature, kLayoutFeatures> f{};
+    bool valid() const;                          // eyes, nose and mouth found
+};
+// From the raw sums (kLayoutFeatures x kLayoutSums, uv units).
+FaceSwapLayout faceSwapLayoutFromSums(const float* sums);
+// Sums over a square class map (`classAt(x, y)`, side x side, template space),
+// sampled on the kLayoutGrid grid exactly as the GPU pass does.
+std::array<float, kLayoutFeatures * kLayoutSums> faceSwapLayoutSums(const std::function<int(int, int)>& classAt, int side, float cx);
+
+struct FaceSwapLayoutReference {
+    std::array<FaceSwapLayout::Feature, kLayoutFeatures> sum{};
+    std::array<uint32_t, kLayoutFeatures> count{};
+    uint32_t samples = 0;
+    bool add(const FaceSwapLayout& l);           // false when it is not valid
+    FaceSwapLayout mean() const;
+    void clear() { *this = FaceSwapLayoutReference{}; }
+};
+
+// The warp handed to the paste: Gaussian RBF anchors at the donor's feature
+// points (centre and extents), each carrying (donor - target), solved so the
+// field hits every anchor exactly; it falls to zero away from the features.
+// The swapped face is read at uv - strength x D(uv).
+struct FaceSwapLayoutWarp {
+    uint32_t count = 0;
+    std::array<std::array<float, 4>, kLayoutMaxAnchors> anchor{};   // x, y, weight x, weight y
+    float sigma = 0.045f;
+    float maxShift = 0.0f;                       // largest anchor displacement (diagnostics)
+    bool valid = false;
+};
+// Feature sizes are clamped to 0.7 .. 1.4 x the target's; shifts to 0.030 uv
+// across and 0.012 uv down the face, where they also count only a third.
+FaceSwapLayoutWarp faceSwapLayoutWarp(const FaceSwapLayout& donor, const FaceSwapLayout& target);
+std::array<float, 2> faceSwapLayoutDisplacement(const FaceSwapLayoutWarp& w, float x, float y);
+
 } // namespace veyra::beauty

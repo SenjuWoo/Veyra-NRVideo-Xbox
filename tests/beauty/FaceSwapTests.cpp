@@ -513,6 +513,84 @@ static void testIdentityStep() {
     CHECK(firstHandoff >= 5);
 }
 
+// Feature layout: a synthetic class map (rectangles for brows, eyes, nose,
+// mouth) measured on the GPU's grid gives the right centres and spreads; a
+// donor with narrower-set eyes and a narrower nose yields a warp that moves
+// each target feature to the donor's spot exactly, is zero away from the
+// face's features and respects the caps.
+void testLayout() {
+    struct Box { int cls; float x0, y0, x1, y1; };
+    const auto mapOf = [](std::vector<Box> boxes) {
+        return [boxes](int x, int y) {
+            const float u = (float(x) + 0.5f) / 512.0f, v = (float(y) + 0.5f) / 512.0f;
+            for (const auto& b : boxes) if (u >= b.x0 && u < b.x1 && v >= b.y0 && v < b.y1) return b.cls;
+            return 1;   // skin
+        };
+    };
+    const float cx = 0.5f;
+    const std::vector<Box> target = {{2, 0.30f, 0.33f, 0.42f, 0.35f}, {3, 0.58f, 0.33f, 0.70f, 0.35f},
+                                     {4, 0.31f, 0.40f, 0.41f, 0.43f}, {5, 0.59f, 0.40f, 0.69f, 0.43f},
+                                     {10, 0.46f, 0.50f, 0.54f, 0.60f}, {12, 0.42f, 0.70f, 0.58f, 0.72f}, {13, 0.42f, 0.72f, 0.58f, 0.75f}};
+    const auto sums = faceSwapLayoutSums(mapOf(target), 512, cx);
+    const auto t = faceSwapLayoutFromSums(sums.data());
+    CHECK(t.valid());
+    CHECK(std::fabs(t.f[2].mx - 0.36f) < 0.004f && std::fabs(t.f[3].mx - 0.64f) < 0.004f);
+    CHECK(std::fabs(t.f[4].my - 0.55f) < 0.004f);
+    CHECK(std::fabs(t.f[5].mx - 0.50f) < 0.004f && std::fabs(t.f[5].my - 0.725f) < 0.004f);
+    // Uniform run of width 0.10 -> std 0.10 / sqrt(12).
+    CHECK(std::fabs(t.f[2].sx - 0.10f / std::sqrt(12.0f)) < 0.003f);
+    // Class labels for the two sides do not matter (mirrored parser labels).
+    std::vector<Box> mirrored = target;
+    std::swap(mirrored[2].cls, mirrored[3].cls);
+    const auto tm = faceSwapLayoutFromSums(faceSwapLayoutSums(mapOf(mirrored), 512, cx).data());
+    CHECK(std::fabs(tm.f[2].mx - t.f[2].mx) < 1e-5f);
+    // Nothing found: not valid, no warp.
+    const auto none = faceSwapLayoutFromSums(faceSwapLayoutSums([](int, int) { return 1; }, 512, cx).data());
+    CHECK(!none.valid());
+    CHECK(!faceSwapLayoutWarp(none, t).valid);
+
+    // Donor: eyes 0.02 closer each, nose 25 % narrower.
+    std::vector<Box> donor = target;
+    donor[2].x0 += 0.02f; donor[2].x1 += 0.02f; donor[3].x0 -= 0.02f; donor[3].x1 -= 0.02f;
+    donor[4].x0 = 0.47f; donor[4].x1 = 0.53f;
+    const auto d = faceSwapLayoutFromSums(faceSwapLayoutSums(mapOf(donor), 512, cx).data());
+    const auto w = faceSwapLayoutWarp(d, t);
+    CHECK(w.valid && w.count == 19);
+    // At the donor's left eye centre the face is read from the target's eye centre.
+    const auto at = [&](float x, float y) { return faceSwapLayoutDisplacement(w, x, y); };
+    const auto e = at(d.f[2].mx, d.f[2].my);
+    CHECK(std::fabs((d.f[2].mx - e[0]) - t.f[2].mx) < 0.002f);
+    CHECK(std::fabs(e[1]) < 0.002f);
+    const auto e2 = at(d.f[3].mx, d.f[3].my);
+    CHECK(std::fabs((d.f[3].mx - e2[0]) - t.f[3].mx) < 0.002f);
+    // The nose's side anchors move inwards (narrower nose).
+    const float span = 1.7f * t.f[4].sx;
+    const auto ns = at(t.f[4].mx + span * (d.f[4].sx / t.f[4].sx), t.f[4].my);
+    CHECK(ns[0] < -0.004f);
+    // Far from every feature (the forehead corner, the jaw) nothing moves.
+    for (const auto& p : {std::array<float, 2>{0.10f, 0.10f}, std::array<float, 2>{0.15f, 0.85f}, std::array<float, 2>{0.85f, 0.60f}}) {
+        const auto z = at(p[0], p[1]);
+        CHECK(std::fabs(z[0]) < 1e-3f && std::fabs(z[1]) < 1e-3f);
+    }
+    CHECK(w.maxShift <= std::hypot(0.030f, 0.012f) + 1e-5f);
+    // A wildly different parse (eyes 0.1 apart) is capped at 0.030 across.
+    std::vector<Box> wild = target;
+    wild[2].x0 += 0.10f; wild[2].x1 += 0.10f;
+    const auto ww = faceSwapLayoutWarp(faceSwapLayoutFromSums(faceSwapLayoutSums(mapOf(wild), 512, cx).data()), t);
+    CHECK(ww.valid && ww.maxShift <= std::hypot(0.030f, 0.012f) + 1e-5f);
+    // The reference averages valid samples only and drops a feature seen in
+    // under half of them.
+    FaceSwapLayoutReference ref;
+    CHECK(!ref.add(none));
+    CHECK(ref.add(t) && ref.add(t));
+    FaceSwapLayout noBrow = t;
+    noBrow.f[0].valid = false;
+    CHECK(ref.add(noBrow) && ref.add(noBrow) && ref.add(noBrow));
+    const auto mean = ref.mean();
+    CHECK(mean.valid() && !mean.f[0].valid && mean.f[1].valid);
+    CHECK(std::fabs(mean.f[2].mx - t.f[2].mx) < 1e-6f);
+}
+
 int main() {
     testPackLoad();
     testGate();
@@ -523,6 +601,7 @@ int main() {
     testLooks();
     testIdentityStep();
     testShape();
+    testLayout();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

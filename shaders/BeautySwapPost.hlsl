@@ -8,17 +8,26 @@
 // to [0.5, 2] and faded where either grid has little face coverage. Both come
 // from the same frame's crops, so they follow light changes as they happen.
 //
+// Layout: the network keeps the target's feature layout; the face is read
+// through the calibrated feature-layout warp (uv - pLayout x D(uv), Gaussian
+// RBF anchors in State at kSwapLayout) so eyes, brows, nose and mouth sit
+// where the donor's would. The masks and the light stay on the target's
+// layout (they describe the target picture).
+//
 // Temporal: the face texture lives in template space, so a still expression is
 // still there whatever the head does; an exponential average (pEma of the old
 // value) settles the network's frame-to-frame shimmer, reset on a new lock or
-// a jump of the crop.
+// a jump of the crop. Per texel the history only counts while the new value is
+// close to it: where the face really changed (a turn, the mouth opening, an
+// eye closing) the old value would smear over the new one, so its weight falls
+// to zero between a 4 % and a 15 % difference.
 #include "BeautySwapCommon.hlsli"
 
 cbuffer Params : register(b0) {
     uint pSize; uint pFaceSize; uint pHdr; uint pHasMask;
     float pScale0; float pScale1; float pScale2; float pBias0;
     float pBias1; float pBias2; float pRelight; float pEma;
-    float pEdge; uint pRelightOff; uint pHasOcc; float pPad1;
+    float pEdge; uint pRelightOff; uint pHasOcc; float pLayout;
 };
 
 // All engine buffers stay in the UAV state (ONNX Runtime needs its tensors there).
@@ -66,13 +75,32 @@ float GridRatio(float2 uv, float lumaGain) {
     return lerp(lerp(r[0], r[1], t.x), lerp(r[2], r[3], t.x), t.y);
 }
 
+float2 LayoutShift(float2 uv) {
+    const uint n = min(State.Load(kSwapLayout * 4), kSwapLayoutMax);
+    if (n == 0u || pLayout <= 0.0) return 0.0;
+    const float sigma = SwapLoadF(State, kSwapLayout + 1);
+    const float inv2s2 = 1.0 / max(2.0 * sigma * sigma, 1e-8);
+    float2 d = 0.0;
+    for (uint i = 0; i < n; ++i) {
+        const uint b = kSwapLayout + 4 + i * 4;
+        const float2 c = float2(SwapLoadF(State, b), SwapLoadF(State, b + 1));
+        const float2 e = uv - c;
+        d += float2(SwapLoadF(State, b + 2), SwapLoadF(State, b + 3)) * exp(-dot(e, e) * inv2s2);
+    }
+    // Measured on frontal faces: it fades out as the head turns (25 to 60 degrees,
+    // the yaw proxy is ~0.45 tan(turn), BeautySwapAlign.hlsl).
+    const float turn = degrees(atan(abs(SwapLoadF(State, kSwapYaw)) / 0.45));
+    return d * pLayout * (1.0 - smoothstep(25.0, 60.0, turn));
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= pFaceSize || id.y >= pFaceSize) return;
     if (State.Load(kSwapValid * 4) == 0u) return;   // keep the last face; the paste fades it out
     const float2 uv = (float2(id.xy) + 0.5) / float(pFaceSize);
     // Bilinear read of the network output at this template point.
-    const float2 q = uv * float(pSize) - 0.5;
+    const float2 netUv = uv - LayoutShift(uv);
+    const float2 q = netUv * float(pSize) - 0.5;
     const int2 q0 = int2(floor(q));
     const float2 t = q - float2(q0);
     const float3 raw = lerp(lerp(Texel(q0), Texel(q0 + int2(1, 0)), t.x), lerp(Texel(q0 + int2(0, 1)), Texel(q0 + int2(1, 1)), t.x), t.y);
@@ -92,7 +120,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     const float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     float alpha = smoothstep(0.0, pEdge, edge);
     if (pHasMask != 0u) {
-        const float m = lerp(lerp(MaskTexel(q0), MaskTexel(q0 + int2(1, 0)), t.x), lerp(MaskTexel(q0 + int2(0, 1)), MaskTexel(q0 + int2(1, 1)), t.x), t.y);
+        const float2 qm = uv * float(pSize) - 0.5;
+        const int2 m0 = int2(floor(qm));
+        const float2 tm = qm - float2(m0);
+        const float m = lerp(lerp(MaskTexel(m0), MaskTexel(m0 + int2(1, 0)), tm.x), lerp(MaskTexel(m0 + int2(0, 1)), MaskTexel(m0 + int2(1, 1)), tm.x), tm.y);
         alpha *= saturate(m);
     }
     if (pHasOcc != 0u) {
@@ -104,7 +135,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         alpha *= saturate(lerp(lerp(OccTexel(o0), OccTexel(o0 + int2(1, 0)), to.x), lerp(OccTexel(o0 + int2(0, 1)), OccTexel(o0 + int2(1, 1)), to.x), to.y));
     }
     float4 result = float4(max(c, 0.0), alpha);
-    if (State.Load(kSwapReset * 4) == 0u && State.Load(kSwapFrames * 4) > 0u)
-        result = lerp(result, Face[id.xy], pEma);
+    if (State.Load(kSwapReset * 4) == 0u && State.Load(kSwapFrames * 4) > 0u) {
+        const float4 history = Face[id.xy];
+        const float3 d = abs(result.rgb - history.rgb) / max(max(result.rgb, history.rgb), 0.05);
+        const float change = max(max(d.r, d.g), max(d.b, abs(result.a - history.a)));
+        result = lerp(result, history, pEma * (1.0 - smoothstep(0.04, 0.15, change)));
+    }
     Face[id.xy] = result;
 }
