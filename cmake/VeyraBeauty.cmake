@@ -16,6 +16,7 @@ target_sources(veyra_pipeline PRIVATE
   src/beauty/FaceSwapPack.cpp
   src/beauty/FaceSwapModels.cpp
   src/beauty/FaceSwapGate.cpp
+  src/beauty/FaceSwapTarget.cpp
   src/beauty/FaceSwapLooks.cpp
   src/beauty/FaceSwapScorer.cpp
   src/beauty/FaceSwapEngine.cpp

@@ -1,0 +1,204 @@
+#include "veyra/beauty/FaceSwapTarget.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace veyra::beauty {
+namespace {
+// Present ids without zeros and duplicates, in caller order (the order breaks
+// candidate ties, so it must be kept).
+void uniqueIds(std::span<const uint32_t> present, std::vector<uint32_t>& out) {
+    out.clear();
+    for (uint32_t id : present)
+        if (id != 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+}
+
+bool contains(const std::vector<uint32_t>& ids, uint32_t id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+}
+
+void FaceSwapTarget::setProfile(std::shared_ptr<const FaceSwapProfile> profile) {
+    profile_ = std::move(profile);
+    reset();
+}
+
+void FaceSwapTarget::reset() {
+    tracks_.clear();
+    lockedId_ = 0;
+    newestId_ = 0;
+    decision_ = FaceSwapTargetDecision{};
+}
+
+FaceSwapTarget::Scores FaceSwapTarget::score(const FaceSwapEmbedding& embedding) const {
+    Scores scores;
+    if (!profile_) return scores;
+    for (const FaceSwapEmbedding& p : profile_->positive) scores.positive = std::max(scores.positive, faceSwapCosine(embedding, p));
+    if (!profile_->negative.empty()) {
+        scores.negative = -1.0f;
+        for (const FaceSwapEmbedding& n : profile_->negative) scores.negative = std::max(scores.negative, faceSwapCosine(embedding, n));
+    }
+    return scores;
+}
+
+FaceSwapTarget::Track* FaceSwapTarget::find(uint32_t id) {
+    for (Track& track : tracks_)
+        if (track.id == id) return &track;
+    return nullptr;
+}
+
+const FaceSwapTarget::Track* FaceSwapTarget::find(uint32_t id) const {
+    for (const Track& track : tracks_)
+        if (track.id == id) return &track;
+    return nullptr;
+}
+
+FaceSwapTarget::Track& FaceSwapTarget::touch(uint32_t id, double ptsMs) {
+    newestId_ = std::max(newestId_, id);
+    if (Track* existing = find(id)) return *existing;
+    if (tracks_.size() >= config_.maxTracks) {
+        // Bounded state: the face gone longest makes room; the locked one stays
+        // even when it is the oldest (it may be held through an absence).
+        auto oldest = tracks_.end();
+        for (auto it = tracks_.begin(); it != tracks_.end(); ++it)
+            if (it->id != lockedId_ && (oldest == tracks_.end() || it->lastSeenMs < oldest->lastSeenMs)) oldest = it;
+        if (oldest != tracks_.end()) tracks_.erase(oldest);
+    }
+    Track track;
+    track.id = id;
+    track.lastSeenMs = ptsMs;
+    track.lastScoredMs = ptsMs;
+    tracks_.push_back(track);
+    return tracks_.back();
+}
+
+FaceSwapVerdict FaceSwapTarget::observe(const FaceSwapObservation& o) {
+    if (!profile_ || o.trackId == 0) return FaceSwapVerdict::Neutral;
+    const FaceSwapProfile& profile = *profile_;
+    const Scores s = score(o.embedding);
+    const float sp = s.positive, sn = s.negative, m = sp - sn;
+    const float strong = profile.strong + strictness_, accept = profile.accept + strictness_;
+    // Profiles, blur, tiny faces and non-faces (low recognizer norm) score low
+    // for anyone, the target included: only a crop the recognizer can read
+    // well may count against a track.
+    const bool trust = o.norm >= config_.minNorm && o.eyeRatio >= config_.minEyeRatio &&
+                       o.sharpness >= config_.minSharpness && o.facePx >= config_.minFacePx;
+    Track& track = touch(o.trackId, o.ptsMs);
+
+    FaceSwapVerdict verdict = FaceSwapVerdict::Neutral;
+    if (sn >= profile.alike && m <= config_.alikeMargin) {
+        // Closer to a known look-alike than to any look of the target.
+        verdict = FaceSwapVerdict::LookAlike;
+    } else if (sp >= strong && m >= profile.margin) {
+        verdict = FaceSwapVerdict::Strong;
+    } else if (sp >= accept && m >= profile.margin) {
+        verdict = FaceSwapVerdict::Accept;
+    } else if (trust && sp <= profile.reject) {
+        // A clear miss right after a very different embedding on the same
+        // track is the tracker handing the id to another face, not the target
+        // looking unlike herself: the old evidence no longer applies.
+        const bool broken = track.hasLast && faceSwapCosine(o.embedding, track.last) < config_.chainBreak;
+        verdict = broken ? FaceSwapVerdict::Break : FaceSwapVerdict::Reject;
+    }
+
+    const float emax = config_.evidenceMax;
+    switch (verdict) {
+    case FaceSwapVerdict::Strong: track.e = std::min(emax, std::max(track.e, 0.0f) + 2.0f); break;
+    case FaceSwapVerdict::Accept: track.e = std::min(emax, track.e + 1.0f); break;
+    case FaceSwapVerdict::LookAlike: track.e = -emax; break;
+    case FaceSwapVerdict::Break: track.e = std::min(track.e, -1.0f); break;
+    case FaceSwapVerdict::Reject: track.e = std::max(-emax, track.e - 2.0f); break;
+    case FaceSwapVerdict::Neutral: break;
+    }
+    // The chain reference skips non-face crops (low norm) that said nothing,
+    // so one garbage crop cannot fake a break on the next real one.
+    if (verdict != FaceSwapVerdict::Neutral || o.norm >= config_.minNorm) {
+        track.last = o.embedding;
+        track.hasLast = true;
+    }
+    track.sp = sp;
+    track.scored = true;
+    ++track.n;
+    track.lastScoredMs = o.ptsMs;
+    track.lastSeenMs = o.ptsMs;
+    return verdict;
+}
+
+const FaceSwapTargetDecision& FaceSwapTarget::update(std::span<const uint32_t> present, double ptsMs) {
+    std::vector<uint32_t> ids;
+    uniqueIds(present, ids);
+    for (uint32_t id : ids) touch(id, ptsMs).lastSeenMs = ptsMs;
+    std::erase_if(tracks_, [&](const Track& t) { return t.id != lockedId_ && ptsMs - t.lastSeenMs > config_.forgetMs; });
+
+    if (lockedId_ != 0) {
+        const Track* locked = find(lockedId_);
+        const bool here = contains(ids, lockedId_);
+        if (!locked || locked->e <= 0.0f ||
+            (!here && (config_.holdMs <= 0.0 || ptsMs - locked->lastSeenMs > config_.holdMs)))
+            lockedId_ = 0;
+    }
+
+    const Track* candidate = nullptr;
+    for (uint32_t id : ids) {
+        const Track* t = find(id);
+        if (!t || t->e < config_.lockAt) continue;
+        if (!candidate || t->e > candidate->e || (t->e == candidate->e && t->sp > candidate->sp)) candidate = t;
+    }
+    if (candidate) {
+        const Track* locked = lockedId_ ? find(lockedId_) : nullptr;
+        // A clear lead is needed to take an existing lock: two faces scoring
+        // alike must not trade it every few observations.
+        if (!locked || candidate->e > locked->e + config_.switchLead) lockedId_ = candidate->id;
+    }
+
+    decision_ = FaceSwapTargetDecision{};
+    decision_.lockedId = lockedId_;
+    decision_.faces = uint32_t(ids.size());
+    decision_.state = lockedId_ ? FaceSwapTargetState::Locked
+                    : ids.empty() ? FaceSwapTargetState::NoFaces : FaceSwapTargetState::Searching;
+    if (const Track* locked = lockedId_ ? find(lockedId_) : nullptr) {
+        decision_.score = locked->sp;
+        decision_.evidence = locked->e;
+    }
+    for (uint32_t id : ids)
+        if (const Track* t = find(id)) decision_.bestScore = std::max(decision_.bestScore, t->sp);
+    return decision_;
+}
+
+void FaceSwapTarget::schedule(std::span<const uint32_t> present, double ptsMs, size_t budget, std::vector<uint32_t>& out) const {
+    out.clear();
+    std::vector<uint32_t> ids;
+    uniqueIds(present, ids);
+    // Urgency classes: unknown faces first (nothing is known about them), then
+    // the lock (a wrong lock is the visible error), then undecided tracks, then
+    // re-checks of decided ones at their slower cadences.
+    struct Due { int rank; double key; uint32_t id; };
+    std::vector<Due> due;
+    for (uint32_t id : ids) {
+        const Track* t = find(id);
+        if (!t || !t->scored) {
+            due.push_back({0, -double(id), id});
+            continue;
+        }
+        if (id == lockedId_) {
+            if (t->lastScoredMs + config_.verifyLockedMs <= ptsMs) due.push_back({1, 0.0, id});
+        } else if (std::fabs(t->e) < config_.lockAt) {
+            due.push_back({2, t->lastScoredMs, id});
+        } else {
+            const double at = t->lastScoredMs + (t->e >= config_.lockAt ? config_.verifiedMs : config_.rejectedMs);
+            if (at <= ptsMs) due.push_back({3, at - ptsMs, id});   // most overdue first
+        }
+    }
+    std::stable_sort(due.begin(), due.end(), [](const Due& a, const Due& b) {
+        return a.rank != b.rank ? a.rank < b.rank : a.key < b.key;
+    });
+    for (size_t i = 0; i < due.size() && out.size() < budget; ++i) out.push_back(due[i].id);
+}
+
+float FaceSwapTarget::evidence(uint32_t trackId) const {
+    const Track* t = find(trackId);
+    return t ? t->e : 0.0f;
+}
+
+} // namespace veyra::beauty

@@ -3,14 +3,23 @@
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapPack.h"
+#include "veyra/beauty/FaceSwapTarget.h"
 #include "veyra/engine/BeautySettings.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace veyra::beauty;
@@ -630,6 +639,330 @@ void testLayout() {
     CHECK(std::fabs(mean.f[2].mx - t.f[2].mx) < 1e-6f);
 }
 
+// Target choice ("who to swap"). Synthetic embeddings with exact cosines:
+// axis 0 is the target's look (the positive gallery), axis 1 a known
+// look-alike (the negative gallery); the remainder goes to a filler axis so
+// the vector stays unit length (different fillers = unrelated faces).
+static FaceSwapEmbedding targetFace(float positive, float negative, int filler = 2) {
+    FaceSwapEmbedding e{};
+    e[0] = positive;
+    e[1] = negative;
+    e[size_t(filler)] = std::sqrt(std::max(0.0f, 1.0f - positive * positive - negative * negative));
+    return e;
+}
+
+// Defaults: a clear, frontal, sharp, large face (trustworthy).
+static FaceSwapObservation sighting(uint32_t id, const FaceSwapEmbedding& e, double ptsMs, float norm = 22.0f,
+                                    float eye = 0.40f, float sharp = 2.0f, float px = 120.0f) {
+    FaceSwapObservation o;
+    o.trackId = id;
+    o.embedding = e;
+    o.norm = norm;
+    o.eyeRatio = eye;
+    o.sharpness = sharp;
+    o.facePx = px;
+    o.ptsMs = ptsMs;
+    return o;
+}
+
+static FaceSwapTarget makeTarget(const FaceSwapTarget::Config& config = {}) {
+    auto profile = std::make_shared<FaceSwapProfile>();
+    profile->positive.push_back(targetFace(1.0f, 0.0f));
+    profile->negative.push_back(targetFace(0.0f, 1.0f));
+    FaceSwapTarget target;
+    target.configure(config);
+    target.setProfile(profile);
+    return target;
+}
+
+static const FaceSwapTargetDecision& step(FaceSwapTarget& target, std::vector<uint32_t> present, double ptsMs) {
+    return target.update(present, ptsMs);
+}
+
+static void testTarget() {
+    const auto strongLook = targetFace(0.60f, 0.0f);
+    const auto acceptLook = targetFace(0.35f, 0.0f);
+    const auto lowLook = targetFace(0.05f, 0.0f);    // same filler as strongLook: chain cosine ~0.83
+    {   // Scores and the empty-gallery conventions.
+        auto t = makeTarget();
+        const auto s = t.score(targetFace(0.6f, 0.2f));
+        CHECK(near(s.positive, 0.6f, 1e-5f) && near(s.negative, 0.2f, 1e-5f));
+        auto onlyPositive = std::make_shared<FaceSwapProfile>();
+        onlyPositive->positive.push_back(targetFace(1.0f, 0.0f));
+        FaceSwapTarget p;
+        p.setProfile(onlyPositive);
+        CHECK(p.score(targetFace(0.6f, 0.2f)).negative == 0.0f);
+        FaceSwapTarget none;
+        CHECK(none.score(strongLook).positive == -1.0f);
+        CHECK(none.observe(sighting(1, strongLook, 0.0)) == FaceSwapVerdict::Neutral);
+        CHECK(step(none, {1}, 0.0).lockedId == 0);
+        CHECK(t.observe(sighting(0, strongLook, 0.0)) == FaceSwapVerdict::Neutral);   // id 0 is ignored
+        CHECK(t.newestKnownId() == 0);
+        CHECK(step(t, {}, 0.0).state == FaceSwapTargetState::NoFaces);
+    }
+    {   // One strong observation locks; leaving the picture unlocks (holdMs 0).
+        auto t = makeTarget();
+        CHECK(t.observe(sighting(1, strongLook, 0.0)) == FaceSwapVerdict::Strong);
+        const auto& d = step(t, {1, 1, 0}, 0.0);
+        CHECK(d.lockedId == 1 && d.state == FaceSwapTargetState::Locked && near(d.evidence, 2.0f) &&
+              near(d.score, 0.60f, 1e-5f) && d.faces == 1);
+        CHECK(step(t, {}, 100.0).lockedId == 0);
+    }
+    {   // One accept does not lock, two do.
+        auto t = makeTarget();
+        CHECK(t.observe(sighting(1, acceptLook, 0.0)) == FaceSwapVerdict::Accept);
+        const auto& d = step(t, {1}, 0.0);
+        CHECK(d.lockedId == 0 && d.state == FaceSwapTargetState::Searching && near(d.bestScore, 0.35f, 1e-5f));
+        CHECK(t.observe(sighting(1, acceptLook, 100.0)) == FaceSwapVerdict::Accept);
+        CHECK(step(t, {1}, 100.0).lockedId == 1);
+    }
+    {   // A known look-alike never locks, even at a strong positive score, and
+        // unlocks a locked track at once.
+        auto t = makeTarget();
+        const auto alike = targetFace(0.42f, 0.80f);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(t.observe(sighting(2, alike, 100.0 * i)) == FaceSwapVerdict::LookAlike);
+            CHECK(step(t, {2}, 100.0 * i).lockedId == 0);
+        }
+        CHECK(near(t.evidence(2), -4.0f));
+        t.observe(sighting(1, strongLook, 400.0));
+        t.observe(sighting(1, strongLook, 500.0));
+        CHECK(step(t, {1, 2}, 500.0).lockedId == 1 && near(t.evidence(1), 4.0f));
+        CHECK(t.observe(sighting(1, alike, 600.0)) == FaceSwapVerdict::LookAlike);
+        CHECK(step(t, {1, 2}, 600.0).lockedId == 0 && near(t.evidence(1), -4.0f));
+    }
+    {   // Untrustworthy low scores (non-face, profile, blur, tiny) say nothing.
+        auto t = makeTarget();
+        t.observe(sighting(1, strongLook, 0.0));
+        t.observe(sighting(1, strongLook, 100.0));
+        CHECK(step(t, {1}, 100.0).lockedId == 1);
+        CHECK(t.observe(sighting(1, lowLook, 200.0, 10.0f)) == FaceSwapVerdict::Neutral);
+        CHECK(t.observe(sighting(1, lowLook, 300.0, 22.0f, 0.20f)) == FaceSwapVerdict::Neutral);
+        CHECK(t.observe(sighting(1, lowLook, 400.0, 22.0f, 0.40f, 0.3f)) == FaceSwapVerdict::Neutral);
+        CHECK(t.observe(sighting(1, lowLook, 500.0, 22.0f, 0.40f, 2.0f, 20.0f)) == FaceSwapVerdict::Neutral);
+        const auto& d = step(t, {1}, 500.0);
+        CHECK(d.lockedId == 1 && near(d.evidence, 4.0f));
+    }
+    {   // Two trustworthy rejects take a full lock 4 -> 2 -> 0 and unlock it; one does not.
+        auto t = makeTarget();
+        t.observe(sighting(1, strongLook, 0.0));
+        t.observe(sighting(1, strongLook, 100.0));
+        CHECK(step(t, {1}, 100.0).lockedId == 1);
+        CHECK(t.observe(sighting(1, lowLook, 200.0)) == FaceSwapVerdict::Reject);
+        CHECK(step(t, {1}, 200.0).lockedId == 1 && near(t.evidence(1), 2.0f));
+        CHECK(t.observe(sighting(1, lowLook, 300.0)) == FaceSwapVerdict::Reject);
+        CHECK(step(t, {1}, 300.0).lockedId == 0 && near(t.evidence(1), 0.0f));
+    }
+    {   // Chain break: a trustworthy miss unlike the previous embedding is
+        // another face on the same id - evidence to -1, unlocked at once.
+        auto t = makeTarget();
+        t.observe(sighting(1, strongLook, 0.0));
+        t.observe(sighting(1, strongLook, 100.0));
+        CHECK(step(t, {1}, 100.0).lockedId == 1);
+        CHECK(t.observe(sighting(1, targetFace(0.05f, 0.0f, 3), 200.0)) == FaceSwapVerdict::Break);
+        CHECK(near(t.evidence(1), -1.0f));
+        CHECK(step(t, {1}, 200.0).lockedId == 0);
+    }
+    {   // A second verified track takes the lock only with a lead above switchLead.
+        auto t = makeTarget();
+        t.observe(sighting(1, acceptLook, 0.0));
+        t.observe(sighting(1, acceptLook, 0.0));
+        CHECK(step(t, {1, 2}, 0.0).lockedId == 1);
+        for (int i = 1; i <= 3; ++i) {
+            t.observe(sighting(2, acceptLook, 100.0 * i));
+            CHECK(step(t, {1, 2}, 100.0 * i).lockedId == 1);   // 1, 2, 3 vs 2: no clear lead
+        }
+        t.observe(sighting(2, acceptLook, 400.0));
+        CHECK(step(t, {1, 2}, 400.0).lockedId == 2);           // 4 > 2 + 1
+    }
+    {   // holdMs keeps the lock through a short absence and drops it after.
+        FaceSwapTarget::Config config;
+        config.holdMs = 500.0;
+        auto t = makeTarget(config);
+        t.observe(sighting(1, strongLook, 0.0));
+        CHECK(step(t, {1}, 0.0).lockedId == 1);
+        const auto& held = step(t, {}, 300.0);
+        CHECK(held.lockedId == 1 && held.state == FaceSwapTargetState::Locked && held.faces == 0);
+        CHECK(step(t, {2}, 400.0).lockedId == 1);
+        const auto& dropped = step(t, {}, 600.0);
+        CHECK(dropped.lockedId == 0 && dropped.state == FaceSwapTargetState::NoFaces);
+    }
+    {   // reset() clears evidence, lock and the newest id.
+        auto t = makeTarget();
+        t.observe(sighting(7, strongLook, 0.0));
+        CHECK(step(t, {3, 7}, 0.0).lockedId == 7 && t.newestKnownId() == 7);
+        step(t, {9}, 100.0);
+        CHECK(t.newestKnownId() == 9);
+        t.reset();
+        CHECK(t.decision().lockedId == 0 && t.decision().state == FaceSwapTargetState::NoFaces);
+        CHECK(t.evidence(7) == 0.0f && t.newestKnownId() == 0);
+        CHECK(step(t, {7}, 200.0).lockedId == 0);
+    }
+    {   // Strictness raises strong and accept.
+        auto t = makeTarget();
+        t.setStrictness(0.10f);
+        CHECK(t.observe(sighting(1, acceptLook, 0.0)) == FaceSwapVerdict::Neutral);
+        CHECK(t.observe(sighting(1, targetFace(0.45f, 0.0f), 100.0)) == FaceSwapVerdict::Accept);
+        t.setStrictness(0.0f);
+        CHECK(t.observe(sighting(1, acceptLook, 200.0)) == FaceSwapVerdict::Accept);
+    }
+    {   // Schedule: unknown faces first (newest first), then the lock every
+        // 50 ms, undecided tracks by age, verified (250 ms) and rejected
+        // (1000 ms) re-checks by how overdue they are; truncated to the budget.
+        auto t = makeTarget();
+        t.observe(sighting(1, strongLook, 0.0));    // locked
+        t.observe(sighting(6, strongLook, 0.0));    // verified, no lead over 1
+        t.observe(sighting(3, lowLook, 0.0));       // rejected (-2)
+        t.observe(sighting(4, acceptLook, 0.0));    // undecided (1)
+        t.observe(sighting(7, acceptLook, 5.0));    // undecided, scored later
+        const std::vector<uint32_t> present{1, 2, 3, 7, 4, 5, 6};
+        CHECK(t.update(present, 10.0).lockedId == 1);
+        std::vector<uint32_t> order;
+        t.schedule(present, 20.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 4, 7}));
+        t.schedule(present, 60.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7}));
+        t.schedule(present, 60.0, 2, order);
+        CHECK((order == std::vector<uint32_t>{5, 2}));
+        t.schedule(present, 250.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 6}));
+        t.schedule(present, 1000.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 6, 3}));
+        t.schedule({}, 1000.0, 16, order);
+        CHECK(order.empty());
+    }
+}
+
+// Replay of recognizer traces recorded on real footage; the expected counts
+// come from the reference prototype of the same logic.
+static std::vector<uint8_t> readAll(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+template <typename T> static T readLe(const uint8_t* p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));   // x64 is little-endian like the files
+    return v;
+}
+
+static bool loadTargetProfile(const fs::path& path, FaceSwapProfile& out) {
+    const auto data = readAll(path);
+    if (data.size() < 40 || std::memcmp(data.data(), "VPRF", 4) != 0 || readLe<uint32_t>(&data[4]) != 1) return false;
+    const uint32_t nP = readLe<uint32_t>(&data[8]), nN = readLe<uint32_t>(&data[12]);
+    if (data.size() != 36 + (size_t(nP) + nN) * 512 * 4) return false;
+    out.strong = readLe<float>(&data[16]);
+    out.accept = readLe<float>(&data[20]);
+    out.reject = readLe<float>(&data[24]);
+    out.margin = readLe<float>(&data[28]);
+    out.alike = readLe<float>(&data[32]);
+    const uint8_t* p = &data[36];
+    out.positive.resize(nP);
+    out.negative.resize(nN);
+    for (auto& e : out.positive) { std::memcpy(e.data(), p, 512 * 4); p += 512 * 4; }
+    for (auto& e : out.negative) { std::memcpy(e.data(), p, 512 * 4); p += 512 * 4; }
+    return true;
+}
+
+static void testTargetReplay() {
+    wchar_t* env = nullptr;
+    size_t envLength = 0;
+    fs::path root;
+    if (_wdupenv_s(&env, &envLength, L"VEYRA_SWAP_TEST_DIR") == 0 && env) root = env;
+    std::free(env);
+    if (root.empty()) { std::printf("NOT RUN target-replay: VEYRA_SWAP_TEST_DIR is not set\n"); return; }
+    struct Expected { const char* clip; int wrongOther, wrongAlike, lockedUnknown, covered, lucia, luciaTracks, neverLocked; };
+    const Expected expected[] = {
+        {"eZsu", 0, 0, 50, 1590, 1604, 61, 0},
+        {"fz4s", 0, 0, 0, 219, 225, 10, 0},
+        {"7yL8", 0, 0, 4, 35, 47, 10, 4},
+        {"YOxD", 0, 0, 35, 394, 417, 22, 0},
+    };
+    const fs::path bench = root / "bench";
+    std::error_code ec;
+    for (const char* name : {"profile.vprof", "eZsu.vobs", "fz4s.vobs", "7yL8.vobs", "YOxD.vobs"}) {
+        if (!fs::is_regular_file(bench / name, ec)) {
+            std::printf("NOT RUN target-replay: %s missing in %s\n", name, bench.string().c_str());
+            return;
+        }
+    }
+    auto profile = std::make_shared<FaceSwapProfile>();
+    CHECK(loadTargetProfile(bench / "profile.vprof", *profile));
+    if (profile->positive.empty()) return;
+
+    constexpr size_t kRecord = 2076;
+    struct Record { uint32_t frame, track; int32_t who; float norm, sharp, eye, px; const uint8_t* emb; };
+    for (const Expected& ex : expected) {
+        const auto data = readAll(bench / (std::string(ex.clip) + ".vobs"));
+        const bool header = data.size() >= 12 && std::memcmp(data.data(), "VOBS", 4) == 0 && readLe<uint32_t>(&data[4]) == 1;
+        const size_t count = header ? readLe<uint32_t>(&data[8]) : 0;
+        CHECK(header && data.size() == 12 + count * kRecord);
+        if (!header || data.size() != 12 + count * kRecord) continue;
+        const auto record = [&](size_t i) {
+            const uint8_t* p = &data[12 + i * kRecord];
+            return Record{readLe<uint32_t>(p), readLe<uint32_t>(p + 4), readLe<int32_t>(p + 8), readLe<float>(p + 12),
+                          readLe<float>(p + 16), readLe<float>(p + 20), readLe<float>(p + 24), p + 28};
+        };
+
+        FaceSwapTarget target;
+        target.setProfile(profile);   // default Config: holdMs 0
+        int wrongOther = 0, wrongAlike = 0, lockedUnknown = 0, covered = 0, lucia = 0;
+        std::map<uint32_t, uint32_t> observations;   // track -> records so far
+        std::map<uint32_t, uint32_t> firstLock;      // target track -> observations when first locked (0: never)
+        std::vector<Record> frame;
+        std::vector<uint32_t> present;
+        FaceSwapObservation o;
+        for (size_t i = 0; i < count;) {
+            frame.clear();
+            present.clear();
+            const uint32_t f = record(i).frame;
+            for (; i < count && record(i).frame == f; ++i) frame.push_back(record(i));
+            const double ptsMs = double(f) * 100.0;
+            for (const Record& r : frame) {
+                o.trackId = r.track;
+                std::memcpy(o.embedding.data(), r.emb, 512 * 4);
+                o.norm = r.norm;
+                o.sharpness = r.sharp;
+                o.eyeRatio = r.eye;
+                o.facePx = r.px;
+                o.ptsMs = ptsMs;
+                target.observe(o);
+                present.push_back(r.track);
+                ++observations[r.track];
+            }
+            const uint32_t locked = target.update(present, ptsMs).lockedId;
+            for (const Record& r : frame) {
+                if (r.who == 1) {
+                    uint32_t& first = firstLock[r.track];
+                    if (first == 0 && locked == r.track) first = observations[r.track];
+                    if (r.eye >= 0.25f && r.px >= 40.0f) {
+                        ++lucia;
+                        if (locked == r.track) ++covered;
+                    }
+                }
+                if (locked == r.track) {
+                    if (r.who == -1) ++wrongOther;
+                    else if (r.who == 2) ++wrongAlike;
+                    else if (r.who == 0) ++lockedUnknown;
+                }
+            }
+        }
+        int neverLocked = 0;
+        for (const auto& [track, first] : firstLock)
+            if (first == 0) ++neverLocked;
+        const int luciaTracks = int(firstLock.size());
+        std::printf("METRIC target-replay clip=%s wrongOther=%d wrongAlike=%d lockedUnknown=%d covered=%d lucia=%d luciaTracks=%d neverLocked=%d\n",
+                    ex.clip, wrongOther, wrongAlike, lockedUnknown, covered, lucia, luciaTracks, neverLocked);
+        CHECK(wrongOther == ex.wrongOther);
+        CHECK(wrongAlike == ex.wrongAlike);
+        CHECK(lockedUnknown == ex.lockedUnknown);
+        CHECK(covered == ex.covered);
+        CHECK(lucia == ex.lucia);
+        CHECK(luciaTracks == ex.luciaTracks);
+        CHECK(neverLocked == ex.neverLocked);
+    }
+}
+
 int main() {
     testPackLoad();
     testGate();
@@ -642,6 +975,8 @@ int main() {
     testIdentityStep();
     testShape();
     testLayout();
+    testTarget();
+    testTargetReplay();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
