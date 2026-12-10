@@ -35,7 +35,7 @@ foreach(kernel Crop Conv Depthwise Pointwise Decode)
 endforeach()
 # Face tracking, the node passes (region, statistics, blur, apply, swap) and the
 # swap engine (align, pack, statistics, post, identity request: select, crop, sharpness).
-foreach(stage Track Roi Stats Blur Apply Swap SwapAlign SwapPack SwapStats SwapPost SwapSelect SwapEmbed SwapSharp SwapMaskPrep SwapMaskResolve)
+foreach(stage Track TrackLook Roi Stats Blur Apply Swap SwapAlign SwapPack SwapStats SwapPost SwapSelect SwapEmbed SwapSharp SwapMaskPrep SwapMaskResolve)
   string(TOLOWER "${stage}" lower)
   veyra_add_compute_shader(veyra_shader_beauty_${lower} Beauty${stage})
   add_dependencies(veyra_pipeline veyra_shader_beauty_${lower})

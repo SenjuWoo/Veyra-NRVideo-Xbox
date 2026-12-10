@@ -167,9 +167,6 @@ public:
     // wait): the caller's frame tag (Frame::tag), the valid flag and the fade.
     // False before such an output (or without occlusion masks).
     struct SwapState { uint64_t tag = 0; bool valid = false; float fade = 0.0f; };
-    // faceVisibility(), but -1 when that output's frame did not draw the swap
-    // (its swap state invalid: the mask was not on the face).
-    float drawnFaceVisibility() const;
     bool swapState(SwapState& out) const;
     // Head-shape transfer for the paste: donor / target outline width per
     // template row bin and the mouth-to-chin ratio (FaceSwapLooks.h), plus the

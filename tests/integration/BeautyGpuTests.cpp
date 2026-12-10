@@ -1453,7 +1453,8 @@ double identityCosine(OrtSession* rec, const sink::RgbaImage& img, const float* 
 // Each variant is checked twice: the lock carried over from the plain face
 // (the face changes while tracked: no reset) and a fresh lock on the variant.
 // Occluder pixels must keep the game's picture; uncovered face pixels must
-// carry the swap.
+// carry the swap; after a carried run the plain face must get the swap back
+// within a bounded number of frames.
 struct FivePoints { double x[5] = {}, y[5] = {}; bool ok = false; };
 FivePoints swapPoints(Gpu& gpu) {
     FivePoints p;
@@ -1607,18 +1608,42 @@ int swapOcclusionCase() {
             check(gpu->graph->beautySwapHandoffs() == 0, what0(b.tag, kind, fresh) + ": no handoff unlock on the target");
             save(std::string("swap-occlusion-") + b.tag + "-" + kind + (fresh ? "-fresh" : "-carried"), o8);
             const std::string what = std::string("swap-occlusion: ") + b.tag + " " + kind + (fresh ? " (fresh lock)" : " (lock carried)");
-            // The full-face mask hides most identity cues, and the low base sits
-            // near the threshold: those fresh locks are reported, not required
-            // (the carried lock always is).
-            // A look the gate learned during the carried run must make the fresh
-            // lock (glasses, bangs, weight: the face stays mostly visible).
-            const bool lockRequired = !fresh || (b.strict && std::string(kind) != "mask") || (learnedCarried > 0 && std::string(kind) != "mask");
+            // What the product guarantees under an occluder: wherever the swap is
+            // drawn, the occluder's pixels stay the game's (checked whenever it is
+            // applied), and once the occluder is gone the swap is back within
+            // kBackFrames frames (checked after every carried run below). Whether
+            // the lock is held while a full-face mask hides most identity cues is
+            // not asserted: a covered face's misses count like any other (the
+            // identity decision has no occlusion exemption), so the mask may
+            // release the lock and the plain face takes it again.
+            // The low base sits near the threshold: its fresh locks are reported,
+            // not required. Glasses, bangs and weight leave the face mostly
+            // visible: the carried lock holds, and a look the gate learned during
+            // the carried run must make the fresh lock.
+            const bool masked = std::string(kind) == "mask";
+            const bool lockRequired = !masked && (!fresh || b.strict || learnedCarried > 0);
             if (lockRequired) { check(applied, what + ": swap applied"); failures += !applied; }
             if (applied) {
                 if (coverN) check(coverDiff < 12.0, what + ": the occluder keeps the game's pixels");
                 // Under ~500 px (eye holes on a small face) the mean difference is
                 // noise-dominated: reported above, not asserted.
                 if (faceN >= 500) check(faceDiff > 8.0, what + ": the uncovered face carries the swap");
+            }
+            if (!fresh && rendered) {
+                // The occluder goes away (the plain face again, still tracked). A
+                // released track is re-scored at the latest after
+                // FaceSwapTarget::Config::rejectedMs (1 s = 60 frames of this
+                // case's 60 fps timeline; a fresh id from the appearance guard at
+                // once), its result arrives 2-3 frames later and one Strong
+                // result locks it: 75 frames bound that with a margin.
+                constexpr int kBackFrames = 75;
+                int back = 0;
+                for (int i = 0; i < kBackFrames && back == 0; ++i) {
+                    if (!gpu->render(baseFrame, false, out)) break;
+                    if (gpu->graph->beautySwapApplied()) back = i + 1;
+                }
+                std::printf("METRIC case=swap-occlusion base=%s kind=%s back=%d frames (limit %d)\n", b.tag, kind, back, kBackFrames);
+                check(back > 0, what + std::format(": swap back within {} frames after the occluder is gone", kBackFrames));
             }
         }
         av_frame_free(&frame);
@@ -2206,6 +2231,30 @@ int swapBenchCase() {
         std::printf("METRIC case=swap-bench model=%s ms=%.2f added=%.2f cpuRun=%.2f applied=%d\n", model, onMs, onMs - offMs,
                     gpu->graph->beautySwapRunMs(), gpu->graph->beautySwapApplied() ? 1 : 0);
         measured += onMs > 0 && gpu->graph->beautySwapApplied();
+        if (std::string(model) == "hyperswap_1a_256") {
+            // The tracker's appearance guard: faces stage (detector, tracker, guard,
+            // mesh, swap requests) GPU time per frame with and without it, alternating
+            // blocks of 30 frames so drift falls on both alike.
+            std::vector<double> stage[2];
+            double wall[2] = {0.0, 0.0};
+            int looked[2] = {0, 0};   // frames whose snapshot carried the guard's correlations
+            for (int block = 0; block < 8; ++block) {
+                const int on = block & 1 ? 0 : 1;
+                gpu->graph->setBeautyLookGuard(on != 0);
+                timed(2);
+                for (int i = 0; i < 30; ++i) {
+                    const double ms = timed(1);
+                    wall[on] += ms / 120.0;
+                    if (const auto s = gpu->stageMs(diagnostics::GpuStage::BeautyDetect)) stage[on].push_back(*s);
+                    const auto d = gpu->graph->swapDebug();
+                    looked[on] += std::any_of(d.tracks.begin(), d.tracks.end(), [](const auto& t) { return t.looked; }) ? 1 : 0;
+                }
+            }
+            gpu->graph->setBeautyLookGuard(true);
+            const auto median = [](std::vector<double> v) { if (v.empty()) return -1.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+            std::printf("METRIC case=swap-bench model=%s facesStageMs guard=on %.3f off %.3f (n=%zu/%zu) frameMs guard=on %.2f off %.2f looked=%d/%d\n", model,
+                        median(stage[1]), median(stage[0]), stage[1].size(), stage[0].size(), wall[1], wall[0], looked[1], looked[0]);
+        }
     }
     _putenv_s("VEYRA_SWAP_MODEL", "");
 #if VEYRA_BEAUTY_HAS_ORT
@@ -2237,10 +2286,11 @@ int swapBenchCase() {
 // tracker snapshot used and this frame) and "obs" (recognizer results applied in
 // this frame: positive / negative gallery score, norm, sharpness, eye ratio, face
 // px, verdict in FaceSwapVerdict order, "pts" the points the crop was aligned on:
-// "mesh" or "det", "vis" the occlusion visibility the decision saw, -1 unknown,
-// "base" the lock's visibility baseline it was held against, -1 none, "occ" 1
-// when it counted as occluded);
-// per track "e" is its evidence and "identity" its last positive score;
+// "mesh" or "det");
+// per track "e" is its evidence and "identity" its last positive score; "look"
+// the tracker's appearance correlations with the previous frame (face, face with
+// surroundings; when measured) and "from" the id the track had before the
+// appearance guard gave it a fresh id in that frame (only then);
 // "target.recheck" 1 when the lock's track jumped and a re-check was requested.
 // "gpu" (when a swap output was read back): the swap state BeautySwapAlign left
 // for harness frame "f" (valid flag, fade), the GPU's truth about what it drew.
@@ -2398,10 +2448,13 @@ int swapFootageCase() {
         std::string line = std::format("{{\"f\":{},\"pts\":{},\"tracks\":[", f, json4(pts));
         for (size_t k = 0; k < d.tracks.size(); ++k) {
             const auto& t = d.tracks[k];
-            line += std::format("{}{{\"id\":{},\"cx\":{},\"cy\":{},\"hw\":{},\"hh\":{},\"score\":{},\"presence\":{},\"yaw\":{},\"pitch\":{},\"mesh\":{},\"meshScore\":{},\"identity\":{},\"e\":{}}}",
+            line += std::format("{}{{\"id\":{},\"cx\":{},\"cy\":{},\"hw\":{},\"hh\":{},\"score\":{},\"presence\":{},\"yaw\":{},\"pitch\":{},\"mesh\":{},\"meshScore\":{},\"identity\":{},\"e\":{}",
                                 k ? "," : "", t.id, json4(t.cx), json4(t.cy), json4(t.hw), json4(t.hh), json4(t.score), json4(t.presence), json4(t.yaw),
                                 json4(t.pitch), t.mesh ? 1 : 0, json4(t.meshScore), t.identityKnown ? json4(t.identity) : std::string("null"),
                                 json4(t.evidence));
+            if (t.looked) line += std::format(",\"look\":[{},{}]", json4(t.lookInner), json4(t.lookOuter));
+            if (t.fromId) line += std::format(",\"from\":{}", t.fromId);
+            line += "}";
         }
         line += std::format("],\"locked\":{},\"lockedIdentity\":{},\"engineLocked\":{},\"aligned\":{},\"faceReady\":{},\"netRuns\":{},\"idRuns\":{},\"visibility\":{}",
                             d.lockedId, json4(d.lockedIdentity), d.engineLockedId, d.aligned ? "true" : "false", d.faceReady ? "true" : "false",
@@ -2413,10 +2466,9 @@ int swapFootageCase() {
                             json4(d.targetEvidence), json4(d.targetScore), json4(d.targetBest), d.recheck ? 1 : 0, d.snapAge);
         for (size_t k = 0; k < d.observations.size(); ++k) {
             const auto& o = d.observations[k];
-            line += std::format("{}{{\"id\":{},\"sp\":{},\"sn\":{},\"norm\":{},\"sharp\":{},\"eye\":{},\"px\":{},\"v\":{},\"pts\":\"{}\",\"vis\":{},\"base\":{},\"occ\":{}}}",
+            line += std::format("{}{{\"id\":{},\"sp\":{},\"sn\":{},\"norm\":{},\"sharp\":{},\"eye\":{},\"px\":{},\"v\":{},\"pts\":\"{}\"}}",
                                 k ? "," : "", o.id, json4(o.positive), json4(o.negative), json4(o.norm), json4(o.sharpness), json4(o.eyeRatio),
-                                json4(o.facePx), o.verdict, o.meshPoints ? "mesh" : "det", json4(o.visibility),
-                                json4(o.baseline), o.occluded ? 1 : 0);
+                                json4(o.facePx), o.verdict, o.meshPoints ? "mesh" : "det");
         }
         line += "]}\n";
         out << line;

@@ -518,6 +518,11 @@ FaceMeshGpu::FaceMeshGpu() : impl_(std::make_unique<Impl>()) {}
 FaceMeshGpu::~FaceMeshGpu() = default;
 bool FaceMeshGpu::ready() const { return impl_ && impl_->ready; }
 ID3D12Resource* FaceMeshGpu::landmarks() const { return impl_ ? impl_->landmarks.Get() : nullptr; }
+ID3D12Resource* FaceMeshGpu::state() const { return impl_ && impl_->ready ? impl_->state.Get() : nullptr; }
+uint32_t FaceMeshGpu::statePrevious() const
+{
+    return impl_ && impl_->parity ? uint32_t(kMaxFaces * (1 + kLandmarks)) : 0u;   // BeautyMeshDecode.hlsl previousHalf
+}
 const std::string& FaceMeshGpu::description() const { return impl_->description; }
 
 bool FaceMeshGpu::initialize(ID3D12Device* device, const std::filesystem::path& model, ID3D12Resource* faces, ID3D12Resource* shapes,

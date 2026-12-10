@@ -894,84 +894,71 @@ static void testTarget() {
         t.reset();
         CHECK(!t.recheckPending(1));
     }
-    {   // An occluded face is not evidence against the lock - judged against the
-        // lock's own visibility baseline (mean visibility of its Strong / Accept
-        // results since it was locked, at least occludedBaselineMin of them): a
-        // reading under occludedRatio x baseline leaves the lock alone, unless
-        // the track jumped since its last positive result; a look-alike always
-        // releases; an ordinary uncovered reading counts as usual.
-        const FaceSwapTarget::Config config;
-        CHECK(near(config.occludedRatio, 0.75f) && config.occludedBaselineMin == 3);
-        const auto seen = [](FaceSwapObservation o, float visibility) { o.visibility = visibility; return o; };
-        // Locked at 100 ms, then `samples` Strong results seen at `baseline`.
-        const auto locked = [&](float baseline, int samples) {
-            auto t = makeTarget(config);
-            t.observe(sighting(1, strongLook, 0.0));
-            t.observe(sighting(1, strongLook, 100.0));
-            CHECK(step(t, {1}, 100.0).lockedId == 1 && near(t.evidence(1), 4.0f));
-            for (int i = 0; i < samples; ++i) {
-                CHECK(t.observe(seen(sighting(1, strongLook, 200.0 + 100.0 * i), baseline)) == FaceSwapVerdict::Strong);
-                CHECK(step(t, {1}, 200.0 + 100.0 * i).lockedId == 1);
-            }
-            return t;
+}
+
+// Self-limit of the tracker's appearance guard: three false breaks (the lock's
+// id vanished and the face the guard split off from it was locked again within
+// 400 ms) within 10 s switch it off for 30 s.
+static void testLookGuard() {
+    using Change = FaceSwapLookGuard::Change;
+    {   // Defaults.
+        const FaceSwapLookGuard::Config config;
+        CHECK(config.windowMs == 400.0 && config.breaks == 3 && config.spanMs == 10000.0 && config.offMs == 30000.0);
+    }
+    {   // A false break: lock on 5 vanishes, 9 came from 5, 9 locked within 400 ms.
+        FaceSwapLookGuard g;
+        CHECK(g.enabled() && g.update(0.0) == Change::None);
+        g.handoff(9, 5, 1000.0);
+        g.lockVanished(5, 1000.0);
+        CHECK(g.locked(9, 1130.0) && g.falseBreaks() == 1);
+        CHECK(!g.locked(9, 1140.0));                    // counted once
+        CHECK(g.enabled() && g.update(1140.0) == Change::None);
+    }
+    {   // Not false breaks: too late, another face, no vanished lock, a chain of two breaks counts.
+        FaceSwapLookGuard g;
+        g.handoff(9, 5, 1000.0);
+        g.lockVanished(5, 1000.0);
+        CHECK(!g.locked(9, 1401.0));                    // after 400 ms: the newcomer earned its own lock
+        g.handoff(12, 7, 2000.0);
+        g.lockVanished(5, 2000.0);
+        CHECK(!g.locked(12, 2100.0));                   // 12 came from 7, not from the lost lock
+        FaceSwapLookGuard h;
+        h.handoff(9, 5, 1000.0);
+        CHECK(!h.locked(9, 1100.0));                    // the lock did not end by vanishing
+        h.lockVanished(5, 2000.0);
+        h.handoff(9, 5, 2000.0);
+        h.handoff(11, 9, 2033.0);
+        CHECK(h.locked(11, 2200.0) && h.falseBreaks() == 1);
+    }
+    {   // Three within 10 s: off (reported once) for 30 s, then on again (reported once).
+        FaceSwapLookGuard g;
+        const auto falseBreak = [&](uint32_t from, uint32_t to, double ms) {
+            g.handoff(to, from, ms);
+            g.lockVanished(from, ms);
+            return g.locked(to, ms + 120.0);
         };
-        const auto maskLook = targetFace(0.05f, 0.0f, 3);   // the mask's own embedding: unlike every look of her (chain break)
-        float base = 0.0f;
-        bool occluded = true;
-        {   // (a) baseline 0.75, reading 0.72: an ordinary uncovered reading, the miss counts.
-            auto t = locked(0.75f, 3);
-            CHECK(near(t.visibilityBaseline(), 0.75f));
-            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.72f)) == FaceSwapVerdict::Reject);
-            CHECK(t.lastOcclusion(1, base, occluded) && near(base, 0.75f) && !occluded);
-            CHECK(t.observe(seen(sighting(1, lowLook, 700.0), 0.72f)) == FaceSwapVerdict::Reject);
-            CHECK(step(t, {1}, 700.0).lockedId == 0);
-        }
-        {   // (b) baseline 0.85, reading 0.60: covered, ignored, the lock kept.
-            auto t = locked(0.85f, 3);
-            for (int i = 0; i < 4; ++i) {
-                CHECK(t.observe(seen(sighting(1, i % 2 ? lowLook : maskLook, 600.0 + 100.0 * i), 0.60f)) == FaceSwapVerdict::Neutral);
-                CHECK(step(t, {1}, 600.0 + 100.0 * i).lockedId == 1);
-            }
-            CHECK(t.lastOcclusion(1, base, occluded) && near(base, 0.85f) && occluded);
-            CHECK(near(t.evidence(1), 4.0f));
-            // Covered results neither move the baseline nor become the chain
-            // reference: uncovered again, a miss is a plain Reject.
-            CHECK(near(t.visibilityBaseline(), 0.85f));
-            CHECK(t.observe(seen(sighting(1, lowLook, 1000.0), 0.85f)) == FaceSwapVerdict::Reject);
-        }
-        {   // (c) as (b), but the track jumped since its last positive result.
-            auto t = locked(0.85f, 3);
-            t.requestRecheck(1, 550.0);
-            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.60f)) == FaceSwapVerdict::Reject);
-            CHECK(t.lastOcclusion(1, base, occluded) && !occluded);
-            CHECK(t.observe(seen(sighting(1, lowLook, 700.0), 0.60f)) == FaceSwapVerdict::Reject);
-            CHECK(step(t, {1}, 700.0).lockedId == 0);
-            // A positive result after the jump restores the rule.
-            auto u = locked(0.85f, 3);
-            u.requestRecheck(1, 550.0);
-            CHECK(u.observe(seen(sighting(1, strongLook, 600.0), 0.85f)) == FaceSwapVerdict::Strong);
-            CHECK(u.observe(seen(sighting(1, lowLook, 700.0), 0.60f)) == FaceSwapVerdict::Neutral);
-        }
-        {   // (d) a covered look-alike releases.
-            auto t = locked(0.85f, 3);
-            CHECK(t.observe(seen(sighting(1, targetFace(0.42f, 0.80f), 600.0), 0.30f)) == FaceSwapVerdict::LookAlike);
-            CHECK(step(t, {1}, 600.0).lockedId == 0);
-        }
-        {   // (e) fewer than 3 baseline samples: nothing counts as occluded.
-            auto t = locked(0.85f, 2);
-            CHECK(t.visibilityBaseline() < 0.0f);
-            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.30f)) == FaceSwapVerdict::Reject);
-            CHECK(t.lastOcclusion(1, base, occluded) && base < 0.0f && !occluded);
-        }
-        {   // Unknown visibility is never occluded; the rule is for the lock only;
-            // a new lock builds its own baseline.
-            auto t = locked(0.85f, 3);
-            CHECK(t.observe(sighting(1, lowLook, 600.0)) == FaceSwapVerdict::Reject);
-            CHECK(t.observe(seen(sighting(2, lowLook, 600.0), 0.30f)) == FaceSwapVerdict::Reject);
-            CHECK(t.lastOcclusion(2, base, occluded) && base < 0.0f && !occluded);
-            t.reset();
-            CHECK(t.visibilityBaseline() < 0.0f);
-        }
+        CHECK(falseBreak(1, 2, 0.0) && g.update(200.0) == Change::None);
+        CHECK(falseBreak(2, 3, 4000.0) && g.update(4200.0) == Change::None && g.enabled());
+        CHECK(falseBreak(3, 4, 9000.0) && !g.enabled());
+        CHECK(g.update(9200.0) == Change::Off && g.update(9300.0) == Change::None && !g.enabled());
+        CHECK(g.update(39119.0) == Change::None && !g.enabled());
+        CHECK(g.update(39120.0) == Change::On && g.enabled() && g.update(39200.0) == Change::None);
+        // Spread over more than 10 s: never off.
+        FaceSwapLookGuard s;
+        const auto spread = [&](uint32_t from, uint32_t to, double ms) {
+            s.handoff(to, from, ms);
+            s.lockVanished(from, ms);
+            return s.locked(to, ms + 120.0);
+        };
+        CHECK(spread(1, 2, 0.0) && spread(2, 3, 6000.0) && spread(3, 4, 12000.0) && s.enabled());
+        CHECK(spread(4, 5, 13000.0) && !s.enabled());   // 6.1, 12.1 and 13.1 s: three within 10 s
+    }
+    {   // A reset forgets pending handoffs and the count, not an off period.
+        FaceSwapLookGuard g;
+        g.handoff(9, 5, 0.0);
+        g.lockVanished(5, 0.0);
+        g.reset();
+        CHECK(!g.locked(9, 100.0));
     }
 }
 
@@ -1142,6 +1129,7 @@ int main() {
     testShape();
     testLayout();
     testTarget();
+    testLookGuard();
     testProfileFile();
     testTargetReplay();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);

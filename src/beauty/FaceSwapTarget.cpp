@@ -30,8 +30,6 @@ void FaceSwapTarget::reset() {
     tracks_.clear();
     lockedId_ = 0;
     newestId_ = 0;
-    baseSum_ = 0.0;
-    baseCount_ = 0;
     decision_ = FaceSwapTargetDecision{};
 }
 
@@ -105,29 +103,6 @@ FaceSwapVerdict FaceSwapTarget::observe(const FaceSwapObservation& o) {
         const bool broken = track.hasLast && faceSwapCosine(o.embedding, track.last) < config_.chainBreak;
         verdict = broken ? FaceSwapVerdict::Break : FaceSwapVerdict::Reject;
     }
-    // A covered face (mask, hand, hair) scores low for the target too: while the
-    // swap's occlusion mask saw clearly less of the locked face than it usually
-    // does, its misses say nothing. Not after a jump of the track (the face may
-    // be someone else's) until a positive result; a look-alike is a positive
-    // match to someone else and always counts.
-    const bool lock = o.trackId == lockedId_;
-    const float base = lock ? visibilityBaseline() : -1.0f;
-    const bool occluded = base >= 0.0f && o.visibility >= 0.0f && o.visibility < config_.occludedRatio * base && !track.jumped;
-    bool ignored = false;
-    if (occluded && (verdict == FaceSwapVerdict::Reject || verdict == FaceSwapVerdict::Break)) {
-        verdict = FaceSwapVerdict::Neutral;
-        ignored = true;
-    }
-    const bool positive = verdict == FaceSwapVerdict::Strong || verdict == FaceSwapVerdict::Accept;
-    if (positive) {
-        track.jumped = false;
-        if (lock && o.visibility >= 0.0f) {
-            baseSum_ += o.visibility;
-            ++baseCount_;
-        }
-    }
-    track.lastBase = base;
-    track.lastOccluded = occluded;
 
     const float emax = config_.evidenceMax;
     switch (verdict) {
@@ -138,9 +113,9 @@ FaceSwapVerdict FaceSwapTarget::observe(const FaceSwapObservation& o) {
     case FaceSwapVerdict::Reject: track.e = std::max(-emax, track.e - 2.0f); break;
     case FaceSwapVerdict::Neutral: break;
     }
-    // The chain reference skips non-face crops (low norm) and covered faces that
-    // said nothing, so one such crop cannot fake a break on the next real one.
-    if (!ignored && (verdict != FaceSwapVerdict::Neutral || o.norm >= config_.minNorm)) {
+    // The chain reference skips non-face crops (low norm) that said nothing,
+    // so one garbage crop cannot fake a break on the next real one.
+    if (verdict != FaceSwapVerdict::Neutral || o.norm >= config_.minNorm) {
         track.last = o.embedding;
         track.hasLast = true;
     }
@@ -161,7 +136,6 @@ const FaceSwapTargetDecision& FaceSwapTarget::update(std::span<const uint32_t> p
     for (uint32_t id : ids) touch(id, ptsMs).lastSeenMs = ptsMs;
     std::erase_if(tracks_, [&](const Track& t) { return t.id != lockedId_ && ptsMs - t.lastSeenMs > config_.forgetMs; });
 
-    const uint32_t lockedBefore = lockedId_;
     if (lockedId_ != 0) {
         const Track* locked = find(lockedId_);
         const bool here = contains(ids, lockedId_);
@@ -183,10 +157,6 @@ const FaceSwapTargetDecision& FaceSwapTarget::update(std::span<const uint32_t> p
         if (!locked || candidate->e > locked->e + config_.switchLead) lockedId_ = candidate->id;
     }
 
-    if (lockedId_ != lockedBefore) {   // a new lock builds its own visibility baseline
-        baseSum_ = 0.0;
-        baseCount_ = 0;
-    }
     decision_ = FaceSwapTargetDecision{};
     decision_.lockedId = lockedId_;
     decision_.faces = uint32_t(ids.size());
@@ -243,10 +213,7 @@ void FaceSwapTarget::schedule(std::span<const uint32_t> present, double ptsMs, s
 }
 
 void FaceSwapTarget::requestRecheck(uint32_t trackId, double ptsMs) {
-    if (Track* t = find(trackId)) {
-        t->recheckMs = ptsMs;
-        t->jumped = true;
-    }
+    if (Track* t = find(trackId)) t->recheckMs = ptsMs;
 }
 
 bool FaceSwapTarget::recheckPending(uint32_t trackId) const {
@@ -261,24 +228,6 @@ bool FaceSwapTarget::lastVerdict(uint32_t trackId, FaceSwapVerdict& verdict) con
     return true;
 }
 
-bool FaceSwapTarget::lastOcclusion(uint32_t trackId, float& baseline, bool& occluded) const {
-    const Track* t = find(trackId);
-    if (!t || !t->scored) return false;
-    baseline = t->lastBase;
-    occluded = t->lastOccluded;
-    return true;
-}
-
-float FaceSwapTarget::visibilityBaseline() const {
-    if (!lockedId_ || baseCount_ < std::max(config_.occludedBaselineMin, 1u)) return -1.0f;
-    return float(baseSum_ / double(baseCount_));
-}
-
-float FaceSwapTarget::chain(uint32_t trackId, const FaceSwapEmbedding& embedding) const {
-    const Track* t = find(trackId);
-    return t && t->hasLast ? faceSwapCosine(embedding, t->last) : -2.0f;
-}
-
 float FaceSwapTarget::evidence(uint32_t trackId) const {
     const Track* t = find(trackId);
     return t ? t->e : 0.0f;
@@ -289,6 +238,62 @@ bool FaceSwapTarget::lastScore(uint32_t trackId, float& positive) const {
     if (!t || !t->scored) return false;
     positive = t->sp;
     return true;
+}
+
+void FaceSwapLookGuard::reset() {
+    handoffs_.clear();
+    falseBreaks_.clear();
+    vanishedId_ = 0;
+    vanishedMs_ = -1e300;
+}
+
+void FaceSwapLookGuard::handoff(uint32_t trackId, uint32_t fromId, double ptsMs) {
+    if (trackId == 0 || fromId == 0 || trackId == fromId) return;
+    std::erase_if(handoffs_, [&](const Handoff& h) { return std::fabs(ptsMs - h.ms) > 2.0 * config_.windowMs || h.to == trackId; });
+    if (handoffs_.size() >= 16) handoffs_.erase(handoffs_.begin());
+    handoffs_.push_back({trackId, fromId, ptsMs});
+}
+
+void FaceSwapLookGuard::lockVanished(uint32_t trackId, double ptsMs) {
+    vanishedId_ = trackId;
+    vanishedMs_ = ptsMs;
+}
+
+bool FaceSwapLookGuard::locked(uint32_t trackId, double ptsMs) {
+    if (vanishedId_ == 0 || trackId == 0 || ptsMs - vanishedMs_ > config_.windowMs || ptsMs < vanishedMs_) return false;
+    // The new lock's track descends from the vanished one (a break may follow a break).
+    uint32_t id = trackId;
+    bool descends = false;
+    for (size_t step = 0; step <= handoffs_.size() && !descends; ++step) {
+        const auto it = std::find_if(handoffs_.begin(), handoffs_.end(), [&](const Handoff& h) { return h.to == id; });
+        if (it == handoffs_.end()) break;
+        id = it->from;
+        descends = id == vanishedId_;
+    }
+    if (!descends) return false;
+    vanishedId_ = 0;
+    ++total_;
+    std::erase_if(falseBreaks_, [&](double ms) { return ptsMs - ms > config_.spanMs || ms > ptsMs; });
+    falseBreaks_.push_back(ptsMs);
+    if (enabled() && falseBreaks_.size() >= std::max(config_.breaks, 1u)) {
+        offUntilMs_ = ptsMs + config_.offMs;
+        switchedOff_ = true;
+        falseBreaks_.clear();
+    }
+    return true;
+}
+
+FaceSwapLookGuard::Change FaceSwapLookGuard::update(double ptsMs) {
+    if (switchedOff_) {
+        switchedOff_ = false;
+        return Change::Off;
+    }
+    // Back after offMs (or when the timeline went back before the switch).
+    if (!enabled() && (ptsMs >= offUntilMs_ || ptsMs < offUntilMs_ - config_.offMs)) {
+        offUntilMs_ = -1.0;
+        return Change::On;
+    }
+    return Change::None;
 }
 
 namespace {

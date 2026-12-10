@@ -56,6 +56,13 @@ public:
     // the non-pixel SRV state by record(); the targeted-swap triangle warp reads
     // these. Null until initialize succeeds.
     ID3D12Resource* landmarks() const;
+    // The smoothing state keyed by track id (float4 entries, always in the UAV
+    // state; BeautyMeshDecode.hlsl): one half per run, kMaxFaces blocks of
+    // 1 + kLandmarks entries each, a block's first entry .x holding the track id.
+    // statePrevious() is the float4 index of the half the next record() reads as
+    // the previous frame's, so a pass before it can hand a block to another id.
+    ID3D12Resource* state() const;
+    uint32_t statePrevious() const;
     // Test hook, synchronous on `queue`: the network alone on `count` crops (192 x 192 x 3
     // RGB 0..1, NHWC, one after the other); `output` gets count x (1404 landmark values,
     // then the face flag logit).

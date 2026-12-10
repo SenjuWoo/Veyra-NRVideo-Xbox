@@ -1267,20 +1267,8 @@ void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resou
         swapTargetDecision_ = {};
         swapLockedId_ = 0;
         swapLockedIdentity_ = -1.0f;
-        swapIdVisMin_ = -1.0f;
-        swapIdVisId_ = 0;
         swapStepPrev_ = swapStepPrev2_ = {};
-    }
-
-    // Occlusion window of the request in flight: the lowest share of the locked
-    // face the swap's occlusion mask saw since the request (this frame included).
-    // Unknown samples (no masks, no output of this lock yet, an output whose
-    // frame did not draw the swap: its mask was not on the face) are skipped.
-    float visibilityNow = -1.0f;
-    if (swapLockedId_ != 0 && swapEngineLockedId_ == swapLockedId_) {
-        visibilityNow = swapEngine_.drawnFaceVisibility();
-        if (swapIdVisId_ == swapLockedId_ && visibilityNow >= 0.0f)
-            swapIdVisMin_ = swapIdVisMin_ < 0.0f ? visibilityNow : std::min(swapIdVisMin_, visibilityNow);
+        swapLookGuard_.reset();
     }
 
     // 2. A finished recognizer request: one observation per row.
@@ -1297,29 +1285,14 @@ void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resou
             o.sharpness = r.sharpness;
             o.eyeRatio = r.eyeRatio;
             o.facePx = r.facePx;
-            o.visibility = r.trackId == swapIdVisId_ ? swapIdVisMin_ : -1.0f;
             o.ptsMs = swapIdRequest_.ptsMs;
             const auto scores = swapTarget_.score(o.embedding);
-            const float chain = swapTarget_.chain(o.trackId, o.embedding);
             const auto verdict = swapTarget_.observe(o);
-            float baseline = -1.0f;
-            bool occluded = false;
-            swapTarget_.lastOcclusion(r.trackId, baseline, occluded);
             ++swapIdentityResults_;
             observed.push_back(r.trackId);
             if (swapObservations_.size() < beauty::FaceSwapEngine::kIdentityBatch)
                 swapObservations_.push_back({r.trackId, scores.positive, scores.negative, o.norm, o.sharpness, o.eyeRatio, o.facePx, int(verdict),
-                                             r.meshPoints, o.visibility, baseline, occluded});
-            // A low score on the lock while its face was partly covered
-            // (diagnostics, first 40).
-            static int occludedLogs = 0;
-            if (r.trackId == swapLockedId_ && o.visibility >= 0.0f && baseline >= 0.0f && o.visibility < baseline &&
-                scores.positive <= swapProfile_->reject && occludedLogs < 40) {
-                ++occludedLogs;
-                log::info("beauty-swap", std::format("locked track {} scored {:.3f} (chain {:.3f}) while {:.2f} visible (baseline {:.2f}): {}",
-                                                     r.trackId, scores.positive, chain, o.visibility, baseline,
-                                                     occluded ? "occluded" : "counted"));
-            }
+                                             r.meshPoints});
         }
     }
 
@@ -1331,17 +1304,40 @@ void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resou
     swapSnapAge_ = snapshotCurrent ? int(faceTracker_->recordCount() - faceTracker_->snapshotRecord()) : -1;
     std::vector<uint32_t> present;
     bool snapshotTracks = false;   // the current snapshot holds any track (faint ones included)
+    const bool newSnapshot = snapshotCurrent && faceTracker_->snapshotRecord() != swapLookSnapRecord_;
     if (snapshotCurrent)
         for (const auto& t : faceTracker_->stateTracks()) {
             snapshotTracks = snapshotTracks || t.id != 0;
             if (t.id != 0 && t.presence > 0.0f) present.push_back(t.id);
+            // The tracker's appearance guard gave this face a fresh id in that frame.
+            if (newSnapshot && t.fromId != 0) swapLookGuard_.handoff(t.id, t.fromId, ptsMs);
         }
+    if (newSnapshot) swapLookSnapRecord_ = faceTracker_->snapshotRecord();
     present.insert(present.end(), observed.begin(), observed.end());
     const uint32_t lockedBefore = swapLockedId_;
     swapTargetDecision_ = swapTarget_.update(present, ptsMs);
     const auto& decision = swapTargetDecision_;
     const bool lockedBeforePresent = std::find(present.begin(), present.end(), lockedBefore) != present.end();
     if (lockedBefore != 0 && decision.lockedId == 0 && !lockedBeforePresent) swapTargetLockLostPts_ = ptsMs;
+    // Self-limit of the appearance guard: the lock lost to a vanished id and
+    // taken back soon on the face the guard split off from it was a false break.
+    if (lockedBefore != 0 && decision.lockedId != lockedBefore && !lockedBeforePresent) swapLookGuard_.lockVanished(lockedBefore, ptsMs);
+    if (decision.lockedId != 0 && decision.lockedId != lockedBefore && swapLookGuard_.locked(decision.lockedId, ptsMs))
+        log::info("beauty-swap", std::format("target re-locked on the face the appearance guard split off: id={} (false breaks: {})",
+                                             decision.lockedId, swapLookGuard_.falseBreaks()));
+    switch (swapLookGuard_.update(ptsMs)) {
+    case beauty::FaceSwapLookGuard::Change::Off: {
+        const auto& guard = swapLookGuard_.config();
+        log::info("beauty-swap", std::format("appearance guard off for {:.0f} s: {} false breaks on the target within {:.0f} s",
+                                             guard.offMs / 1000.0, guard.breaks, guard.spanMs / 1000.0));
+        break;
+    }
+    case beauty::FaceSwapLookGuard::Change::On:
+        log::info("beauty-swap", "appearance guard on again");
+        break;
+    case beauty::FaceSwapLookGuard::Change::None:
+        break;
+    }
     swapLockedId_ = decision.lockedId;
     swapLockedIdentity_ = decision.lockedId ? decision.score : -1.0f;
     swapBestIdentity_ = decision.bestScore;
@@ -1433,9 +1429,6 @@ void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resou
                                        faceTracker_->keypoints(), ids, swapTarget_.newestKnownId(), recheck)) {
             swapIdRequest_ = {true, swapTargetEpoch_, ptsMs};
             if (swapTargetProbes_ > 0) --swapTargetProbes_;
-            // A new occlusion window for this request.
-            swapIdVisId_ = swapLockedId_;
-            swapIdVisMin_ = swapLockedId_ && swapEngineLockedId_ == swapLockedId_ ? visibilityNow : -1.0f;
         }
     }
 
@@ -1489,6 +1482,7 @@ EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
         const auto& s = snaps[i];
         SwapDebugTrack t;
         t.id = s.id; t.cx = s.cx; t.cy = s.cy; t.hw = s.hw; t.hh = s.hh; t.score = s.score; t.presence = s.presence;
+        t.looked = s.looked; t.lookInner = s.lookInner; t.lookOuter = s.lookOuter; t.fromId = s.fromId;
         const auto pose = swapPoseFromShapes(shapes, i);
         t.yaw = pose.first; t.pitch = pose.second;
         if (shapes.size() >= (i + 1) * 128) { t.mesh = shapes[i * 128][0] >= 0.5f; t.meshScore = shapes[i * 128][1]; }
@@ -5755,6 +5749,11 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             if(!swapSceneCutReset_&&sceneOnlyReset)frameFaces.reset=false;
             frameFaces.still=desc_.stillImage;
             frameFaces.swapDetail=swapAnyActive();
+            // Appearance continuity of the tracks: only for the swap's target
+            // decision (ids are its business; it also runs the guard's self-limit),
+            // unless that self-limit switched it off.
+            frameFaces.lookGuard=swapAnyActive()&&swapTargetUsable()&&swapLookGuard_.enabled()&&swapLookGuardAllowed_;
+            frameFaces.lookBreakInner=swapLookBreakInner_;frameFaces.lookBreakOuter=swapLookBreakOuter_;
             if(!faceTracker_->record(list,tracker_,frameFaces)){
                 if(!beautyDetectFailureLogged_)veyra::log::error("beauty-detect","face tracking could not be recorded; beauty nodes keep the last faces");
                 beautyDetectFailureLogged_=true;
@@ -8346,6 +8345,7 @@ void EnhanceGraph::shutdown()
     swapIdentityCache_.clear();swapGate_.reset();
     swapProfile_.reset();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
     swapTargetLastFrame_=UINT64_MAX;swapTargetProbes_=0;swapTargetLockLostPts_=-1e300;swapIdRequest_={};swapSnapAge_=-1;swapTargetActive_=false;
+    swapLookGuard_={};swapLookSnapRecord_=0;
     for(auto& roi:swapRois_){roi.readback.Reset();roi.pending=false;}swapRoiNext_=0;
     beautyNodesActive_=beautyOriginalValid_=beautyDetectFailureLogged_=false;beautyNotice_.clear();
     sourcePostOutput_=nullptr;

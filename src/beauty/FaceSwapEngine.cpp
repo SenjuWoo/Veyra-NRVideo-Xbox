@@ -2273,20 +2273,6 @@ float FaceSwapEngine::faceVisibility() const {
     return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
 }
 
-float FaceSwapEngine::drawnFaceVisibility() const {
-    const auto* inst = current_.get();
-    if (!inst || !inst->masksReady || !inst->visMapped) return -1.0f;
-    const int o = newestReadableOutput(0, true);
-    if (o < 0) return -1.0f;
-    const float* v = inst->visMapped + size_t(o) * (kVisStride / 4);
-    if (inst->stateCopy && outputTag_[o]) {
-        uint32_t valid = 0;
-        std::memcpy(&valid, v + kVisStateDword, 4);   // kSwapValid of the run's frame
-        if (valid == 0u) return -1.0f;
-    }
-    return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
-}
-
 bool FaceSwapEngine::swapState(SwapState& out) const {
     out = SwapState{};
     const auto* inst = current_.get();

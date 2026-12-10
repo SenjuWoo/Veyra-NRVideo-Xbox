@@ -13,7 +13,11 @@ namespace {
 constexpr const wchar_t* kModelNames[] = {L"face_detection_yunet_2023mar.onnx", L"face_detection_yunet_2026may.onnx"};
 constexpr UINT kTrackConstants = 16;
 constexpr UINT kDescriptorsPerSlot = 4;     // t0 (unused), u0 faces, u1 candidates, u2 keypoints
+constexpr UINT kLookConstants = 16;
+constexpr UINT kLookDescriptors = 5;        // t0 (unused), u0 faces, u1 detector input, u2 look state, u3 mesh state
 constexpr UINT64 kFaceBytes = 64;
+// Smallest face the look pass compares: inner square 12 px across at 640 px scale.
+constexpr float kLookMinPx = 12.0f;
 
 pipeline::ComPtr<ID3D12Resource> makeBuffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
                                              D3D12_RESOURCE_STATES state)
@@ -99,7 +103,8 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
         points.Buffer.NumElements = kFaceEntries - 1;
         points.Buffer.StructureByteStride = kKeypointBytes;
         device->CreateUnorderedAccessView(keypoints_.Get(), nullptr, &points, at(s * kDescriptorsPerSlot + 3));
-        readbacks_.push_back(makeBuffer(device, kFaceEntries * kFaceBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
+        readbacks_.push_back(makeBuffer(device, kFaceEntries * kFaceBytes + kLookDiagBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST));
         if (!readbacks_.back()) { error = "face status readback allocation failed"; shutdown(); return false; }
         shapeReadbacks_.push_back(makeBuffer(device, FaceMeshGpu::kShapeBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
         if (!shapeReadbacks_.back()) { error = "face outline readback allocation failed"; shutdown(); return false; }
@@ -109,6 +114,7 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
     pending_.assign(ringSlots, false);
     shapePending_.assign(ringSlots, false);
     lmPending_.assign(ringSlots, false);
+    lookPending_.assign(ringSlots, false);
     slotSeq_.assign(ringSlots, 0);
     slotEpoch_.assign(ringSlots, 0);
     slotFence_.assign(ringSlots, 0);
@@ -120,6 +126,40 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
     shapesClear_ = makeBuffer(device, FaceMeshGpu::kShapeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
     meshReady_ = meshReady_ && shapesClear_;
     if (!meshReady_) log::warn("beauty-mesh", "face mesh unavailable (" + meshError + "); faces keep the oval from their box");
+    // Appearance continuity (swap only). Optional: without it a face swap relies
+    // on its identity re-checks alone. Every view is static (one set): the faces,
+    // the detector's input image, the look state and the mesh's smoothing state
+    // (the look state stands in for it without a mesh; the pass then leaves it alone).
+    std::vector<uint8_t> lookCs;
+    lookState_ = makeBuffer(device, kLookBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource* detectorInput = detector_.inputBuffer();
+    if (lookState_ && detectorInput && pipeline::loadShaderBytes("BeautyTrackLook.dxil", lookCs) &&
+        look_.create(device, lookCs, kLookDescriptors, 1, 4, kLookConstants)) {
+        const auto lookAt = [&](UINT index) { auto h = look_.heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(index) * look_.increment; return h; };
+        device->CopyDescriptorsSimple(1, lookAt(0), staging_->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC faces{};
+        faces.Format = DXGI_FORMAT_UNKNOWN;
+        faces.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        faces.Buffer.NumElements = kFaceEntries;
+        faces.Buffer.StructureByteStride = UINT(kFaceBytes);
+        device->CreateUnorderedAccessView(faces_.Get(), nullptr, &faces, lookAt(1));
+        const auto rawView = [&](ID3D12Resource* buffer, UINT index) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC raw{};
+            raw.Format = DXGI_FORMAT_R32_TYPELESS;
+            raw.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            raw.Buffer.NumElements = UINT(buffer->GetDesc().Width / 4);
+            raw.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            device->CreateUnorderedAccessView(buffer, nullptr, &raw, lookAt(index));
+        };
+        rawView(detectorInput, 2);
+        rawView(lookState_.Get(), 3);
+        rawView(meshReady_ && mesh_.state() ? mesh_.state() : lookState_.Get(), 4);
+        lookReady_ = true;
+    } else {
+        look_ = {};
+        lookState_.Reset();
+        log::warn("beauty-detect", "track appearance pass unavailable; a face swap relies on its identity re-checks alone");
+    }
     log::info("beauty-detect", std::format("face tracker ready: {}; model {}; slots {}", detector_.modelDescription(),
                                            veyra::runtime::pathUtf8(model.filename()), ringSlots));
     return true;
@@ -133,15 +173,20 @@ void FaceTracker::shutdown()
     meshReady_ = meshCleared_ = false;
     detector_.shutdown();
     track_ = {};
+    look_ = {};
     staging_.Reset();
     faces_.Reset();
     keypoints_.Reset();
+    lookState_.Reset();
+    lookReady_ = lookPrimed_ = false;
+    lookWidth_ = lookHeight_ = 0;
     readbacks_.clear();
     shapeReadbacks_.clear();
     lmReadbacks_.clear();
     pending_.clear();
     shapePending_.clear();
     lmPending_.clear();
+    lookPending_.clear();
     slotSeq_.clear();
     slotEpoch_.clear();
     slotFence_.clear();
@@ -218,10 +263,22 @@ bool FaceTracker::record(ID3D12GraphicsCommandList* list, pipeline::StateTracker
     list->Dispatch(1, 1, 1);
     tracker.uavBarrier(list, faces_.Get());
     tracker.uavBarrier(list, keypoints_.Get());
+    // Appearance continuity on every new frame while the swap wants it; a new
+    // frame without it leaves the look state behind (the next run starts over).
+    const bool look = detect && f.lookGuard && lookReady_;
+    if (look) recordLook(list, tracker, f, width, height);
+    else if (detect) lookPrimed_ = false;
     tracker.transition(list, keypoints_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     tracker.transition(list, faces_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyBufferRegion(readbacks_[f.slot].Get(), 0, faces_.Get(), 0, swapReadback_ ? kFaceEntries * kFaceBytes : kFaceBytes);
     tracker.transition(list, faces_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    lookPending_[f.slot] = look && swapReadback_;
+    if (lookPending_[f.slot]) {
+        // The per-slot diagnostics ride behind the faces in the same readback.
+        tracker.transition(list, lookState_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readbacks_[f.slot].Get(), kFaceEntries * kFaceBytes, lookState_.Get(), 0, kLookDiagBytes);
+        tracker.transition(list, lookState_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
     pending_[f.slot] = true;
     // Which frame this slot's status belongs to; the fence value follows when the list is submitted.
     if (f.reset) ++epoch_;
@@ -272,6 +329,32 @@ bool FaceTracker::record(ID3D12GraphicsCommandList* list, pipeline::StateTracker
     return true;
 }
 
+void FaceTracker::recordLook(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, const Frame& f, uint32_t width, uint32_t height)
+{
+    // No comparison after a reset, in a picture, on the first frame after the pass
+    // was off, or when the detector size changed (the stored thumbnails are not
+    // this picture's).
+    const bool fresh = f.reset || f.still || !lookPrimed_ || width != lookWidth_ || height != lookHeight_;
+    ID3D12Resource* meshState = meshReady_ ? mesh_.state() : nullptr;
+    uint32_t c[kLookConstants]{};
+    c[0] = width; c[1] = height; c[2] = detector_.paddedExtent(width);
+    c[3] = (fresh ? 1u : 0u) | (meshState ? 2u : 0u);
+    c[4] = bitsOf(f.lookBreakInner);
+    c[5] = bitsOf(f.lookBreakOuter);
+    c[6] = bitsOf(kLookMinPx);
+    c[7] = meshState ? mesh_.statePrevious() : 0u;
+    tracker.transition(list, lookState_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const auto gpu = [&](UINT index) { return look_.heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(index) * look_.increment; };
+    look_.bind(list, reinterpret_cast<const float*>(c), gpu(0), gpu(1));
+    list->Dispatch(1, 1, 1);
+    tracker.uavBarrier(list, faces_.Get());
+    tracker.uavBarrier(list, lookState_.Get());
+    if (meshState) tracker.uavBarrier(list, meshState);
+    lookPrimed_ = true;
+    lookWidth_ = width;
+    lookHeight_ = height;
+}
+
 void FaceTracker::collect(uint32_t slot)
 {
     if (!ready_ || slot >= slots_) return;
@@ -313,7 +396,8 @@ void FaceTracker::read(uint32_t slot)
         snapSeq_ = slotSeq_[slot];
         snapEpoch_ = slotEpoch_[slot];
         void* mapped = nullptr;
-        D3D12_RANGE range{0, SIZE_T(swapReadback_ ? kFaceEntries * kFaceBytes : kFaceBytes)};
+        const bool look = swapReadback_ && lookPending_[slot];
+        D3D12_RANGE range{0, SIZE_T(look ? kFaceEntries * kFaceBytes + kLookDiagBytes : swapReadback_ ? kFaceEntries * kFaceBytes : kFaceBytes)};
         if (SUCCEEDED(readbacks_[slot]->Map(0, &range, &mapped)) && mapped) {
             const auto* bytes = static_cast<const uint8_t*>(mapped);
             uint32_t meta[4];
@@ -339,6 +423,17 @@ void FaceTracker::read(uint32_t slot)
                     track.cx = box[0]; track.cy = box[1]; track.hw = box[2]; track.hh = box[3];
                     track.cosRoll = shape[0]; track.sinRoll = shape[1];
                     track.score = shape[2]; track.presence = shape[3];
+                    if (look) {
+                        // BeautyTrackLook.hlsl diagnostics of this slot: inner, outer, previous id, id | measured << 31.
+                        uint32_t diag[4];
+                        std::memcpy(diag, bytes + kFaceEntries * kFaceBytes + i * 16, sizeof(diag));
+                        if ((diag[3] & 0x7fffffffu) == track.id && (diag[3] & 0x80000000u)) {
+                            track.looked = true;
+                            std::memcpy(&track.lookInner, &diag[0], 4);
+                            std::memcpy(&track.lookOuter, &diag[1], 4);
+                            track.fromId = diag[2];
+                        }
+                    }
                     if (i < faceCount_) tracks_.push_back(track);
                     stateTracks_.push_back(track);
                 }
@@ -347,6 +442,7 @@ void FaceTracker::read(uint32_t slot)
             readbacks_[slot]->Unmap(0, &none);
         }
         pending_[slot] = false;
+        lookPending_[slot] = false;
     }
     if (swapReadback_ && slot < shapePending_.size() && shapePending_[slot]) {
         void* mapped = nullptr;

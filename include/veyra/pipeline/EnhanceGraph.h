@@ -1077,15 +1077,17 @@ public:
         bool identityKnown = false, mesh = false;
         float meshScore = 0;
         float evidence = 0;
+        // The tracker's appearance continuity in the snapshot's frame: both
+        // thumbnail correlations (looked: measured) and the id before a break (0: none).
+        bool looked = false;
+        float lookInner = 0, lookOuter = 0;
+        uint32_t fromId = 0;
     };
     struct SwapDebugObservation {
         uint32_t id = 0;
         float positive = -1.0f, negative = 0.0f, norm = 0.0f, sharpness = 0.0f, eyeRatio = 0.0f, facePx = 0.0f;
         int verdict = 0;   // beauty::FaceSwapVerdict in enum order
         bool meshPoints = false;    // crop aligned on the mesh's five points (else the detector's)
-        float visibility = -1.0f;   // occlusion visibility the decision saw (locked track; -1 unknown)
-        float baseline = -1.0f;     // the lock's visibility baseline it was held against (-1: none yet / not the lock)
-        bool occluded = false;      // counted as occluded (below FaceSwapTarget::Config::occludedRatio x baseline)
     };
     struct SwapDebug {
         std::vector<SwapDebugTrack> tracks;
@@ -1110,6 +1112,9 @@ public:
     // Tests: scene cuts the graph finds reset the face tracker (default). Off
     // measures the live GPU-capture path, which has no cut detection.
     void setBeautySceneCutReset(bool on) { swapSceneCutReset_ = on; }
+    // Tests: the tracker's appearance guard while swapping (default on; its
+    // self-limit still applies). Off measures the tracker without it.
+    void setBeautyLookGuard(bool on) { swapLookGuardAllowed_ = on; }
     bool beautyDetectorReady() const { return faceTracker_&&faceTracker_->ready(); }
     uint32_t beautyFaceCount() const { return faceTracker_?faceTracker_->faceCount():0; }
     uint64_t beautyDetections() const { return faceTracker_?faceTracker_->detections():0; }
@@ -1549,10 +1554,12 @@ private:
     double swapTargetLockLostPts_ = -1e300;   // when the lock last ended because its track disappeared
     struct SwapIdentityRequest { bool valid = false; uint64_t epoch = 0; double ptsMs = 0.0; };
     SwapIdentityRequest swapIdRequest_{};     // the one recognizer request in flight
-    // Lowest occlusion visibility of the locked face seen while that request is
-    // in flight (-1: none known) and the lock it belongs to.
-    float swapIdVisMin_ = -1.0f;
-    uint32_t swapIdVisId_ = 0;
+    // The tracker's appearance guard (FaceTracker::Frame::lookGuard) and its
+    // self-limit: false breaks on the target switch it off for a while.
+    beauty::FaceSwapLookGuard swapLookGuard_{};
+    float swapLookBreakInner_ = 0.40f, swapLookBreakOuter_ = 0.50f;   // correlation limits passed to the tracker
+    uint64_t swapLookSnapRecord_ = 0;         // tracker snapshot whose breaks were last handed to the guard
+    bool swapLookGuardAllowed_ = true;        // test hook setBeautyLookGuard
     // The locked track in the last tracker snapshots (discontinuity test).
     struct SwapTrackStep { uint64_t record = 0; uint32_t id = 0; float cx = 0, cy = 0, hw = 0; };
     SwapTrackStep swapStepPrev_{}, swapStepPrev2_{};

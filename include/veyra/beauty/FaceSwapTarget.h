@@ -42,10 +42,6 @@ struct FaceSwapObservation {
     float sharpness = 0.0f;  // Laplacian variance of the crop (x1000)
     float eyeRatio = 0.0f;   // eye distance / face box width (small on profiles)
     float facePx = 0.0f;     // face box width in source pixels
-    // Lowest share of the face the swap's occlusion mask saw between the request
-    // and this result (FaceSwapEngine::faceVisibility of the locked face); -1:
-    // unknown (no masks, no swap output, another track), read as not occluded.
-    float visibility = -1.0f;
     double ptsMs = 0.0;
 };
 
@@ -86,19 +82,6 @@ public:
         // After the k-th negative verdict in a row (Reject, Break, LookAlike) a
         // track decided against waits min(rejectedMs, backoffMs x 2^(k-1)).
         double backoffMs = 125.0;
-        // Occlusion is a drop against the lock's own visibility baseline (the
-        // running mean of the visibility seen with its Strong / Accept results
-        // since it was locked): the locked track's Reject / Break counts as
-        // Neutral while the swap's occlusion mask saw less than occludedRatio x
-        // that baseline - once it has occludedBaselineMin samples, and only when
-        // no re-check (requestRecheck) was raised for the track since its last
-        // Strong / Accept. A covered face is not evidence against the lock; a
-        // look-alike always is, and unknown visibility is never occluded. 0.75:
-        // a masked face reads 0.64 x baseline (high) / 0.12 x (low) in the
-        // swap-occlusion case, while turned and restyled faces on footage stay
-        // mostly above it.
-        float occludedRatio = 0.75f;
-        uint32_t occludedBaselineMin = 3;
         size_t maxTracks = 64;
     };
     struct Scores { float positive = -1.0f, negative = 0.0f; };
@@ -123,15 +106,6 @@ public:
     bool recheckPending(uint32_t trackId) const;
     // The verdict of the track's last observation; false when it was never scored.
     bool lastVerdict(uint32_t trackId, FaceSwapVerdict& verdict) const;
-    // The occlusion test of the track's last observation: the lock's visibility
-    // baseline it was held against (-1: not the lock, or too few samples) and
-    // whether it counted as occluded. False when it was never scored.
-    bool lastOcclusion(uint32_t trackId, float& baseline, bool& occluded) const;
-    // The lock's visibility baseline now (-1 below occludedBaselineMin samples).
-    float visibilityBaseline() const;
-    // Cosine of `embedding` to the track's chain reference (its previous
-    // embedding); -2 without one (diagnostics).
-    float chain(uint32_t trackId, const FaceSwapEmbedding& embedding) const;
     uint32_t newestKnownId() const { return newestId_; }   // highest track id seen by observe()/update(); 0 after reset()
     float evidence(uint32_t trackId) const;                // 0 for unknown tracks
     // The track's last positive score; false when it was never scored (diagnostics).
@@ -150,9 +124,6 @@ private:
         double lastSeenMs = 0.0;
         double lastScoredMs = 0.0;
         double recheckMs = -1.0;     // requestRecheck time (pending while lastScoredMs < it)
-        bool jumped = false;         // a re-check was raised since the last Strong / Accept
-        float lastBase = -1.0f;      // baseline the last observation was held against
-        bool lastOccluded = false;   // the last observation counted as occluded
         FaceSwapEmbedding last{};    // previous embedding (chain-break test)
     };
     Track* find(uint32_t id);
@@ -165,10 +136,50 @@ private:
     std::vector<Track> tracks_;
     uint32_t lockedId_ = 0;
     uint32_t newestId_ = 0;
-    // Visibility baseline of the lock (reset when the lock changes track).
-    double baseSum_ = 0.0;
-    uint32_t baseCount_ = 0;
     FaceSwapTargetDecision decision_{};
+};
+
+// Self-limit of the tracker's appearance guard (FaceTracker::Frame::lookGuard),
+// which gives a track a fresh id when its picture changes abruptly. Flashing
+// light could do that to the target itself; the guard then costs a re-lock each
+// time. A false break: the lock ended because its track id vanished, and within
+// windowMs a lock is taken by a track the tracker reported as coming from that
+// id (the same face). `breaks` of them within spanMs switch the guard off for
+// offMs. Pure CPU logic, unit tested.
+class FaceSwapLookGuard {
+public:
+    struct Config {
+        double windowMs = 400.0;
+        uint32_t breaks = 3;
+        double spanMs = 10000.0;
+        double offMs = 30000.0;
+    };
+    enum class Change : uint8_t { None, Off, On };
+
+    void configure(const Config& config) { config_ = config; }
+    const Config& config() const { return config_; }
+    void reset();                                       // tracker reset: ids restart, nothing pending
+    // The tracker snapshot reports `trackId` as the id `fromId` had before a break.
+    void handoff(uint32_t trackId, uint32_t fromId, double ptsMs);
+    // The lock on `trackId` ended because its track was gone from the snapshot.
+    void lockVanished(uint32_t trackId, double ptsMs);
+    // A lock was taken on `trackId`; true when that counted as a false break.
+    bool locked(uint32_t trackId, double ptsMs);
+    // Advances the off period; reports the switch (once) when the state changes.
+    Change update(double ptsMs);
+    bool enabled() const { return offUntilMs_ < 0.0; }
+    uint32_t falseBreaks() const { return total_; }   // since construction (diagnostics)
+
+private:
+    struct Handoff { uint32_t to = 0, from = 0; double ms = 0.0; };
+    Config config_{};
+    std::vector<Handoff> handoffs_;      // recent, bounded
+    uint32_t vanishedId_ = 0;
+    double vanishedMs_ = -1e300;
+    std::vector<double> falseBreaks_;    // times within spanMs
+    double offUntilMs_ = -1.0;           // < 0: enabled
+    bool switchedOff_ = false;           // the Off change is still to be reported
+    uint32_t total_ = 0;
 };
 
 } // namespace veyra::beauty

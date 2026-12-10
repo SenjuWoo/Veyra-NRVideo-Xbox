@@ -16,7 +16,8 @@ namespace veyra::beauty {
 std::filesystem::path locateFaceModel();
 
 // Faces for every beauty node of one graph: the YuNet detector on every new frame,
-// before any effect, followed by the GPU tracking pass (shaders/BeautyTrack.hlsl)
+// before any effect, followed by the GPU tracking pass (shaders/BeautyTrack.hlsl),
+// while a face swap is on its appearance continuity pass (BeautyTrackLook.hlsl),
 // and the face mesh of every track (FaceMeshGpu: contour, eyes, brows, lips).
 // All of it is recorded into the frame's own command list; the node passes read the
 // faces buffer later in the same frame, so the faces belong to that frame. Only a
@@ -36,6 +37,13 @@ public:
         // quality setting, because its five points align the recognizer's crops and
         // are too coarse for that on small faces at lower sizes.
         bool swapDetail = false;
+        // Appearance continuity (shaders/BeautyTrackLook.hlsl, swap only): a track
+        // whose 12 x 12 luma thumbnails of the face (k = 1.0) and of the face with
+        // its surroundings (k = 1.6) both correlate with the previous frame's
+        // below these limits is another face and takes a fresh id. Off: the
+        // tracker runs exactly as without it.
+        bool lookGuard = false;
+        float lookBreakInner = 0.40f, lookBreakOuter = 0.50f;
     };
 
     bool initialize(ID3D12Device* device, const std::filesystem::path& model, uint32_t ringSlots, std::string& error);
@@ -76,14 +84,21 @@ public:
     uint64_t snapshotEpoch() const { return snapEpoch_; }
     // Targeted face swap: with readback on, record() also copies the full faces
     // buffer and the mesh outlines (9×64 B + 8 KB per frame, collected a few
-    // frames late like the header). Off by default: the beauty node alone only
-    // ever reads the 64-byte header.
+    // frames late like the header; with Frame::lookGuard the 128 B of look
+    // diagnostics in the same readback). Off by default: the beauty node alone
+    // only ever reads the 64-byte header.
     struct TrackSnapshot {
         uint32_t id = 0;
         float cx = 0, cy = 0, hw = 0, hh = 0;   // BeautyFace.box (centre, half extents; source fractions)
         float cosRoll = 1, sinRoll = 0;          // BeautyFace.shape.xy (eye line)
         float score = 0;                         // BeautyFace.shape.z (recent peak YuNet score)
         float presence = 0;                      // BeautyFace.shape.w
+        // Appearance continuity of that frame (Frame::lookGuard): both thumbnail
+        // correlations with the previous frame (looked: they were measured) and
+        // the id the track had before a break in that frame (0: none).
+        bool looked = false;
+        float lookInner = 0, lookOuter = 0;
+        uint32_t fromId = 0;
     };
     void setSwapReadback(bool on) { swapReadback_ = on; if (!on) { tracks_.clear(); stateTracks_.clear(); shapesSnapshot_.clear(); landmarksSnapshot_.clear(); } }
     bool swapReadback() const { return swapReadback_; }
@@ -101,18 +116,27 @@ public:
     bool detectedThisFrame() const { return detectedNow_; }
     const std::string& description() const { return detector_.modelDescription(); }
     static constexpr uint32_t kFaceEntries = 9;   // header + eight faces, 64 bytes each
+    // Look state (BeautyTrackLook.hlsl): 8 x 16 bytes of per-slot diagnostics, then
+    // per slot the id and both thumbnails (16 + 2 x 144 x 4 bytes). The diagnostics
+    // ride in the faces readback, after the faces.
+    static constexpr uint64_t kLookDiagBytes = 8 * 16;
+    static constexpr uint64_t kLookBytes = kLookDiagBytes + 8 * (16 + 2 * 144 * 4);
 
 private:
     void read(uint32_t slot);
+    void recordLook(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, const Frame& frame, uint32_t width, uint32_t height);
     YuNetGpu detector_;
     FaceMeshGpu mesh_;
     pipeline::ComPtr<ID3D12Resource> shapes_, shapesClear_;
     bool meshReady_ = false, meshCleared_ = false;
-    pipeline::ComputePass track_;
+    pipeline::ComputePass track_, look_;
     pipeline::ComPtr<ID3D12DescriptorHeap> staging_;
-    pipeline::ComPtr<ID3D12Resource> faces_, keypoints_;
+    pipeline::ComPtr<ID3D12Resource> faces_, keypoints_, lookState_;
+    bool lookReady_ = false;
+    bool lookPrimed_ = false;            // the look state holds the last detected frame's thumbnails
+    uint32_t lookWidth_ = 0, lookHeight_ = 0;
     std::vector<pipeline::ComPtr<ID3D12Resource>> readbacks_, shapeReadbacks_, lmReadbacks_;
-    std::vector<bool> pending_, shapePending_, lmPending_;
+    std::vector<bool> pending_, shapePending_, lmPending_, lookPending_;
     // Per ring slot: the record() it holds, that record's epoch and the fence value
     // of its submission (0: not submitted yet).
     std::vector<uint64_t> slotSeq_, slotEpoch_, slotFence_;
