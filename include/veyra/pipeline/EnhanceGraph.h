@@ -1107,6 +1107,12 @@ public:
         bool gpuKnown = false, gpuValid = false;
         uint64_t gpuFrameId = 0;
         float gpuFade = 0.0f;
+        // Same frame (beauty::FaceSwapEngine::SwapState): mesh yaw proxy and
+        // score, the detector's eye ratios (NaN: no usable points) and score,
+        // the side-view fade, the locked track's box and both five-point sets.
+        float gpuYaw = 0.0f, gpuEyeRatio = 0.0f, gpuSideFade = 1.0f, gpuDetectorScore = -1.0f, gpuMeshScore = 0.0f, gpuEyeMouth = 0.0f;
+        std::array<float, 4> gpuBox{};
+        std::array<float, 10> gpuPoints{}, gpuDetectorPoints{};
     };
     SwapDebug swapDebug() const;
     // Tests: scene cuts the graph finds reset the face tracker (default). Off

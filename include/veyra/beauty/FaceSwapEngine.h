@@ -66,8 +66,10 @@ public:
     // Graph-lifetime resources and passes: the face texture, the state buffer and
     // the align views over the tracker's buffers. `sets`: descriptor sets for the
     // per-frame source view (the ring's slot count).
+    // `keypoints`: the tracker's detector points per slot (the align pass's
+    // side-view fade; null: no such fade).
     bool createResources(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t sets, ID3D12Resource* faces,
-                         ID3D12Resource* landmarks, ID3D12Resource* shapes, std::string& error);
+                         ID3D12Resource* landmarks, ID3D12Resource* shapes, ID3D12Resource* keypoints, std::string& error);
     ID3D12Resource* faceTexture() const { return face_.Get(); }   // non-pixel SRV between frames
     ID3D12Resource* stateBuffer() const { return state_.Get(); }  // non-pixel SRV between frames
 
@@ -94,6 +96,29 @@ public:
         bool async = false;                 // realtime preview: never wait for the network
         uint64_t tag = 0;                   // caller's frame id, returned with the swap state (swapState)
     };
+    // Side-view fade (BeautySwapAlign.hlsl). On a head in profile the face mesh
+    // guesses the far eye, its yaw proxy reads a milder turn, the pose fade
+    // stays open and a swap aligned on those points smears the cheek or draws
+    // an eye and a brow on the temple. On a side view by the detector's own
+    // five points of the locked face (eye distance / eye-to-mouth distance
+    // under kSideWideHi, fully under kSideWideLo; ~0.9 frontal, not lowered by
+    // head roll or pitch) two signals tell:
+    //  - the mesh network's face score. It stays at 1 on frontal faces (covered
+    //    ones included) and collapses on a profile while the validity flag holds
+    //    on by hysteresis: the swap fades as it falls from kSideMeshHi to
+    //    kSideMeshLo;
+    //  - the distance between the mesh's and the detector's eye midpoints, in
+    //    box widths: 0.25 and up where a confident mesh sat beside the face,
+    //    under 0.21 on the clean side views measured. The swap fades from
+    //    kSideOffLo to kSideOffHi.
+    // Off a side view neither applies: small or tilted frontal faces show such
+    // offsets with a correct mesh.
+    // A pose tolerance above the default 0.6 loosens both (kSideMeshTolerance /
+    // kSideOffTolerance per unit). VEYRA_SWAP_SIDE_FADE=0 turns the fade off
+    // (measurements).
+    static constexpr float kSideMeshLo = 0.35f, kSideMeshHi = 0.75f, kSideWideLo = 0.36f, kSideWideHi = 0.44f;
+    static constexpr float kSideOffLo = 0.20f, kSideOffHi = 0.27f;
+    static constexpr float kSideMeshTolerance = 0.30f, kSideOffTolerance = 0.10f, kSideMaxAgeMs = 250.0f;
     // Records align, pack and the target statistics (+ the crop -> network
     // input copy when a run starts this frame). Returns true when run() must
     // follow after the graph submits this list (then recordPost on the next
@@ -164,9 +189,21 @@ public:
     float faceVisibility() const;
     // The swap state BeautySwapAlign left in the frame of the newest network
     // output whose masks were read back (same readback as the visibility, no
-    // wait): the caller's frame tag (Frame::tag), the valid flag and the fade.
+    // wait): the caller's frame tag (Frame::tag), the valid flag and the fade;
+    // the mesh yaw proxy and score, the detector's eye ratios (NaN: no usable
+    // points that frame) with its score, the side-view fade, the locked
+    // track's box and both five-point sets (diagnostics).
     // False before such an output (or without occlusion masks).
-    struct SwapState { uint64_t tag = 0; bool valid = false; float fade = 0.0f; };
+    struct SwapState {
+        uint64_t tag = 0; bool valid = false; float fade = 0.0f;
+        float yaw = 0.0f;             // nose offset along the eye line / eye distance (mesh points)
+        float eyeRatio = 0.0f;        // detector eye distance / detection box width (NaN: none)
+        float sideFade = 1.0f, detectorScore = -1.0f;
+        float meshScore = 0.0f;       // the mesh network's face score
+        float eyeMouth = 0.0f;        // detector eye distance / eye-to-mouth distance (NaN: none)
+        std::array<float, 10> points{}, detectorPoints{};   // the mesh's and the detector's five points, source pixels
+        std::array<float, 4> box{};   // centre x, y, half width, half height (fractions)
+    };
     bool swapState(SwapState& out) const;
     // Head-shape transfer for the paste: donor / target outline width per
     // template row bin and the mouth-to-chin ratio (FaceSwapLooks.h), plus the
@@ -247,10 +284,11 @@ private:
     int latestOutput_ = -1;          // -1: none usable
     uint64_t latestGen_ = 0, gen_ = 1;
     uint32_t launchOutput_ = 0;      // output the pending run() writes
-    static constexpr uint32_t kVisStride = 1024;   // visibility readback bytes per output slot (+ outline profile)
+    static constexpr uint32_t kVisStride = 1280;   // visibility readback bytes per output slot (+ outline profile)
     // Dwords of each slot that carry the launch frame's swap state (state dwords
-    // 0..15: valid, slot, fade, ...), after the mask resolve's own data (0..229).
-    static constexpr uint32_t kVisStateDword = 240, kVisStateBytes = 64;
+    // 0..63: valid, slot, fade, transforms, pose, side-view fade, ...), after the
+    // mask resolve's own data (0..229).
+    static constexpr uint32_t kVisStateDword = 240, kVisStateBytes = 256;
     uint64_t outputTag_[2] = {};     // Frame::tag of the run that last wrote each output
     uint64_t launchTag_ = 0;         // Frame::tag of the frame whose run() is pending
     FaceSwapShapeReference shapeRef_;
@@ -331,6 +369,9 @@ private:
     bool idMeshPoints_ = true;                  // VEYRA_SWAP_ID_POINTS (read once in createResources)
     ID3D12Resource* meshLandmarks_ = nullptr;   // tracker buffers for the select pass's mesh points
     ID3D12Resource* meshShapes_ = nullptr;
+    ID3D12Resource* alignFaces_ = nullptr;      // tracker buffers bound to the align pass
+    ID3D12Resource* alignKeypoints_ = nullptr;
+    bool sideFadeEnv_ = true;                   // VEYRA_SWAP_SIDE_FADE (read once in createResources)
     Microsoft::WRL::ComPtr<ID3D12Fence> idDoneFence_;
     uint64_t idDoneValue_ = 0, idInflightDone_ = 0, idRuns_ = 0;
     bool idRecorded_ = false, idInflight_ = false;

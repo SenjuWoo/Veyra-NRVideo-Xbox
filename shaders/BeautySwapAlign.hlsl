@@ -14,12 +14,15 @@ cbuffer Params : register(b0) {
     uint aLockedId; uint aSrcWidth; uint aSrcHeight; uint aReset;
     float aMaxPose; float aMinConfidence; float aMinEyePx; float aRamp;
     float2 aTpl0; float2 aTpl1; float2 aTpl2; float2 aTpl3; float2 aTpl4;   // template, uv units
-    float aJump; float aPad0;
+    float aJump; uint aSideFade; float aSideMaxAgeMs; float aSideMeshLo;
+    float aSideMeshHi; float aSideWideLo; float aSideWideHi; float aSideOffLo;
+    float aSideOffHi; float aPad0; float aPad1; float aPad2;
 };
 
 StructuredBuffer<BeautyFace> Faces : register(t0);
 StructuredBuffer<float2> Landmarks : register(t1);   // 8 slots x 468, source fractions
 StructuredBuffer<float2> Shapes : register(t2);      // 8 slots x kShapeEntries
+StructuredBuffer<BeautyKeypoints> Keypoints : register(t3);   // 8 slots, parallel to Faces[1..8]
 RWByteAddressBuffer State : register(u0);
 
 static const uint kRightRing[16] = {33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246};   // image-left eye
@@ -38,6 +41,7 @@ void Invalidate() {
     State.Store(kSwapValid * 4, 0u);
     // The temporal fade decays so a re-found face ramps in again.
     SwapStoreF(State, kSwapFade, 0.0);
+    SwapStoreF(State, kSwapBaseFade, 0.0);
     State.Store(kSwapFrames * 4, 0u);
 }
 
@@ -107,12 +111,59 @@ void main() {
     // eyes foreshorten on a turned head; tracker presence scales it.
     const float facePx = length(aTpl1 - aTpl0) / sqrt(k2);
     const float sizeFade = smoothstep(aMinEyePx * 0.6, aMinEyePx, facePx);
-    const float target = saturate(poseFade * sizeFade * saturate(f.shape.w));
 
     // Reset on a new lock, a lost frame or a jump of the crop (cut / seek).
     const bool wasValid = State.Load(kSwapValid * 4) != 0u;
     const uint lastId = State.Load(kSwapLockedId * 4);
     bool reset = aReset != 0u || !wasValid || lastId != aLockedId;
+
+    // Side views. On a head in profile the mesh guesses the far eye: its yaw
+    // proxy then reads a milder turn than the real one, the fade above stays
+    // open, and a swap aligned on those points smears the cheek or draws an eye
+    // and a brow on the temple. On a side view by the detector's own five
+    // points of this face (eye distance / eye-to-mouth distance under
+    // aSideWideHi, fully under aSideWideLo; head roll and pitch do not lower
+    // it) two signals tell:
+    //  - the mesh network's face score: near 1 on frontal faces (covered ones
+    //    included), collapsing on a profile while the validity flag holds on by
+    //    hysteresis. The swap fades as it falls from aSideMeshHi to aSideMeshLo;
+    //  - the distance between the mesh's and the detector's eye midpoints in
+    //    box widths: a confident mesh sitting beside the face. The swap fades
+    //    from aSideOffLo to aSideOffHi.
+    // Off a side view neither applies (small or tilted frontal faces show
+    // offsets of that size with a correct mesh).
+    // It closes faster than it reopens, so a face hovering at a limit does not
+    // flicker; with points older than aSideMaxAgeMs the last value holds (1 on
+    // a new lock).
+    const float meshScore = Shapes[shapeBase].y;
+    float sideFade = 1.0, eyeRatio = kSwapNone, eyeMouth = kSwapNone, detScore = -1.0;
+    float2 det[5] = {float2(kSwapNone, kSwapNone), float2(kSwapNone, kSwapNone), float2(kSwapNone, kSwapNone), float2(kSwapNone, kSwapNone), float2(kSwapNone, kSwapNone)};
+    {
+        const BeautyKeypoints kp = Keypoints[uint(slot)];
+        const float2 eyes = (kp.p01.zw - kp.p01.xy) * size;
+        const float width = (kp.box.x > 0.0 ? kp.box.x : 2.0 * f.box.z) * size.x;
+        const float2 down = ((kp.p23.zw + kp.p4.xy) - (kp.p01.xy + kp.p01.zw)) * 0.5 * size;   // eye midpoint -> mouth midpoint
+        const bool usable = all(isfinite(eyes)) && all(isfinite(down)) && isfinite(width) && width >= 1.0 && kp.p4.w > 0.0 && kp.p4.z <= aSideMaxAgeMs;
+        const float held = SwapLoadF(State, kSwapSideFade);
+        const bool continuing = wasValid && lastId == aLockedId && aReset == 0u && isfinite(held);
+        if (usable) {
+            eyeRatio = length(eyes) / width;
+            eyeMouth = length(eyes) / max(length(down), 1e-3);
+            detScore = kp.p4.w;
+            det[0] = kp.p01.xy * size; det[1] = kp.p01.zw * size; det[2] = kp.p23.xy * size; det[3] = kp.p23.zw * size; det[4] = kp.p4.xy * size;
+            const float sideView = 1.0 - smoothstep(aSideWideLo, aSideWideHi, eyeMouth);
+            const float offset = length((src[0] + src[1]) * 0.5 - (det[0] + det[1]) * 0.5) / max(2.0 * f.box.z * size.x, 1.0);
+            const float trust = smoothstep(aSideMeshLo, aSideMeshHi, meshScore) * (1.0 - smoothstep(aSideOffLo, aSideOffHi, offset));
+            const float now = lerp(1.0, trust, sideView);
+            sideFade = continuing ? lerp(saturate(held), now, now < held ? 0.85 : 0.35) : now;
+        } else if (continuing) {
+            sideFade = saturate(held);
+        }
+        if (aSideFade == 0u) sideFade = 1.0;   // measured, not applied
+    }
+    const float base = saturate(poseFade * sizeFade * saturate(f.shape.w));
+    const float target = base * sideFade;
+
     if (!reset) {
         float prev[6];
         [unroll] for (uint p = 0; p < 6; ++p) prev[p] = SwapLoadF(State, kSwapFwd + p);
@@ -123,13 +174,18 @@ void main() {
         reset = length(moved) > aJump || ratio > 1.0 + aJump * 2.0 || ratio < 1.0 / (1.0 + aJump * 2.0);
         [unroll] for (uint q = 0; q < 6; ++q) SwapStoreF(State, kSwapPrevFwd + q, prev[q]);
     }
-    const float lastFade = reset ? 0.0 : SwapLoadF(State, kSwapFade);
-    const float fade = lerp(lastFade, target, aRamp);
+    // The temporal ramp runs on pose, size and presence; the side-view fade has
+    // its own smoothing above and multiplies the result, so a misplaced swap is
+    // gone within three frames instead of trailing through the ramp.
+    const float lastBase = reset ? 0.0 : SwapLoadF(State, kSwapBaseFade);
+    const float baseFade = lerp(lastBase, base, aRamp);
+    const float fade = baseFade * sideFade;
     const uint frames = reset ? 0u : State.Load(kSwapFrames * 4) + 1u;
 
     State.Store(kSwapValid * 4, 1u);
     State.Store(kSwapSlot * 4, uint(slot));
     SwapStoreF(State, kSwapFade, fade);
+    SwapStoreF(State, kSwapBaseFade, baseFade);
     State.Store(kSwapReset * 4, reset ? 1u : 0u);
     [unroll] for (uint w = 0; w < 6; ++w) { SwapStoreF(State, kSwapFwd + w, fwd[w]); SwapStoreF(State, kSwapInv + w, inv[w]); }
     SwapStoreF(State, kSwapYaw, yaw);
@@ -138,5 +194,13 @@ void main() {
     State.Store(kSwapLockedId * 4, aLockedId);
     State.Store(kSwapFrames * 4, frames);
     SwapStoreF(State, kSwapTargetFade, target);
+    SwapStoreF(State, kSwapEyeRatio, eyeRatio);
+    SwapStoreF(State, kSwapSideFade, sideFade);
+    SwapStoreF(State, kSwapDetScore, detScore);
+    SwapStoreF(State, kSwapMeshScore, meshScore);
+    SwapStoreF(State, kSwapEyeMouth, eyeMouth);
+    [unroll] for (uint dp = 0; dp < 5; ++dp) { SwapStoreF(State, kSwapDetPoints + dp * 2, det[dp].x); SwapStoreF(State, kSwapDetPoints + dp * 2 + 1, det[dp].y); }
+    SwapStoreF(State, kSwapBox, f.box.x); SwapStoreF(State, kSwapBox + 1, f.box.y);
+    SwapStoreF(State, kSwapBox + 2, f.box.z); SwapStoreF(State, kSwapBox + 3, f.box.w);
     [unroll] for (uint e = 0; e < 5; ++e) { SwapStoreF(State, kSwapPoints + e * 2, src[e].x); SwapStoreF(State, kSwapPoints + e * 2 + 1, src[e].y); }
 }

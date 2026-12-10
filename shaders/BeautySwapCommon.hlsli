@@ -21,6 +21,17 @@ static const uint kSwapLockedId = 25;  // uint: track id of the last frame
 static const uint kSwapFrames = 26;    // uint: frames since the last reset
 static const uint kSwapTargetFade = 27;// float: this frame's fade before the temporal ramp
 static const uint kSwapPoints = 28;    // 10 floats: the five fitted points, source pixels (diagnostics)
+// Side-view fade (BeautySwapAlign.hlsl), read back with the state of each network run
+// (FaceSwapEngine::swapState).
+static const uint kSwapEyeRatio = 38;  // float: the detector's eye distance / detection box width of the locked face (kSwapNone: no usable points this frame)
+static const uint kSwapSideFade = 39;  // float: the side-view fade of this frame (smoothed; held while the points are stale)
+static const uint kSwapDetScore = 40;  // float: detector score of those points (-1: none)
+static const uint kSwapBaseFade = 41;  // float: the ramped fade of pose, size and presence (kSwapFade = this x kSwapSideFade)
+static const uint kSwapBox = 42;      // 4 floats: the locked track's box (centre, half size; fractions)
+static const uint kSwapMeshScore = 46; // float: the mesh network's face score of the locked face
+static const uint kSwapEyeMouth = 47;  // float: the detector's eye distance / eye-to-mouth distance (kSwapNone: no usable points)
+static const uint kSwapDetPoints = 48; // 10 floats: the detector's five points, source pixels (kSwapNone: no usable points; diagnostics)
+static const float kSwapNone = -1000.0;
 // Feature layout warp (FaceSwapLooks.h FaceSwapLayoutWarp), written by the CPU
 // when the calibration changes: anchor count (uint), sigma, then per anchor
 // x, y, weight x, weight y from kSwapLayout + 4 (up to 24 anchors).

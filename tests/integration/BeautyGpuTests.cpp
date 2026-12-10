@@ -2293,7 +2293,15 @@ int swapBenchCase() {
 // appearance guard gave it a fresh id in that frame (only then);
 // "target.recheck" 1 when the lock's track jumped and a re-check was requested.
 // "gpu" (when a swap output was read back): the swap state BeautySwapAlign left
-// for harness frame "f" (valid flag, fade), the GPU's truth about what it drew.
+// for harness frame "f" (valid flag, fade), the GPU's truth about what it drew;
+// "bx" the locked track's box (centre, half size; fractions), "ym" the mesh yaw
+// proxy, "ms" the mesh network's face score, "sf" the side-view fade; when the
+// detector's points were usable that frame also "mp" / "dp" (the mesh's and
+// the detector's five points, source pixels), "er" / "em" (detector eye
+// distance / detection box width, / eye-to-mouth distance) and "ds" (its score).
+// VEYRA_FOOTAGE_DUMP_FRAMES=a-b,c,...: those output frames are saved at full
+// resolution (footage-frames/f<N>.jpg), besides VEYRA_FOOTAGE_DUMP_EVERY's
+// half-size frames.
 // The engine is loaded (warm) before the second frame, so runs are comparable.
 std::wstring wideEnv(const wchar_t* name) {
     wchar_t value[32768]{};
@@ -2351,6 +2359,22 @@ int swapFootageCase() {
     const double fps = num("VEYRA_FOOTAGE_FPS", 30.0), start = num("VEYRA_FOOTAGE_START", -1.0), duration = num("VEYRA_FOOTAGE_DURATION", -1.0);
     const bool realtime = num("VEYRA_FOOTAGE_REALTIME", 0.0) == 1.0;
     const int dumpEvery = int(num("VEYRA_FOOTAGE_DUMP_EVERY", 0.0));
+    // Frame ranges to save at full resolution.
+    std::vector<std::pair<uint64_t, uint64_t>> dumpRanges;
+    if (const char* v = std::getenv("VEYRA_FOOTAGE_DUMP_FRAMES"); v && *v) {
+        std::string list = v;
+        for (size_t at = 0; at <= list.size();) {
+            const size_t comma = std::min(list.find(',', at), list.size());
+            const std::string item = list.substr(at, comma - at);
+            unsigned long long a = 0, b = 0;
+            if (std::sscanf(item.c_str(), "%llu-%llu", &a, &b) == 2 && b >= a) dumpRanges.emplace_back(a, b);
+            else if (std::sscanf(item.c_str(), "%llu", &a) == 1) dumpRanges.emplace_back(a, a);
+            at = comma + 1;
+        }
+    }
+    const auto dumpListed = [&](uint64_t f) {
+        return std::any_of(dumpRanges.begin(), dumpRanges.end(), [&](const auto& r) { return f >= r.first && f <= r.second; });
+    };
     unsigned w = 2560, h = 1440;
     if (const char* v = std::getenv("VEYRA_FOOTAGE_SIZE"); v && *v && std::sscanf(v, "%ux%u", &w, &h) != 2) w = h = 0;
     const bool sizeOk = w >= 64 && h >= 64 && w <= 7680 && h <= 4320 && !(w & 1) && !(h & 1);
@@ -2359,7 +2383,7 @@ int swapFootageCase() {
     if (!clipOk || !sizeOk || !(fps > 0.0 && fps <= 240.0)) return finish(*gpu, "swap-footage");
     const fs::path outPath = wideEnv(L"VEYRA_FOOTAGE_OUT").empty() ? gOut / "swap-footage.jsonl" : fs::path(wideEnv(L"VEYRA_FOOTAGE_OUT"));
     const fs::path frameDir = gOut / "footage-frames";
-    if (dumpEvery > 0) fs::create_directories(frameDir, ec);
+    if (dumpEvery > 0 || !dumpRanges.empty()) fs::create_directories(frameDir, ec);
     if (outPath.has_parent_path()) fs::create_directories(outPath.parent_path(), ec);
 
     // Same swap setup as swapCase, at the threshold the app adopts on a pack pick.
@@ -2460,8 +2484,22 @@ int swapFootageCase() {
                             d.lockedId, json4(d.lockedIdentity), d.engineLockedId, d.aligned ? "true" : "false", d.faceReady ? "true" : "false",
                             d.networkRuns, d.identityRuns, json4(d.visibility));
         // The GPU's own swap state, for the frame it belongs to (process() got f + 1 as the frame id).
-        if (d.gpuKnown && d.gpuFrameId > 0)
-            line += std::format(",\"gpu\":{{\"f\":{},\"valid\":{},\"fade\":{}}}", d.gpuFrameId - 1, d.gpuValid ? 1 : 0, json4(d.gpuFade));
+        if (d.gpuKnown && d.gpuFrameId > 0) {
+            line += std::format(",\"gpu\":{{\"f\":{},\"valid\":{},\"fade\":{},\"sf\":{},\"ym\":{},\"ms\":{}", d.gpuFrameId - 1, d.gpuValid ? 1 : 0, json4(d.gpuFade),
+                                json4(d.gpuSideFade), json4(d.gpuYaw), json4(d.gpuMeshScore));
+            line += std::format(",\"bx\":[{},{},{},{}]", json4(d.gpuBox[0]), json4(d.gpuBox[1]), json4(d.gpuBox[2]), json4(d.gpuBox[3]));
+            if (std::isfinite(d.gpuEyeRatio)) {
+                line += ",\"mp\":[";
+                for (size_t i = 0; i < 10; ++i) line += std::format("{}{:.1f}", i ? "," : "", d.gpuPoints[i]);
+                line += "],\"dp\":[";
+                for (size_t i = 0; i < 10; ++i) line += std::format("{}{:.1f}", i ? "," : "", d.gpuDetectorPoints[i]);
+                line += "]";
+            }
+            if (std::isfinite(d.gpuEyeRatio))
+                line += std::format(",\"er\":{},\"em\":{},\"ds\":{}", json4(d.gpuEyeRatio), json4(std::isfinite(d.gpuEyeMouth) ? d.gpuEyeMouth : 0.0f),
+                                    json4(d.gpuDetectorScore));
+            line += "}";
+        }
         line += std::format(",\"target\":{{\"state\":{},\"e\":{},\"score\":{},\"best\":{},\"recheck\":{}}},\"snapAge\":{},\"obs\":[", d.targetState,
                             json4(d.targetEvidence), json4(d.targetScore), json4(d.targetBest), d.recheck ? 1 : 0, d.snapAge);
         for (size_t k = 0; k < d.observations.size(); ++k) {
@@ -2479,7 +2517,16 @@ int swapFootageCase() {
         if (d.lockedId) lockedIds.insert(d.lockedId);
         acquisitions += prevLocked == 0 && d.lockedId != 0;
         prevLocked = d.lockedId;
-        if (dumpEvery > 0 && f % uint64_t(dumpEvery) == 0) {
+        if (dumpListed(f)) {
+            auto* texture = gpu->graph->videoFrameResource(outputs.videoSlot);
+            const bool read = texture && (texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM ? sink::readRgba8(gpu->ctx, gpu->ring, texture, shot)
+                                                                                                    : gpu->readHalf(texture, shot));
+            to8bit(shot);
+            const auto path = frameDir / std::format("f{}.jpg", f);
+            fs::remove(path, ec);
+            if (!read || shot.pixels.size() != size_t(shot.width) * shot.height * 4) std::printf("WARN swap-footage: frame %llu not read back\n", static_cast<unsigned long long>(f));
+            else if (!sink::saveImage(path.wstring(), shot, true, sink::ImageAlpha::Opaque)) std::printf("WARN could not save %s\n", path.string().c_str());
+        } else if (dumpEvery > 0 && f % uint64_t(dumpEvery) == 0) {
             auto* texture = gpu->graph->videoFrameResource(outputs.videoSlot);
             const bool read = texture && (texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM ? sink::readRgba8(gpu->ctx, gpu->ring, texture, shot)
                                                                                                     : gpu->readHalf(texture, shot));

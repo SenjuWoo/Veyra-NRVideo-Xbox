@@ -1473,6 +1473,15 @@ EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
         d.gpuFrameId = gpuState.tag;
         d.gpuValid = gpuState.valid;
         d.gpuFade = gpuState.fade;
+        d.gpuYaw = gpuState.yaw;
+        d.gpuEyeRatio = gpuState.eyeRatio;
+        d.gpuSideFade = gpuState.sideFade;
+        d.gpuDetectorScore = gpuState.detectorScore;
+        d.gpuMeshScore = gpuState.meshScore;
+        d.gpuEyeMouth = gpuState.eyeMouth;
+        d.gpuBox = gpuState.box;
+        d.gpuPoints = gpuState.points;
+        d.gpuDetectorPoints = gpuState.detectorPoints;
     }
     if (!faceTracker_) return d;
     const auto& snaps = faceTracker_->tracks();
@@ -1569,7 +1578,7 @@ bool EnhanceGraph::createBeautyShared(){
         // the swap later (hot settings) needs no view rebinding.
         std::string swapError;
         swapEngineCreated_=swapEngine_.createResources(context_.device(),ring_->queue(),ring_->slotCount(),
-            faceTracker_->faces(),faceTracker_->landmarks(),faceTracker_->shapes(),swapError);
+            faceTracker_->faces(),faceTracker_->landmarks(),faceTracker_->shapes(),faceTracker_->keypoints(),swapError);
         if(!swapEngineCreated_)veyra::log::warn("beauty-swap","swap engine unavailable: "+swapError);
         if(swapAnyActive()){
             faceTracker_->setSwapReadback(true);

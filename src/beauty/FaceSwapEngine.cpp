@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <limits>
 
 #include "veyra/Log.h"
 #include "veyra/RuntimePaths.h"
@@ -899,7 +900,7 @@ void FaceSwapEngine::shutdown() {
 }
 
 bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t sets, ID3D12Resource* faces,
-                                     ID3D12Resource* landmarks, ID3D12Resource* shapes, std::string& error) {
+                                     ID3D12Resource* landmarks, ID3D12Resource* shapes, ID3D12Resource* keypoints, std::string& error) {
     device_ = device;
     queue_ = queue;
     sets_ = std::max(1u, sets);
@@ -920,6 +921,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     idMeshPoints_ = faceSwapEnv("VEYRA_SWAP_ID_POINTS") != "det";
     meshLandmarks_ = landmarks;
     meshShapes_ = shapes;
+    alignFaces_ = faces;
+    alignKeypoints_ = keypoints;
+    // Side-view fade against the detector's points (default on; =0 turns it off).
+    sideFadeEnv_ = faceSwapEnv("VEYRA_SWAP_SIDE_FADE") != "0";
     // The network's own compute queue (normal priority): its work overlaps the
     // graph's instead of sitting in the frame's queue order. Without it the
     // network records on the graph queue (same-frame, as offline).
@@ -958,10 +963,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     faceState_ = stateState_ = D3D12_RESOURCE_STATE_COMMON;
     if (!face_ || !state_) { error = "face swap texture / state allocation failed"; return false; }
     std::vector<uint8_t> cs;
-    // Align: t0 faces, t1 landmarks, t2 shapes | u0 state.
+    // Align: t0 faces, t1 landmarks, t2 shapes, t3 keypoints | u0 state.
     // Pack: t0 source | u0 tensor, u1 state (bilinear sampler s1), one set per ring slot.
     // Stats: t0 unused | u0 tensor, u1 state. Post: t0 unused | u0 output, u1 mask, u2 face, u3 state.
-    if (!align_.loadShader("BeautySwapAlign.dxil", cs) || !align_.create(device, cs, 4, 3, 1, 20) ||
+    if (!align_.loadShader("BeautySwapAlign.dxil", cs) || !align_.create(device, cs, 5, 4, 1, 28) ||
         !pack_.loadShader("BeautySwapPack.dxil", cs) || !pack_.create(device, cs, 3, 1, 2, 12, 0, true) ||
         !stats_.loadShader("BeautySwapStats.dxil", cs) || !stats_.create(device, cs, 3, 1, 2, 16) ||
         !post_.loadShader("BeautySwapPost.dxil", cs) || !post_.create(device, cs, 6, 1, 5, 16)) {
@@ -1005,7 +1010,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     stager_.stageSrv(landmarks, &structured, align_.heap.Get(), 1);
     structured.Buffer.NumElements = shapes ? UINT(shapes->GetDesc().Width / 8) : 1;
     stager_.stageSrv(shapes, &structured, align_.heap.Get(), 2);
-    rawUav(device, state_.Get(), cpuAt(align_, 3));
+    structured.Buffer.StructureByteStride = 64;
+    structured.Buffer.NumElements = keypoints ? UINT(keypoints->GetDesc().Width / 64) : 1;
+    stager_.stageSrv(keypoints, &structured, align_.heap.Get(), 3);
+    rawUav(device, state_.Get(), cpuAt(align_, 4));
     packSources_.assign(sets_, nullptr);
     return true;
 }
@@ -1874,12 +1882,22 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
     }
     // Align (every frame: the paste follows the face whatever the network does).
     {
-        uint32_t c[20]{};
+        for (ID3D12Resource* r : {alignFaces_, meshLandmarks_, meshShapes_, alignKeypoints_})
+            if (r) tracker.transition(list, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        uint32_t c[28]{};
         c[0] = frame.lockedId; c[1] = frame.width; c[2] = frame.height; c[3] = frame.reset ? 1u : 0u;
         c[4] = bits(frame.maxPose); c[5] = bits(frame.minConfidence); c[6] = bits(12.0f); c[7] = bits(0.35f);
         for (int i = 0; i < 10; ++i) c[8 + i] = bits(inst->tpl[size_t(i)]);
-        c[18] = bits(0.15f); c[19] = 0;
-        align_.bind(list, reinterpret_cast<const float*>(c), gpuAt(align_, 0), gpuAt(align_, 3));
+        c[18] = bits(0.15f);
+        // Side-view fade (limits at the default pose tolerance; more tolerance
+        // loosens them, less leaves them: the pose fade itself tightens then).
+        const float loosen = std::max(frame.maxPose - 0.6f, 0.0f);
+        const float meshLo = std::max(kSideMeshLo - kSideMeshTolerance * loosen, 0.02f);
+        const float offLo = kSideOffLo + kSideOffTolerance * loosen;
+        c[19] = sideFadeEnv_ && alignKeypoints_ ? 1u : 0u;
+        c[20] = bits(kSideMaxAgeMs); c[21] = bits(meshLo); c[22] = bits(meshLo + (kSideMeshHi - kSideMeshLo));
+        c[23] = bits(kSideWideLo); c[24] = bits(kSideWideHi); c[25] = bits(offLo); c[26] = bits(offLo + (kSideOffHi - kSideOffLo));
+        align_.bind(list, reinterpret_cast<const float*>(c), gpuAt(align_, 0), gpuAt(align_, 4));
         list->Dispatch(1, 1, 1);
         uavBarrier(list, {state_.Get()});
     }
@@ -2285,6 +2303,17 @@ bool FaceSwapEngine::swapState(SwapState& out) const {
     out.tag = outputTag_[o];
     out.valid = valid != 0u;
     out.fade = std::isfinite(v[2]) ? v[2] : 0.0f;   // kSwapFade
+    // BeautySwapCommon.hlsli kSwapYaw (22), kSwapPoints (28), kSwapEyeRatio (38),
+    // kSwapSideFade (39), kSwapDetScore (40), kSwapBox (42), kSwapMeshScore (46),
+    // kSwapEyeMouth (47), kSwapDetPoints (48).
+    out.yaw = std::isfinite(v[22]) ? v[22] : 0.0f;
+    out.eyeRatio = v[38] > -999.0f ? v[38] : std::numeric_limits<float>::quiet_NaN();
+    out.sideFade = std::isfinite(v[39]) ? v[39] : 1.0f;
+    out.detectorScore = v[40];
+    out.meshScore = std::isfinite(v[46]) ? v[46] : 0.0f;
+    out.eyeMouth = v[47] > -999.0f ? v[47] : std::numeric_limits<float>::quiet_NaN();
+    for (int i = 0; i < 4; ++i) out.box[size_t(i)] = v[42 + i];
+    for (int i = 0; i < 10; ++i) { out.points[size_t(i)] = v[28 + i]; out.detectorPoints[size_t(i)] = v[48 + i]; }
     return true;
 }
 
