@@ -808,7 +808,8 @@ static void testTarget() {
     }
     {   // Schedule: unknown faces first (newest first), then the lock every
         // 50 ms, undecided tracks by age, verified (250 ms) and rejected
-        // (1000 ms) re-checks by how overdue they are; truncated to the budget.
+        // (125 ms after a first negative verdict) re-checks by how overdue they
+        // are; truncated to the budget.
         auto t = makeTarget();
         t.observe(sighting(1, strongLook, 0.0));    // locked
         t.observe(sighting(6, strongLook, 0.0));    // verified, no lead over 1
@@ -824,12 +825,153 @@ static void testTarget() {
         CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7}));
         t.schedule(present, 60.0, 2, order);
         CHECK((order == std::vector<uint32_t>{5, 2}));
+        t.schedule(present, 124.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7}));
+        t.schedule(present, 125.0, 16, order);
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 3}));
         t.schedule(present, 250.0, 16, order);
-        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 6}));
-        t.schedule(present, 1000.0, 16, order);
-        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 6, 3}));
+        CHECK((order == std::vector<uint32_t>{5, 2, 1, 4, 7, 3, 6}));
         t.schedule({}, 1000.0, 16, order);
         CHECK(order.empty());
+    }
+    {   // Backoff after negative verdicts (the fz4s case): one Reject on a
+        // transition frame no longer parks the target for a second - she is
+        // re-scored after 125 ms and a Strong then locks her.
+        auto t = makeTarget();
+        CHECK(t.observe(sighting(1, lowLook, 0.0)) == FaceSwapVerdict::Reject);
+        CHECK(step(t, {1}, 0.0).lockedId == 0 && near(t.evidence(1), -2.0f));
+        std::vector<uint32_t> order;
+        t.schedule(std::vector<uint32_t>{1}, 100.0, 4, order);
+        CHECK(order.empty());
+        t.schedule(std::vector<uint32_t>{1}, 125.0, 4, order);
+        CHECK((order == std::vector<uint32_t>{1}));
+        CHECK(t.observe(sighting(1, strongLook, 125.0)) == FaceSwapVerdict::Strong);
+        CHECK(step(t, {1}, 150.0).lockedId == 1);
+    }
+    {   // The wait doubles per negative verdict in a row up to rejectedMs; any
+        // other verdict starts it over.
+        auto t = makeTarget();
+        const auto alike = targetFace(0.42f, 0.80f);
+        std::vector<uint32_t> order;
+        const std::vector<uint32_t> one{1};
+        double at = 0.0;
+        const double waits[] = {125.0, 250.0, 500.0, 1000.0, 1000.0};
+        bool doubling = true;
+        for (int k = 0; k < 5; ++k) {
+            CHECK(t.observe(sighting(1, k % 2 ? alike : lowLook, at)) != FaceSwapVerdict::Neutral);
+            step(t, one, at);
+            t.schedule(one, at + waits[k] - 1.0, 4, order);
+            doubling = doubling && order.empty();
+            t.schedule(one, at + waits[k], 4, order);
+            doubling = doubling && order == one;
+            at += waits[k];
+        }
+        CHECK(doubling);
+        CHECK(t.observe(sighting(1, lowLook, at, 10.0f)) == FaceSwapVerdict::Neutral);   // a non-face crop says nothing
+        t.schedule(one, at + 124.0, 4, order);
+        CHECK(order.empty());
+        t.schedule(one, at + 125.0, 4, order);
+        CHECK(order == one);
+    }
+    {   // A re-check request puts the lock first, ahead of unknown faces and its
+        // cadence, until a result of a request made at or after it arrives.
+        auto t = makeTarget();
+        t.observe(sighting(1, strongLook, 0.0));
+        CHECK(step(t, {1, 5}, 0.0).lockedId == 1);
+        std::vector<uint32_t> order;
+        t.schedule(std::vector<uint32_t>{1, 5}, 10.0, 4, order);
+        CHECK((order == std::vector<uint32_t>{5}));
+        t.requestRecheck(1, 10.0);
+        CHECK(t.recheckPending(1));
+        t.schedule(std::vector<uint32_t>{1, 5}, 10.0, 4, order);
+        CHECK((order == std::vector<uint32_t>{1, 5}));
+        t.observe(sighting(1, strongLook, 5.0));    // requested before the jump: still pending
+        CHECK(t.recheckPending(1));
+        t.observe(sighting(1, strongLook, 10.0));   // requested with the re-check
+        CHECK(!t.recheckPending(1));
+        t.schedule(std::vector<uint32_t>{1, 5}, 20.0, 4, order);
+        CHECK((order == std::vector<uint32_t>{5}));
+        t.reset();
+        CHECK(!t.recheckPending(1));
+    }
+    {   // An occluded face is not evidence against the lock - judged against the
+        // lock's own visibility baseline (mean visibility of its Strong / Accept
+        // results since it was locked, at least occludedBaselineMin of them): a
+        // reading under occludedRatio x baseline leaves the lock alone, unless
+        // the track jumped since its last positive result; a look-alike always
+        // releases; an ordinary uncovered reading counts as usual.
+        const FaceSwapTarget::Config config;
+        CHECK(near(config.occludedRatio, 0.75f) && config.occludedBaselineMin == 3);
+        const auto seen = [](FaceSwapObservation o, float visibility) { o.visibility = visibility; return o; };
+        // Locked at 100 ms, then `samples` Strong results seen at `baseline`.
+        const auto locked = [&](float baseline, int samples) {
+            auto t = makeTarget(config);
+            t.observe(sighting(1, strongLook, 0.0));
+            t.observe(sighting(1, strongLook, 100.0));
+            CHECK(step(t, {1}, 100.0).lockedId == 1 && near(t.evidence(1), 4.0f));
+            for (int i = 0; i < samples; ++i) {
+                CHECK(t.observe(seen(sighting(1, strongLook, 200.0 + 100.0 * i), baseline)) == FaceSwapVerdict::Strong);
+                CHECK(step(t, {1}, 200.0 + 100.0 * i).lockedId == 1);
+            }
+            return t;
+        };
+        const auto maskLook = targetFace(0.05f, 0.0f, 3);   // the mask's own embedding: unlike every look of her (chain break)
+        float base = 0.0f;
+        bool occluded = true;
+        {   // (a) baseline 0.75, reading 0.72: an ordinary uncovered reading, the miss counts.
+            auto t = locked(0.75f, 3);
+            CHECK(near(t.visibilityBaseline(), 0.75f));
+            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.72f)) == FaceSwapVerdict::Reject);
+            CHECK(t.lastOcclusion(1, base, occluded) && near(base, 0.75f) && !occluded);
+            CHECK(t.observe(seen(sighting(1, lowLook, 700.0), 0.72f)) == FaceSwapVerdict::Reject);
+            CHECK(step(t, {1}, 700.0).lockedId == 0);
+        }
+        {   // (b) baseline 0.85, reading 0.60: covered, ignored, the lock kept.
+            auto t = locked(0.85f, 3);
+            for (int i = 0; i < 4; ++i) {
+                CHECK(t.observe(seen(sighting(1, i % 2 ? lowLook : maskLook, 600.0 + 100.0 * i), 0.60f)) == FaceSwapVerdict::Neutral);
+                CHECK(step(t, {1}, 600.0 + 100.0 * i).lockedId == 1);
+            }
+            CHECK(t.lastOcclusion(1, base, occluded) && near(base, 0.85f) && occluded);
+            CHECK(near(t.evidence(1), 4.0f));
+            // Covered results neither move the baseline nor become the chain
+            // reference: uncovered again, a miss is a plain Reject.
+            CHECK(near(t.visibilityBaseline(), 0.85f));
+            CHECK(t.observe(seen(sighting(1, lowLook, 1000.0), 0.85f)) == FaceSwapVerdict::Reject);
+        }
+        {   // (c) as (b), but the track jumped since its last positive result.
+            auto t = locked(0.85f, 3);
+            t.requestRecheck(1, 550.0);
+            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.60f)) == FaceSwapVerdict::Reject);
+            CHECK(t.lastOcclusion(1, base, occluded) && !occluded);
+            CHECK(t.observe(seen(sighting(1, lowLook, 700.0), 0.60f)) == FaceSwapVerdict::Reject);
+            CHECK(step(t, {1}, 700.0).lockedId == 0);
+            // A positive result after the jump restores the rule.
+            auto u = locked(0.85f, 3);
+            u.requestRecheck(1, 550.0);
+            CHECK(u.observe(seen(sighting(1, strongLook, 600.0), 0.85f)) == FaceSwapVerdict::Strong);
+            CHECK(u.observe(seen(sighting(1, lowLook, 700.0), 0.60f)) == FaceSwapVerdict::Neutral);
+        }
+        {   // (d) a covered look-alike releases.
+            auto t = locked(0.85f, 3);
+            CHECK(t.observe(seen(sighting(1, targetFace(0.42f, 0.80f), 600.0), 0.30f)) == FaceSwapVerdict::LookAlike);
+            CHECK(step(t, {1}, 600.0).lockedId == 0);
+        }
+        {   // (e) fewer than 3 baseline samples: nothing counts as occluded.
+            auto t = locked(0.85f, 2);
+            CHECK(t.visibilityBaseline() < 0.0f);
+            CHECK(t.observe(seen(sighting(1, lowLook, 600.0), 0.30f)) == FaceSwapVerdict::Reject);
+            CHECK(t.lastOcclusion(1, base, occluded) && base < 0.0f && !occluded);
+        }
+        {   // Unknown visibility is never occluded; the rule is for the lock only;
+            // a new lock builds its own baseline.
+            auto t = locked(0.85f, 3);
+            CHECK(t.observe(sighting(1, lowLook, 600.0)) == FaceSwapVerdict::Reject);
+            CHECK(t.observe(seen(sighting(2, lowLook, 600.0), 0.30f)) == FaceSwapVerdict::Reject);
+            CHECK(t.lastOcclusion(2, base, occluded) && base < 0.0f && !occluded);
+            t.reset();
+            CHECK(t.visibilityBaseline() < 0.0f);
+        }
     }
 }
 

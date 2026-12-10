@@ -1068,7 +1068,9 @@ public:
     // and the frame also reports the decision, the snapshot age (frames between
     // the tracker snapshot used and this frame, -1 when it was discarded as
     // older than the last tracker reset) and the recognizer results applied in
-    // this frame.
+    // this frame. `gpu*`: the swap state BeautySwapAlign left in the frame of
+    // the newest read-back network output (valid flag, fade) and the frame id
+    // the caller passed to process() for that frame (FaceSwapEngine::swapState).
     struct SwapDebugTrack {
         uint32_t id = 0;
         float cx = 0, cy = 0, hw = 0, hh = 0, score = 0, presence = 0, yaw = 0, pitch = 0, identity = -1.0f;
@@ -1080,6 +1082,10 @@ public:
         uint32_t id = 0;
         float positive = -1.0f, negative = 0.0f, norm = 0.0f, sharpness = 0.0f, eyeRatio = 0.0f, facePx = 0.0f;
         int verdict = 0;   // beauty::FaceSwapVerdict in enum order
+        bool meshPoints = false;    // crop aligned on the mesh's five points (else the detector's)
+        float visibility = -1.0f;   // occlusion visibility the decision saw (locked track; -1 unknown)
+        float baseline = -1.0f;     // the lock's visibility baseline it was held against (-1: none yet / not the lock)
+        bool occluded = false;      // counted as occluded (below FaceSwapTarget::Config::occludedRatio x baseline)
     };
     struct SwapDebug {
         std::vector<SwapDebugTrack> tracks;
@@ -1094,7 +1100,11 @@ public:
         int targetState = 0;   // beauty::FaceSwapTargetState in enum order
         float targetEvidence = 0.0f, targetScore = -1.0f, targetBest = -1.0f;
         int snapAge = -1;
+        bool recheck = false;       // the lock's track jumped in this frame's snapshot: re-check requested
         std::vector<SwapDebugObservation> observations;
+        bool gpuKnown = false, gpuValid = false;
+        uint64_t gpuFrameId = 0;
+        float gpuFade = 0.0f;
     };
     SwapDebug swapDebug() const;
     // Tests: scene cuts the graph finds reset the face tracker (default). Off
@@ -1525,8 +1535,8 @@ private:
     // Who to swap, from a target profile (FaceSwapTarget): replaces the gate
     // above while a profile is loaded and the recognizer runs on the GPU.
     // Recognizer requests name track ids; the GPU cuts and aligns the crops in
-    // the frame itself from the detector's own points (FaceSwapEngine track
-    // requests), and results come back describing themselves.
+    // the frame itself from the mesh's or the detector's points (FaceSwapEngine
+    // track requests), and results come back describing themselves.
     void updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs,
                           uint32_t slot, bool trackerReset);
     bool swapTargetUsable() const { return swapProfile_ && swapEngineCreated_ && swapEngine_.identityTracksReady(); }
@@ -1539,6 +1549,15 @@ private:
     double swapTargetLockLostPts_ = -1e300;   // when the lock last ended because its track disappeared
     struct SwapIdentityRequest { bool valid = false; uint64_t epoch = 0; double ptsMs = 0.0; };
     SwapIdentityRequest swapIdRequest_{};     // the one recognizer request in flight
+    // Lowest occlusion visibility of the locked face seen while that request is
+    // in flight (-1: none known) and the lock it belongs to.
+    float swapIdVisMin_ = -1.0f;
+    uint32_t swapIdVisId_ = 0;
+    // The locked track in the last tracker snapshots (discontinuity test).
+    struct SwapTrackStep { uint64_t record = 0; uint32_t id = 0; float cx = 0, cy = 0, hw = 0; };
+    SwapTrackStep swapStepPrev_{}, swapStepPrev2_{};
+    bool swapRecheckNow_ = false;             // a re-check was requested this frame (debug)
+    uint64_t swapRechecks_ = 0;
     beauty::FaceSwapTargetDecision swapTargetDecision_{};
     std::vector<SwapDebugObservation> swapObservations_;   // applied in the last frame (<= kIdentityBatch)
     int swapSnapAge_ = -1;

@@ -92,6 +92,7 @@ public:
         float minConfidence = 0.5f;
         uint32_t slot = 0;                  // ring slot (descriptor set)
         bool async = false;                 // realtime preview: never wait for the network
+        uint64_t tag = 0;                   // caller's frame id, returned with the swap state (swapState)
     };
     // Records align, pack and the target statistics (+ the crop -> network
     // input copy when a run starts this frame). Returns true when run() must
@@ -129,6 +130,7 @@ public:
         float eyeRatio = 0.0f;    // eye distance / track box width
         float facePx = 0.0f;      // track box width, source pixels
         float sharpness = 0.0f;   // Laplacian variance of the crop's centre x 1000 (BeautySwapSharp.hlsl)
+        bool meshPoints = false;  // the crop was aligned on the face mesh's five points (else the detector's)
     };
     bool identityReady() const;
     // The track request below can run (its select and sharpness passes loaded too).
@@ -141,13 +143,17 @@ public:
     // (`faces` / `keypoints`, FaceTracker buffers, non-pixel SRV) - first every
     // track whose id is above `knownMaxId` (faces the caller has not heard of,
     // highest id first), then `ids` in order (at most kIdentityBatch are read),
-    // only tracks detected this frame - and aligns each crop on the detector's
-    // own five points of this frame (BeautySwapSelect / Embed / Sharp.hlsl).
+    // only tracks detected this frame - and aligns each crop on the face mesh's
+    // five points of this frame where the slot has a valid mesh (the points the
+    // swap itself is aligned on; VEYRA_SWAP_ID_POINTS=det turns that off), else
+    // on the detector's own points (BeautySwapSelect / Embed / Sharp.hlsl).
+    // `firstAhead`: ids[0] takes the first row, ahead of the unknown faces (a
+    // lock re-check).
     // The results describe themselves: takeIdentity returns each row's track id
     // with its measurements, so nothing of one request mixes with another's.
     bool recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source, uint32_t width,
                         uint32_t height, float workingToWhite, uint32_t slot, ID3D12Resource* faces, ID3D12Resource* keypoints,
-                        const std::vector<uint32_t>& ids, uint32_t knownMaxId);
+                        const std::vector<uint32_t>& ids, uint32_t knownMaxId, bool firstAhead = false);
     bool identityRecorded() const { return idRecorded_; }
     void runIdentity();
     bool takeIdentity(std::vector<IdentityResult>& out);
@@ -156,6 +162,15 @@ public:
     // of the newest swap output: 1 = nothing in front of the face, low = a
     // mask, hands or hair cover it. -1 without masks or before an output.
     float faceVisibility() const;
+    // The swap state BeautySwapAlign left in the frame of the newest network
+    // output whose masks were read back (same readback as the visibility, no
+    // wait): the caller's frame tag (Frame::tag), the valid flag and the fade.
+    // False before such an output (or without occlusion masks).
+    struct SwapState { uint64_t tag = 0; bool valid = false; float fade = 0.0f; };
+    // faceVisibility(), but -1 when that output's frame did not draw the swap
+    // (its swap state invalid: the mask was not on the face).
+    float drawnFaceVisibility() const;
+    bool swapState(SwapState& out) const;
     // Head-shape transfer for the paste: donor / target outline width per
     // template row bin and the mouth-to-chin ratio (FaceSwapLooks.h), plus the
     // template rows the paste needs. The target reference calibrates from the
@@ -236,6 +251,11 @@ private:
     uint64_t latestGen_ = 0, gen_ = 1;
     uint32_t launchOutput_ = 0;      // output the pending run() writes
     static constexpr uint32_t kVisStride = 1024;   // visibility readback bytes per output slot (+ outline profile)
+    // Dwords of each slot that carry the launch frame's swap state (state dwords
+    // 0..15: valid, slot, fade, ...), after the mask resolve's own data (0..229).
+    static constexpr uint32_t kVisStateDword = 240, kVisStateBytes = 64;
+    uint64_t outputTag_[2] = {};     // Frame::tag of the run that last wrote each output
+    uint64_t launchTag_ = 0;         // Frame::tag of the frame whose run() is pending
     FaceSwapShapeReference shapeRef_;
     FaceSwapLayoutReference layoutRef_;
     FaceSwapLayoutWarp layoutWarp_;
@@ -311,6 +331,9 @@ private:
     static constexpr uint32_t kIdMetaRowBytes = 64;
     static constexpr uint64_t kIdMetaOffset = uint64_t(kIdentityBatch) * 512 * 4;
     bool idSelfDescribing_ = false;             // the recorded / in-flight request is a track request
+    bool idMeshPoints_ = true;                  // VEYRA_SWAP_ID_POINTS (read once in createResources)
+    ID3D12Resource* meshLandmarks_ = nullptr;   // tracker buffers for the select pass's mesh points
+    ID3D12Resource* meshShapes_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> idDoneFence_;
     uint64_t idDoneValue_ = 0, idInflightDone_ = 0, idRuns_ = 0;
     bool idRecorded_ = false, idInflight_ = false;

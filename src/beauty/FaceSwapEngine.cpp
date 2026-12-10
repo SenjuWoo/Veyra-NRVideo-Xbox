@@ -773,6 +773,10 @@ struct FaceSwapEngine::Instance {
     // Visible inner-face share per output slot (written by the mask resolve,
     // copied here on the network queue; persistently mapped).
     ComPtr<ID3D12Resource> visReadback;   // per output slot (kVisStride bytes): visibility, then the outline profile
+    // Swap state of each launch frame (state dwords 0..15 per output slot, copied
+    // on the graph queue when the run starts, into the visibility readback by
+    // the mask job). Default heap, COMMON (implicit promotion on both queues).
+    ComPtr<ID3D12Resource> stateCopy;
     const float* visMapped = nullptr;
     std::shared_ptr<FaceSwapShapeProfile> donorShape;   // head-shape transfer (null: no parser / no donor outline)
     FaceSwapLayout donorLayout;                         // feature layout transfer (invalid: no parser / features not found)
@@ -788,7 +792,7 @@ struct FaceSwapEngine::Instance {
     ComPtr<ID3D12Resource> idReadback;   // embeddings, then the request's row descriptions (kIdMetaOffset)
     ComPtr<ID3D12Resource> idMeta;       // row descriptions (BeautySwapSelect.hlsl), UAV between uses
     pipeline::ComputePass embed;   // sets_ x [t0 source, u0 idIn, u1 idMeta]
-    pipeline::ComputePass select;  // [t0 tracker faces, t1 tracker keypoints, u0 idMeta]
+    pipeline::ComputePass select;  // [t0 tracker faces, t1 tracker keypoints, t2 mesh landmarks, t3 mesh shapes, u0 idMeta]
     pipeline::ComputePass sharp;   // [t0 unused, u0 idIn, u1 idMeta]
     ID3D12Resource* selectFaces = nullptr;       // tracker buffers the select views point at
     ID3D12Resource* selectKeypoints = nullptr;
@@ -885,6 +889,7 @@ void FaceSwapEngine::shutdown() {
     launchValue_ = doneValue_ = delayValue_ = inflightDone_ = 0;
     outputDone_[0] = outputDone_[1] = 0;
     outputGen_[0] = outputGen_[1] = 0;
+    outputTag_[0] = outputTag_[1] = 0;
     idFailed_ = false;
     netQueue_.Reset();
     inflight_ = launchPending_ = faceReady_ = false;
@@ -911,6 +916,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
     testDelayMs_ = uint32_t(envFloat("VEYRA_SWAP_TEST_DELAY_MS", 0.0f, 0.0f, 2000.0f));
     forceAsync_ = faceSwapEnv("VEYRA_SWAP_ASYNC") == "1";
     forceSync_ = faceSwapEnv("VEYRA_SWAP_SYNC") == "1";
+    // Identity crops on the mesh's five points (default) or the detector's.
+    idMeshPoints_ = faceSwapEnv("VEYRA_SWAP_ID_POINTS") != "det";
+    meshLandmarks_ = landmarks;
+    meshShapes_ = shapes;
     // The network's own compute queue (normal priority): its work overlaps the
     // graph's instead of sitting in the frame's queue order. Without it the
     // network records on the graph queue (same-frame, as offline).
@@ -975,9 +984,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
         embed_ = {};
     }
     // Track requests (rows picked and aligned on the GPU): select t0 faces, t1
-    // keypoints | u0 rows; sharpness t0 unused | u0 tensor, u1 rows. Without
-    // them only the legacy CPU-aligned crops can be scored.
-    if (embed_.pso && (!select_.loadShader("BeautySwapSelect.dxil", cs) || !select_.create(device, cs, 3, 2, 1, 20) ||
+    // keypoints, t2 mesh landmarks, t3 mesh shapes | u0 rows; sharpness t0
+    // unused | u0 tensor, u1 rows. Without them only the legacy CPU-aligned
+    // crops can be scored.
+    if (embed_.pso && (!select_.loadShader("BeautySwapSelect.dxil", cs) || !select_.create(device, cs, 5, 4, 1, 20) ||
                        !sharp_.loadShader("BeautySwapSharp.dxil", cs) || !sharp_.create(device, cs, 3, 1, 2, 4))) {
         log::warn("beauty-swap", "identity request shaders failed to load; track requests unavailable");
         select_ = {}; sharp_ = {};
@@ -1609,6 +1619,7 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
                 inst->donorShape = prepared->donorShape;
                 inst->donorLayout = prepared->donorLayout;
                 inst->visReadback = makeBuffer(device, kVisStride * 2, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+                inst->stateCopy = makeBuffer(device, kVisStateBytes * 2, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, false);
                 void* mapped = nullptr;
                 D3D12_RANGE all{0, kVisStride * 2};
                 if (inst->visReadback && SUCCEEDED(inst->visReadback->Map(0, &all, &mapped))) inst->visMapped = static_cast<const float*>(mapped);
@@ -1646,8 +1657,18 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
                 inst->identity = prepared->identity;
                 inst->identityReady = true;
                 // Track requests: the tracker views are staged on first use (recordIdentity).
-                if (select_.pso && sharp_.pso && clonePass(device, select_, 3, inst->select) && clonePass(device, sharp_, 3, inst->sharp)) {
-                    rawUav(device, inst->idMeta.Get(), cpuAt(inst->select, 2));
+                if (select_.pso && sharp_.pso && clonePass(device, select_, 5, inst->select) && clonePass(device, sharp_, 3, inst->sharp)) {
+                    rawUav(device, inst->idMeta.Get(), cpuAt(inst->select, 4));
+                    // The mesh's points and flags (graph-lifetime tracker buffers, as for align).
+                    D3D12_SHADER_RESOURCE_VIEW_DESC points{};
+                    points.Format = DXGI_FORMAT_UNKNOWN;
+                    points.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    points.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    points.Buffer.StructureByteStride = 8;
+                    points.Buffer.NumElements = meshLandmarks_ ? UINT(meshLandmarks_->GetDesc().Width / 8) : 1;
+                    stager_.stageSrv(meshLandmarks_, &points, inst->select.heap.Get(), 2);
+                    points.Buffer.NumElements = meshShapes_ ? UINT(meshShapes_->GetDesc().Width / 8) : 1;
+                    stager_.stageSrv(meshShapes_, &points, inst->select.heap.Get(), 3);
                     D3D12_SHADER_RESOURCE_VIEW_DESC none{};
                     none.Format = DXGI_FORMAT_R32_TYPELESS;
                     none.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -1713,6 +1734,7 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
     // The previous instance's readback slots are not this instance's.
     outputDone_[0] = outputDone_[1] = 0;
     outputGen_[0] = outputGen_[1] = 0;
+    outputTag_[0] = outputTag_[1] = 0;
     // The previous instance's outputs are not this model's: nothing usable
     // until a run of this instance finishes (the static face is ready at once).
     inflight_ = launchPending_ = false;
@@ -1936,6 +1958,13 @@ bool FaceSwapEngine::recordPre(ID3D12GraphicsCommandList* list, pipeline::StateT
     list->CopyBufferRegion(inst->input.buffer.Get(), 0, inst->crop.Get(), 0, uint64_t(inst->size) * inst->size * 12);
     transition(list, inst->input.buffer.Get(), inState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(list, inst->crop.Get(), cropState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (inst->stateCopy) {
+        // This frame's align result for the run's mask readback (swapState).
+        transition(list, state_.Get(), stateState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(inst->stateCopy.Get(), uint64_t(launchOutput_ & 1u) * kVisStateBytes, state_.Get(), 0, kVisStateBytes);
+        transition(list, state_.Get(), stateState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    launchTag_ = frame.tag;
     frameCounterSinceRun_ = 0;
     launchPending_ = true;
     return true;
@@ -2034,7 +2063,7 @@ bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::S
 
 bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,
                                     uint32_t width, uint32_t height, float workingToWhite, uint32_t slot, ID3D12Resource* faces,
-                                    ID3D12Resource* keypoints, const std::vector<uint32_t>& ids, uint32_t knownMaxId) {
+                                    ID3D12Resource* keypoints, const std::vector<uint32_t>& ids, uint32_t knownMaxId, bool firstAhead) {
     if (!identityTracksReady() || identityBusy() || !list || !source || !faces || !keypoints || !width || !height) return false;
     auto& inst = *current_;
     const uint32_t set = slot % sets_;
@@ -2074,7 +2103,14 @@ bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::S
         c[4] = knownMaxId; c[5] = rows; c[6] = width; c[7] = height;
         const auto tpl = faceSwapTemplate(112.0f);   // image-left eye, image-right eye, nose, mouth corners (YuNet order)
         for (size_t k = 0; k < 5; ++k) { c[8 + k * 2] = bits(tpl[k][0]); c[9 + k * 2] = bits(tpl[k][1]); }
-        inst.select.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.select, 0), gpuAt(inst.select, 2));
+        // Mesh points need the mesh buffers (null views read as no mesh).
+        c[18] = idMeshPoints_ && meshLandmarks_ && meshShapes_ ? 1u : 0u;
+        c[19] = firstAhead && !ids.empty() && ids[0] != 0 ? 1u : 0u;
+        if (c[18]) {
+            tracker.transition(list, meshLandmarks_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            tracker.transition(list, meshShapes_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        inst.select.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.select, 0), gpuAt(inst.select, 4));
         list->Dispatch(1, 1, 1);
         uavBarrier(list, {inst.idMeta.Get()});
     }
@@ -2181,10 +2217,11 @@ bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
         if (FAILED(inst->idReadback->Map(0, &range, reinterpret_cast<void**>(const_cast<uint8_t**>(&data)))) || !data) return false;
         for (uint32_t r = 0; r < rows; ++r) {
             const uint8_t* meta = data + kIdMetaOffset + size_t(r) * kIdMetaRowBytes;
-            uint32_t id = 0;
+            uint32_t id = 0, points = 0;
             float m[3]{};
             std::memcpy(&id, meta, 4);
             std::memcpy(m, meta + 4, sizeof(m));
+            std::memcpy(&points, meta + 44, 4);
             if (id == 0) continue;
             IdentityResult result;
             result.trackId = id;
@@ -2192,6 +2229,7 @@ bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
             result.eyeRatio = m[0];
             result.facePx = m[1];
             result.sharpness = m[2];
+            result.meshPoints = points == 1u;
             out.push_back(result);
         }
         inst->idReadback->Unmap(0, &none);
@@ -2233,6 +2271,35 @@ float FaceSwapEngine::faceVisibility() const {
     if (o < 0) return -1.0f;
     const float* v = inst->visMapped + size_t(o) * (kVisStride / 4);
     return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
+}
+
+float FaceSwapEngine::drawnFaceVisibility() const {
+    const auto* inst = current_.get();
+    if (!inst || !inst->masksReady || !inst->visMapped) return -1.0f;
+    const int o = newestReadableOutput(0, true);
+    if (o < 0) return -1.0f;
+    const float* v = inst->visMapped + size_t(o) * (kVisStride / 4);
+    if (inst->stateCopy && outputTag_[o]) {
+        uint32_t valid = 0;
+        std::memcpy(&valid, v + kVisStateDword, 4);   // kSwapValid of the run's frame
+        if (valid == 0u) return -1.0f;
+    }
+    return v[1] > 0.0f ? std::clamp(v[0] / v[1], 0.0f, 1.0f) : -1.0f;
+}
+
+bool FaceSwapEngine::swapState(SwapState& out) const {
+    out = SwapState{};
+    const auto* inst = current_.get();
+    if (!inst || !inst->masksReady || !inst->visMapped || !inst->stateCopy) return false;
+    const int o = newestReadableOutput(0, false);
+    if (o < 0 || !outputTag_[o]) return false;
+    const float* v = inst->visMapped + size_t(o) * (kVisStride / 4) + kVisStateDword;
+    uint32_t valid = 0;
+    std::memcpy(&valid, v, 4);   // kSwapValid (uint)
+    out.tag = outputTag_[o];
+    out.valid = valid != 0u;
+    out.fade = std::isfinite(v[2]) ? v[2] : 0.0f;   // kSwapFade
+    return true;
 }
 
 bool FaceSwapEngine::shapeTransfer(ShapeTransfer& out) {
@@ -2402,9 +2469,16 @@ void FaceSwapEngine::runMasks(Instance& inst, uint32_t o, uint64_t doneValue) {
             b.Transition = {inst.maskTmp.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_COPY_SOURCE};
             list->ResourceBarrier(1, &b);
-            list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * kVisStride, inst.maskTmp.Get(), 0, kVisStride);
+            // With the swap state riding along, the resolve's data stops short
+            // of its dwords (the two copies never overlap).
+            list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * kVisStride, inst.maskTmp.Get(), 0,
+                                   inst.stateCopy ? kVisStateDword * 4 : kVisStride);
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             list->ResourceBarrier(1, &b);
+            // The launch frame's swap state (dwords the resolve leaves unused).
+            if (inst.stateCopy)
+                list->CopyBufferRegion(inst.visReadback.Get(), uint64_t(o) * kVisStride + kVisStateDword * 4, inst.stateCopy.Get(),
+                                       uint64_t(o) * kVisStateBytes, kVisStateBytes);
         }
     });
 #else
@@ -2443,6 +2517,7 @@ bool FaceSwapEngine::run() {
     job.doneValue = ++doneValue_;
     outputDone_[launchOutput_ & 1u] = job.doneValue;
     outputGen_[launchOutput_ & 1u] = gen_;
+    outputTag_[launchOutput_ & 1u] = launchTag_;
     job.realtime = launchAsync_;
     // Timestamps only when the previous timed run was read and every earlier
     // run (and its lists) finished.
