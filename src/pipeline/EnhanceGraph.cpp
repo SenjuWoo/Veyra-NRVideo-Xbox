@@ -763,8 +763,14 @@ bool EnhanceGraph::ensureSwapPack()
         }
         return false;
     }
-    if (swapPackLoaded_ == name) return swapPackOk_;
-    swapPackLoaded_ = name;
+    const std::string target = desc_.beautyDetection.swapTargetName();
+    // The face builder's write count is part of the key: a face or target
+    // rebuilt under the name in use is loaded again.
+    const uint64_t generation = beauty::faceSwapContentGeneration();
+    const std::string key = name + "|" + target;
+    if (swapPackLoaded_ == key && swapPackGeneration_ == generation) return swapPackOk_;
+    swapPackLoaded_ = key;
+    swapPackGeneration_ = generation;
     swapPackOk_ = false;
     const auto directory = beauty::faceSwapPackRoot() / std::filesystem::path(name);
     beauty::FaceSwapPack pack;
@@ -774,47 +780,33 @@ bool EnhanceGraph::ensureSwapPack()
         if (beautyNotice_.empty()) beautyNotice_ = L"定点换脸：资源包加载失败，换脸未启用";
         return false;
     }
-    const bool identityMode = pack.hasEmbeddings() && swapScorer_.ensure();
-    if (pack.hasEmbeddings() && !identityMode) {
-        log::warn("beauty-swap", "identity scoring unavailable (" + swapScorer_.error() + "); the swap falls back to the largest face");
-    }
-    // Identity reference of the target decision (FaceSwapTarget): the pack's
-    // calibrated profile (target.vprof, with look-alike negatives) when it has
-    // one, else a profile of the pack's own target embeddings at the default
-    // thresholds. Without either the legacy gate decides.
+    // Who to swap: the selected target profile (user folder, then built-in),
+    // else the pack's target.vprof, else the pack's own target embeddings at the
+    // default thresholds. Without any of them nobody is the target: the swap
+    // never locks (there is no largest-face fallback).
     {
-        swapProfile_.reset();
-        std::string profileSource;
-        const auto profilePath = directory / "target.vprof";
-        std::error_code exists;
-        if (std::filesystem::is_regular_file(profilePath, exists)) {
-            auto profile = std::make_shared<beauty::FaceSwapProfile>();
-            std::string profileError;
-            if (beauty::loadFaceSwapProfile(profilePath, *profile, profileError)) {
-                swapProfile_ = std::move(profile);
-                profileSource = "target.vprof";
-            } else {
-                log::warn("beauty-swap", "pack '" + name + "': target profile ignored (" + profileError + ")");
-            }
-        }
-        if (!swapProfile_ && pack.hasEmbeddings()) {
-            auto profile = std::make_shared<beauty::FaceSwapProfile>();
-            for (const auto& entry : pack.entries)
-                if (entry.hasEmbedding) profile->positive.push_back(entry.embedding);
-            if (!profile->positive.empty()) {
-                swapProfile_ = std::move(profile);
-                profileSource = "pack embeddings";
-            }
-        }
+        auto choice = beauty::resolveFaceSwapProfile(target, beauty::faceSwapTargetFolders(), directory, pack);
+        for (const auto& warning : choice.warnings) log::warn("beauty-swap", "pack '" + name + "': " + warning);
+        swapProfile_ = std::move(choice.profile);
+        swapProfileFromPack_ = choice.fromPack;
+        swapIdentityRef_.clear();
+        for (const auto& entry : pack.entries)
+            if (entry.hasEmbedding) swapIdentityRef_.push_back(entry.embedding);
+        if (swapIdentityRef_.empty() && swapProfile_) swapIdentityRef_ = swapProfile_->positive;
         if (swapProfile_)
             log::info("beauty-swap", std::format("pack '{}': target profile from {}: {} positive, {} look-alike; strong {:.3f} accept {:.3f} "
                                                  "reject {:.3f} margin {:.3f} alike {:.3f}",
-                                                 name, profileSource, swapProfile_->positive.size(), swapProfile_->negative.size(),
+                                                 name, choice.source, swapProfile_->positive.size(), swapProfile_->negative.size(),
                                                  swapProfile_->strong, swapProfile_->accept, swapProfile_->reject, swapProfile_->margin,
                                                  swapProfile_->alike));
-        else
-            log::info("beauty-swap", "pack '" + name + "': no target profile; the legacy gate decides");
+        else {
+            log::warn("beauty-swap", "pack '" + name + "': no target; the swap stays off until a target profile is available");
+            if (beautyNotice_.empty()) beautyNotice_ = L"定点换脸：没有目标脸资料，换脸不会锁定";
+        }
     }
+    const bool identityMode = !swapIdentityRef_.empty() && swapScorer_.ensure();
+    if (!swapIdentityRef_.empty() && !identityMode)
+        log::warn("beauty-swap", "CPU identity scoring unavailable (" + swapScorer_.error() + "); only the GPU recognizer can lock the target");
     flushSwapLooks(true);
     swapPack_ = std::move(pack);
     swapPackOk_ = true;
@@ -831,7 +823,7 @@ bool EnhanceGraph::ensureSwapPack()
     }
     // The engine loads the network and the source identity on its worker; the
     // swap starts on the first frame after that finishes.
-    if (swapEngineCreated_) swapEngine_.configure(name, swapPack_, swapModelPreference(swapPack_));
+    if (swapEngineCreated_) swapEngine_.configure(std::format("{}#{}", name, generation), swapPack_, swapModelPreference(swapPack_));
     swapGate_.reset();
     swapTargetProfile_ = nullptr;   // the target decision restarts on the new profile (updateSwapTarget)
     swapIdentityCache_.clear();
@@ -840,7 +832,7 @@ bool EnhanceGraph::ensureSwapPack()
     swapPrevLocked_ = {}; swapSceneChange_ = false; swapSceneChangeLeft_ = 0;
     log::info("beauty-swap", "pack '" + name + "' ready: " + std::to_string(swapPack_.entries.size()) + " entries, " +
                               std::to_string(swapPack_.size) + "x" + std::to_string(swapPack_.size) +
-                              ", identity=" + (identityMode ? "arcface" : "largest-face fallback") +
+                              ", identity=" + (!swapProfile_ ? "no target" : identityMode ? "arcface" : "gpu only") +
                               ", engine=" + (swapEngineCreated_ ? "loading" : "unavailable"));
     return true;
 }
@@ -864,8 +856,7 @@ void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 5
     const float threshold = settings ? settings->swapMatch : 0.45f;
     const auto packScore = [&](const beauty::FaceSwapEmbedding& v) {
         float best = -1.0f;
-        for (const auto& entry : swapPack_.entries)
-            if (entry.hasEmbedding) best = std::max(best, beauty::faceSwapCosine(v, entry.embedding));
+        for (const auto& reference : swapIdentityRef_) best = std::max(best, beauty::faceSwapCosine(v, reference));
         return best;
     };
     // Learned looks count from their own (tighter) floor; the pack keeps the
@@ -1032,10 +1023,13 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
             }
             tracks.push_back(track);
         }
-        const bool identityMode = swapPack_.hasEmbeddings() && swapScorer_.ready();
-        swapGate_.configure(settings->swapMatch, identityMode);
+        // Only an identity reference can name the target: without one (no target
+        // profile, no pack embeddings) or without a recognizer nothing locks.
+        const bool identityMode = !swapIdentityRef_.empty() && (swapScorer_.ready() || gpuIdentity);
+        swapGate_.configure(settings->swapMatch, true);
         const uint32_t lockedBefore = swapLockedId_;
-        const auto decision = swapGate_.update(tracks, beautyMinConfidence());
+        if (!identityMode) swapGate_.reset();
+        const auto decision = identityMode ? swapGate_.update(tracks, beautyMinConfidence()) : beauty::FaceSwapDecision{};
         if (decision.slot >= 0 && lockedBefore == 0) {
             log::info("beauty-swap", "target locked: id=" + std::to_string(decision.id) +
                 " identity=" + std::to_string(decision.identity));
@@ -1239,10 +1233,14 @@ void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resou
     config.verifyLockedMs = 100.0;
     config.minEyeRatio = 0.32f;
     swapTarget_.configure(config);
-    // The user's match slider moves the profile's thresholds. The UI replaces an
+    // A target profile carries its own calibrated thresholds. Only a pack made
+    // before target profiles (its own target.vprof or target embeddings) keeps
+    // the match slider: there it moves the thresholds, and the UI replaces an
     // untouched slider by the pack's default, so that value means "as calibrated".
+    // With a selected profile the slider must not act: its saved value belongs
+    // to whatever pack was in use before and would loosen or tighten the lock.
     const float base = swapPack_.defaultMatch > 0.0f ? swapPack_.defaultMatch : 0.45f;
-    swapTarget_.setStrictness(std::clamp((settings ? settings->swapMatch : base) - base, -0.08f, 0.20f));
+    swapTarget_.setStrictness(swapProfileFromPack_ ? std::clamp((settings ? settings->swapMatch : base) - base, -0.08f, 0.20f) : 0.0f);
 
     // 1. Resets: tracker reset (seek, cut, new source: track ids restart at 1),
     // a new profile, or the swap (re)starting. Requests recorded before carry an
@@ -8352,7 +8350,7 @@ void EnhanceGraph::shutdown()
     flushSwapLooks(true);swapLooks_.clear();swapLooksFile_.clear();swapHandoffs_=0;swapIdentityResults_=0;swapLockedSinceId_=0;
     swapLastEvalPtsMs_=-1e9;swapLockedSlot_=-1;swapLockedId_=0;swapEngineLockedId_=0;swapLockedIdentity_=-1;
     swapIdentityCache_.clear();swapGate_.reset();
-    swapProfile_.reset();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
+    swapProfile_.reset();swapIdentityRef_.clear();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
     swapTargetLastFrame_=UINT64_MAX;swapTargetProbes_=0;swapTargetLockLostPts_=-1e300;swapIdRequest_={};swapSnapAge_=-1;swapTargetActive_=false;
     swapLookGuard_={};swapLookSnapRecord_=0;
     for(auto& roi:swapRois_){roi.readback.Reset();roi.pending=false;}swapRoiNext_=0;

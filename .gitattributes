@@ -7,3 +7,5 @@ scripts/ffmpeg/*.patch text eol=lf whitespace=-blank-at-eol
 third_party/lmxxf/*.patch text eol=lf whitespace=-blank-at-eol
 # Preset exports are parsed byte for byte.
 *.vpreset -text
+# Face-swap target profiles are binary.
+*.vprof -text

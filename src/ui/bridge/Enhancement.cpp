@@ -1,9 +1,12 @@
 // QML bridge: Enhancement responsibilities.
 #include "../QmlPlayerBridge_p.h"
+#include "veyra/beauty/FaceBuilder.h"
+#include "veyra/beauty/FaceSwapModels.h"
 #include "veyra/beauty/FaceSwapPack.h"
 #include "veyra/sink/AudioGain.h"
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <cstring>
 #include <optional>
 
 namespace veyra::ui {
@@ -1059,7 +1062,7 @@ QVariantList QmlPlayerBridge::beautyLayers() const {
 QVariantMap QmlPlayerBridge::beautyDetection() const {
     const auto& d = impl_->chain.beautyDetection;
     return {{"quality", int(d.quality)}, {"maxFaces", int(d.maxFaces)}, {"stability", double(d.stability)},
-            {"swapPack", QString::fromStdString(d.swapPackName())}};
+            {"swapPack", QString::fromStdString(d.swapPackName())}, {"swapTarget", QString::fromStdString(d.swapTargetName())}};
 }
 QString QmlPlayerBridge::beautyStatus() const {
     const auto& s = impl_->snapshot;
@@ -1076,7 +1079,7 @@ QVariantList QmlPlayerBridge::faceSwapPacks() const {
     QVariantList out;
     out << QVariantMap{{"id", QString{}}, {"label", tr("无")}};
     std::error_code ec;
-    const auto root = runtime::userDataDirectory() / "face-swap";
+    const auto root = beauty::faceSwapPackRoot();
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
         if (ec || !entry.is_directory(ec)) continue;
         const std::string name = entry.path().filename().string();
@@ -1098,7 +1101,7 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     if (!name.isEmpty()) {
         beauty::FaceSwapPack probe;
         std::string error;
-        if (beauty::loadFaceSwapPack(runtime::userDataDirectory() / "face-swap" / name.toStdString(), probe, error))
+        if (beauty::loadFaceSwapPack(beauty::faceSwapPackRoot() / name.toStdString(), probe, error))
             packDefault = probe.defaultMatch;
     }
     if (next == c.beautyDetection) {
@@ -1133,31 +1136,45 @@ bool QmlPlayerBridge::setFaceSwapPack(const QString& name) {
     emitParameterChanged(&QmlPlayerBridge::beautyChanged, wasValid);
     return true;
 }
-namespace {
-// Interpreter that can run scripts/face-swap/enroll.py (OpenCV/NumPy/
-// MediaPipe). Explicit env first, then the dev venv next to a Source
-// checkout or build tree, then py/python on PATH.
-bool faceSwapEnrollPython(QString& program, QStringList& prefix) {
-    prefix.clear();
-    const QString env = qEnvironmentVariable("VEYRA_ENROLL_PYTHON");
-    if (!env.isEmpty()) { program = env; return true; }
-    const QDir exeDir(QCoreApplication::applicationDirPath());
-    const QStringList candidates = {
-        exeDir.filePath("../Source/out/verify/fs-venv/Scripts/python.exe"),
-        exeDir.filePath("../verify/fs-venv/Scripts/python.exe"),
-    };
-    for (const auto& c : candidates)
-        if (QFileInfo::exists(c)) { program = QDir::cleanPath(c); return true; }
-    program = "py"; prefix << "-3"; return true;
+QVariantList QmlPlayerBridge::faceSwapTargets() const {
+    QVariantList out;
+    out << QVariantMap{{"id", QString{}}, {"label", tr("无")}};
+    QStringList seen;
+    std::error_code ec;
+    for (const auto& folder : beauty::faceSwapTargetFolders())
+        for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+            if (ec || !entry.is_regular_file(ec) || entry.path().extension() != ".vprof") continue;
+            const std::string name = entry.path().stem().string();
+            engine::BeautyDetection probe;
+            probe.setSwapTargetName(name);
+            if (probe.swapTargetName() != name || !probe.validate().empty()) continue;
+            const QString id = QString::fromStdString(name);
+            if (seen.contains(id)) continue;   // a user profile hides a built-in one of the same name
+            seen << id;
+            out << QVariantMap{{"id", id}, {"label", id}};
+        }
+    return out;
 }
-QString faceSwapEnrollFirst(const QStringList& candidates) {
-    for (const auto& c : candidates)
-        if (QFileInfo::exists(c)) return QDir::cleanPath(c);
-    return {};
+bool QmlPlayerBridge::setFaceSwapTarget(const QString& name) {
+    auto& c = impl_->chain;
+    auto next = c.beautyDetection;
+    next.setSwapTargetName(name.toStdString());
+    if (!next.validate().empty()) return false;
+    if (next == c.beautyDetection) return true;
+    const auto before = c; const bool wasValid = chainValid();
+    c.beautyDetection = next;
+    if (!impl_->revalidate(true)) {
+        const auto error = impl_->validation.message; c = before; impl_->revalidate(); emit notice(uiText(error), true); return false;
+    }
+    emit settingsChanged();
+    emitParameterChanged(&QmlPlayerBridge::beautyChanged, wasValid);
+    return true;
 }
-} // namespace
 
 QString QmlPlayerBridge::faceSwapEnrollStatus() const { return impl_->faceSwapEnrollStatus; }
+bool QmlPlayerBridge::faceSwapBuilding() const { return impl_->faceSwapBuild.running; }
+double QmlPlayerBridge::faceSwapBuildProgress() const { return impl_->faceSwapBuild.progress; }
+QVariantList QmlPlayerBridge::faceSwapBuildResults() const { return impl_->faceSwapBuild.results; }
 QString QmlPlayerBridge::faceSwapTargetDir() const { return impl_->faceSwapTargetDir; }
 void QmlPlayerBridge::setFaceSwapTargetDir(const QString& dir) {
     if (impl_->faceSwapTargetDir == dir) return;
@@ -1181,74 +1198,167 @@ QString QmlPlayerBridge::pickFaceSwapFolder(const QString& title) {
     return QFileDialog::getExistingDirectory(nullptr, title);
 }
 
-bool QmlPlayerBridge::enrollFaceSwapPack(const QString& targetDir, const QString& sourceDir, const QString& packName) {
-    auto setStatus = [this](const QString& s) { impl_->faceSwapEnrollStatus = s; emit beautyChanged(); };
-    if (impl_->faceSwapEnrollProcess) { setStatus(tr("上一次生成还在进行中")); return false; }
-    static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9_-]{1,64}$"));
-    if (!validName.match(packName).hasMatch()) { setStatus(tr("资源包名称只能包含字母、数字、下划线和连字符")); return false; }
-    if (!QFileInfo(targetDir).isDir() || !QFileInfo(sourceDir).isDir()) { setStatus(tr("请先选择目标脸和换脸源图片文件夹")); return false; }
-    const QDir exeDir(QCoreApplication::applicationDirPath());
-    QDir installRoot = exeDir;
-    installRoot.cdUp();
-    const QString script = faceSwapEnrollFirst({
-        exeDir.filePath("face-swap/enroll.py"),
-        exeDir.filePath("../fork/scripts/face-swap/enroll.py"),
-        exeDir.filePath("../Source/out/fork/scripts/face-swap/enroll.py"),
-    });
-    if (script.isEmpty()) { setStatus(tr("未找到 enroll.py，无法生成资源包")); return false; }
-    const QString recModel = faceSwapEnrollFirst({
-        installRoot.filePath("runtime_local/models/face_recognition_w600k_r50.onnx"),
-        exeDir.filePath("runtime/models/face_recognition_w600k_r50.onnx"),
-        exeDir.filePath("runtime/models/face_recognition_w600k_mbf.onnx"),
-        installRoot.filePath("runtime_local/models/face_recognition_w600k_mbf.onnx"),
-    });
-    if (recModel.isEmpty()) { setStatus(tr("未找到人脸识别模型，无法生成资源包")); return false; }
-    const QString meshModel = faceSwapEnrollFirst({
-        exeDir.filePath("runtime/models/face_landmarker.task"),
-        installRoot.filePath("Source/out/verify/fs-venv/face_landmarker.task"),
-        QFileInfo(script).dir().filePath("face_landmarker.task"),
-    });
-    if (meshModel.isEmpty()) { setStatus(tr("未找到人脸地标模型，无法生成资源包")); return false; }
-    QString python; QStringList prefix;
-    faceSwapEnrollPython(python, prefix);
-    const auto outPath = runtime::userDataDirectory() / "face-swap" / packName.toStdString();
-    std::error_code ec;
-    std::filesystem::create_directories(outPath, ec);
-    auto* process = new QProcess(this);
-    impl_->faceSwapEnrollProcess = process;
-    QStringList args = prefix;
-    args << script << "--target-dir" << targetDir << "--source-dir" << sourceDir
-         << "--out" << QString::fromStdString(outPath.string())
-         << "--rec-model" << recModel << "--mesh-model" << meshModel;
-    const QString yuNet = exeDir.filePath("runtime/models/face_detection_yunet_2023mar.onnx");
-    if (QFileInfo::exists(yuNet)) args << "--model" << yuNet;
-    process->setProgram(python);
-    process->setArguments(args);
-    setStatus(tr("正在生成换脸资源包…"));
-    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, process, packName, outPath](int code, QProcess::ExitStatus) {
-        const QStringList lines = QString::fromUtf8(process->readAllStandardError()).split('\n', Qt::SkipEmptyParts);
-        const QString detail = lines.isEmpty() ? QString{} : lines.last().trimmed().left(200);
-        impl_->faceSwapEnrollProcess = nullptr;
-        process->deleteLater();
-        std::error_code ec2;
-        if (code == 0 && std::filesystem::is_regular_file(outPath / "pack.txt", ec2)) {
-            impl_->faceSwapEnrollStatus = tr("换脸资源包已生成：%1").arg(packName);
-            setFaceSwapPack(packName);
-            emit beautyChanged();
-        } else {
-            impl_->faceSwapEnrollStatus = detail.isEmpty() ? tr("资源包生成失败") : tr("资源包生成失败：%1").arg(detail);
-            emit beautyChanged();
+namespace {
+// Image files named by `photos` (a folder, a file, or a list of files / URLs),
+// in name order for a folder.
+QStringList faceSwapPhotoFiles(const QVariant& photos) {
+    static const QStringList patterns{"*.jpg", "*.jpeg", "*.png", "*.bmp", "*.webp", "*.tif", "*.tiff"};
+    const auto local = [](const QVariant& v) {
+        const QUrl url = v.toUrl();
+        return url.isLocalFile() ? url.toLocalFile() : v.toString();
+    };
+    QStringList files;
+    QStringList named;
+    if (photos.typeId() == QMetaType::QVariantList || photos.typeId() == QMetaType::QStringList) {
+        for (const auto& v : photos.toList()) named << local(v);
+    } else {
+        named << local(photos);
+    }
+    for (const auto& path : named) {
+        const QFileInfo info(path);
+        if (info.isDir()) {
+            for (const auto& f : QDir(path).entryInfoList(patterns, QDir::Files, QDir::Name | QDir::IgnoreCase)) files << f.absoluteFilePath();
+        } else if (info.isFile()) {
+            files << info.absoluteFilePath();
         }
+    }
+    return files;
+}
+
+QString faceSwapPhotoResultLabel(beauty::FacePhotoResult result) {
+    switch (result) {
+    case beauty::FacePhotoResult::Accepted: return QmlPlayerBridge::tr("可用");
+    case beauty::FacePhotoResult::NoFace: return QmlPlayerBridge::tr("没有找到人脸");
+    case beauty::FacePhotoResult::FaceTooSmall: return QmlPlayerBridge::tr("人脸太小");
+    case beauty::FacePhotoResult::TooBlurred: return QmlPlayerBridge::tr("太模糊");
+    case beauty::FacePhotoResult::TurnedTooFar: return QmlPlayerBridge::tr("侧脸角度太大");
+    case beauty::FacePhotoResult::WeakRecognition: return QmlPlayerBridge::tr("人脸难以辨认");
+    case beauty::FacePhotoResult::OtherPerson: return QmlPlayerBridge::tr("不是同一个人");
+    case beauty::FacePhotoResult::Unreadable: return QmlPlayerBridge::tr("无法读取图片");
+    }
+    return {};
+}
+} // namespace
+
+bool QmlPlayerBridge::buildFaceSwapFace(const QVariant& photos, const QString& name, bool replace) {
+    return startFaceSwapBuild(photos, name, replace, false);
+}
+bool QmlPlayerBridge::buildFaceSwapTarget(const QVariant& photos, const QString& name, bool replace) {
+    return startFaceSwapBuild(photos, name, replace, true);
+}
+void QmlPlayerBridge::cancelFaceSwapBuild() {
+    if (impl_->faceSwapBuild.running && impl_->faceSwapBuild.cancel) impl_->faceSwapBuild.cancel->store(true);
+}
+
+bool QmlPlayerBridge::startFaceSwapBuild(const QVariant& photos, const QString& name, bool replace, bool target) {
+    auto& job = impl_->faceSwapBuild;
+    auto setStatus = [this](const QString& s) { impl_->faceSwapEnrollStatus = s; emit beautyChanged(); };
+    if (job.running) { setStatus(tr("上一次生成还在进行中")); return false; }
+    static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9_-]{1,64}$"));
+    if (!validName.match(name).hasMatch()) { setStatus(tr("资源包名称只能包含字母、数字、下划线和连字符")); return false; }
+    if (!target && beauty::faceSwapPackNameReserved(name.toStdString())) { setStatus(tr("已有同名资源，请换一个名称")); return false; }
+    // More photos than this add nothing (a face keeps 16 entries, a target 64 looks).
+    constexpr qsizetype kMaxPhotos = 256;
+    QStringList files = faceSwapPhotoFiles(photos);
+    if (files.size() > kMaxPhotos) {
+        veyra::log::warn("face-builder", std::format("{} photos given, the first {} are used", files.size(), kMaxPhotos));
+        files = files.mid(0, kMaxPhotos);
+    }
+    if (files.isEmpty()) { setStatus(tr("所选位置没有可用的图片")); return false; }
+    if (job.worker.joinable()) job.worker.join();   // the previous build has finished (running is false)
+    const auto destination = target ? beauty::faceSwapUserTargetFolder() / (name.toStdString() + ".vprof")
+                                    : beauty::faceSwapPackRoot() / name.toStdString();
+    job.running = true;
+    job.progress = 0.0;
+    job.results.clear();
+    job.cancel = std::make_shared<std::atomic<bool>>(false);
+    setStatus(target ? tr("正在生成目标脸资料…") : tr("正在生成换脸资源包…"));
+    const QPointer<QmlPlayerBridge> self(this);
+    job.worker = std::thread([self, files, name, destination, replace, target, cancel = job.cancel]() {
+        // Each photo is decoded when the builder reaches it (off the UI thread)
+        // and dropped after its analysis; an unreadable file stays in the list
+        // as such.
+        std::vector<beauty::FaceBuilderPhoto> pictures;
+        pictures.reserve(size_t(files.size()));
+        for (const auto& file : files) {
+            beauty::FaceBuilderPhoto photo;
+            photo.name = QFileInfo(file).fileName().toStdString();
+            photo.load = [file](beauty::FaceBuilderPhoto& out) {
+                try {
+                    QImageReader reader(file);
+                    reader.setAutoTransform(true);
+                    const QImage image = reader.read().convertToFormat(QImage::Format_RGBA8888);
+                    if (image.isNull()) return;
+                    out.width = uint32_t(image.width());
+                    out.height = uint32_t(image.height());
+                    out.rgba.resize(size_t(out.width) * out.height * 4);
+                    for (uint32_t y = 0; y < out.height; ++y)
+                        std::memcpy(out.rgba.data() + size_t(y) * out.width * 4, image.constScanLine(int(y)), size_t(out.width) * 4);
+                } catch (...) {
+                    out.width = out.height = 0;
+                    out.rgba.clear();
+                }
+            };
+            pictures.push_back(std::move(photo));
+        }
+        const auto resultMap = [](const beauty::FacePhotoReport& r) {
+            return QVariantMap{{"name", QString::fromStdString(r.name)}, {"result", QString::fromLatin1(beauty::facePhotoResultName(r.result))},
+                               {"label", faceSwapPhotoResultLabel(r.result)}, {"stored", r.stored}};
+        };
+        beauty::FaceBuilderOptions options;
+        options.replace = replace;
+        options.cancel = cancel.get();
+        options.progress = [self, resultMap](size_t done, size_t total, const beauty::FacePhotoReport& photo) {
+            const QVariantMap entry = resultMap(photo);
+            const double progress = total ? double(done) / double(total) : 1.0;
+            QMetaObject::invokeMethod(self, [self, entry, progress]() {
+                if (!self) return;
+                auto& job = self->impl_->faceSwapBuild;
+                job.progress = progress;
+                job.results << entry;
+                emit self->beautyChanged();
+            }, Qt::QueuedConnection);
+        };
+        // Nothing may leave this thread as an exception (out of memory on a
+        // huge picture, a file-system error): it becomes a failed build.
+        beauty::FaceBuildResult result;
+        try {
+            result = target ? beauty::buildFaceSwapTargetProfile(pictures, destination, options)
+                            : beauty::buildFaceSwapFacePack(pictures, destination, options);
+        } catch (const std::exception& e) {
+            result = {};
+            result.error = e.what();
+        } catch (...) {
+            result = {};
+            result.error = "unexpected failure";
+        }
+        QVariantList results;
+        for (const auto& r : result.photos) results << resultMap(r);
+        QMetaObject::invokeMethod(self, [self, result, results, name, target]() {
+            if (!self) return;
+            auto& job = self->impl_->faceSwapBuild;
+            job.running = false;
+            job.progress = 1.0;
+            if (!results.isEmpty()) job.results = results;
+            QString status;
+            if (result.ok) {
+                status = target ? tr("目标脸资料已生成：%1（%2 张照片可用）").arg(name).arg(result.accepted)
+                                : tr("换脸资源包已生成：%1（%2 张照片可用）").arg(name).arg(result.accepted);
+                if (target) self->setFaceSwapTarget(name);
+                else self->setFaceSwapPack(name);
+            } else if (result.cancelled) {
+                status = tr("已取消生成");
+            } else if (result.error.ends_with("already exists")) {
+                status = tr("已有同名资源，请换一个名称");
+            } else if (result.error == "no usable photo of a face") {
+                status = tr("没有可用的人脸照片");
+            } else {
+                status = tr("资源包生成失败：%1").arg(QString::fromStdString(result.error));
+            }
+            self->impl_->faceSwapEnrollStatus = status;
+            emit self->beautyChanged();
+        }, Qt::QueuedConnection);
     });
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart || impl_->faceSwapEnrollProcess != process) return;
-        impl_->faceSwapEnrollProcess = nullptr;
-        process->deleteLater();
-        impl_->faceSwapEnrollStatus = tr("资源包生成失败：未找到可用的 Python 环境");
-        emit beautyChanged();
-    });
-    process->start();
     return true;
 }
 

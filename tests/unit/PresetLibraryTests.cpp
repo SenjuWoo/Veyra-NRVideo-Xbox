@@ -2078,6 +2078,69 @@ __declspec(noinline) void testHeadShapeStorage() {
           "head shape session: a moved gain is written as v31 in its own file");
 }
 
+__declspec(noinline) void testSwapTargetStorage() {
+    // v37 / session v32 carry the face-swap target profile name; the default
+    // target keeps the v35 file, another target goes to its own sidecar and
+    // leaves the older files for the older build. Older files load the default.
+    const auto path = scratch(L"swap-target-library.v1");
+    const auto swapFile = std::filesystem::path(path).concat(L".face-swap");
+    const auto targetFile = std::filesystem::path(path).concat(L".swap-target");
+    for (const auto& f : {swapFile, targetFile, std::filesystem::path(path).concat(L".head-shape")}) std::filesystem::remove(f);
+    auto settings = sample();
+    settings.beauty.enabled = true; settings.beauty.swap = true;
+    settings.beautyDetection.setSwapPackName("donor-face");
+    check(settings.beautyDetection.swapTargetName() == "lucia" && settings.validate().empty(),
+          "swap target storage: the default target is lucia and validates");
+    PresetLibrary writer(path); writer.setIncludeBuiltins(false);
+    auto first = std::make_unique<PresetEntry>(); first->name = L"swap"; first->chain = toChain(settings);
+    check(writer.load() && writer.put(*first), "swap target storage: save a swap chain");
+    const auto v35 = readBytes(swapFile);
+    check(v35.starts_with("VEYRA_PRESET_LIBRARY 35\n") && !std::filesystem::exists(targetFile),
+          "swap target storage: the default target keeps the v35 face-swap file");
+    settings.beautyDetection.setSwapTargetName("my_target-2");
+    auto second = std::make_unique<PresetEntry>(); second->name = L"swap target"; second->chain = toChain(settings);
+    check(writer.put(*second), "swap target storage: save a chain with another target");
+    check(readBytes(swapFile) == v35 && readBytes(targetFile).starts_with("VEYRA_PRESET_LIBRARY 37\n"),
+          "swap target storage: v37 goes to its own file and keeps the v35 file intact");
+    {
+        PresetLibrary reader(path); reader.setIncludeBuiltins(false);
+        check(reader.load() && reader.entries().size() == 2 && reader.entries()[1].chain == second->chain &&
+              reader.entries()[0].chain == first->chain, "swap target storage: both chains reload exactly");
+        check(reader.entries()[0].chain.beautyDetection.swapTargetName() == "lucia" &&
+              reader.entries()[1].chain.beautyDetection.swapTargetName() == "my_target-2",
+              "swap target storage: each chain keeps its target");
+    }
+    {
+        // The v35 file alone (an older build's view) loads the default target.
+        const auto oldPath = scratch(L"swap-target-old.v1");
+        const auto oldSwap = std::filesystem::path(oldPath).concat(L".face-swap");
+        for (const auto& f : {oldSwap, std::filesystem::path(oldPath).concat(L".swap-target")}) std::filesystem::remove(f);
+        { std::ofstream out(oldSwap, std::ios::binary); out << v35; }
+        PresetLibrary reader(oldPath); reader.setIncludeBuiltins(false);
+        check(reader.load() && reader.entries().size() == 1 && reader.entries()[0].chain.beautyDetection.swapTargetName() == "lucia",
+              "swap target storage: a v35 library loads the default target");
+    }
+    BeautyDetection bad; bad.setSwapTargetName("../x");
+    check(!bad.validate().empty(), "swap target storage: a path-like target name does not validate");
+
+    const auto sessionPath = scratch(L"swap-target-session.v1");
+    for (const auto* suffix : {L".face-swap", L".head-shape", L".swap-target"}) std::filesystem::remove(std::filesystem::path(sessionPath).concat(suffix));
+    settings.beautyDetection.setSwapTargetName("lucia");
+    auto session = std::make_unique<ChainSession>(ChainSession::initial(settings));
+    auto restored = std::make_unique<ChainSession>();
+    ChainSessionStore sessions(sessionPath);
+    check(sessions.save(*session) && ChainSessionStore(sessionPath).load(*restored) && *restored == *session,
+          "swap target session: a session with the default target round-trips");
+    check(!std::filesystem::exists(std::filesystem::path(sessionPath).concat(L".swap-target")),
+          "swap target session: the default target writes no v32 file");
+    session->configurations[0].chain.beautyDetection.setSwapTargetName("other");
+    check(sessions.save(*session) && ChainSessionStore(sessionPath).load(*restored) && *restored == *session &&
+              restored->configurations[0].chain.beautyDetection.swapTargetName() == "other",
+          "swap target session: another target round-trips");
+    check(readBytes(std::filesystem::path(sessionPath).concat(L".swap-target")).starts_with("VEYRA_CHAIN_SESSION 32\n"),
+          "swap target session: another target is written as v32 in its own file");
+}
+
 int main(int argc,char** argv) {
     if(argc==3&&std::string_view(argv[1])=="--nr-stack-legacy"){
         testLegacyNrResidualStackStorage(argv[2]);
@@ -2102,6 +2165,7 @@ int main(int argc,char** argv) {
     testDlaaStorage();
     testBeautyNodeStorage();
     testHeadShapeStorage();
+    testSwapTargetStorage();
     testDlssSrModels();
     testSrStageStorage();
     testSmartSrStorage();

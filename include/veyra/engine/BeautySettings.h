@@ -1,7 +1,9 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <istream>
+#include <iterator>
 #include <ostream>
 #include <string>
 
@@ -109,28 +111,45 @@ struct BeautyDetection {
     uint8_t quality = 1;                   // detector input: 0 performance (320 px), 1 balanced (512 px), 2 fine (640 px)
     uint8_t maxFaces = 4;                  // 1 .. 8
     float stability = 0.5f;                // 0 .. 1: smoothing of a face at rest (a moving face is followed closely at any value)
-    // Face-swap pack folder name under runtime_local/face-swap (v35; empty = none).
+    // Face-swap pack folder name in the face-swap folder (v35; empty = none).
     // Token-safe by construction: [A-Za-z0-9_-]{1,64}, written as "-" when empty.
     // A fixed buffer, not std::string: EffectChain is memcpy'd through the
     // export job's shared-memory block, which must stay trivially copyable.
     char swapPack[65]{};
+    // Target profile (who is replaced) by name: <name>.vprof in the user's
+    // face-swap targets folder, else the built-in one (v37; empty = none, the
+    // pack's own reference decides). Same name rules as swapPack.
+    static constexpr const char* kDefaultSwapTarget = "lucia";
+    char swapTarget[65] = "lucia";
     std::string swapPackName() const { return swapPack; }
     void setSwapPackName(const std::string& name) {
-        swapPack[0] = '\0';
+        std::fill(std::begin(swapPack), std::end(swapPack), '\0');   // no tail of a longer earlier name
         if (name.size() < sizeof(swapPack)) std::copy(name.begin(), name.end(), swapPack);
     }
+    std::string swapTargetName() const { return swapTarget; }
+    void setSwapTargetName(const std::string& name) {
+        std::fill(std::begin(swapTarget), std::end(swapTarget), '\0');
+        if (name.size() < sizeof(swapTarget)) std::copy(name.begin(), name.end(), swapTarget);
+    }
+    bool swapTargetIsDefault() const { return swapTargetName() == kDefaultSwapTarget; }
     bool operator==(const BeautyDetection&) const = default;
     uint32_t inputLongSide() const { return quality == 0 ? 320u : quality == 2 ? 640u : 512u; }
     std::string validate() const {
         if (quality > 2) return "invalid beauty detection quality";
         if (maxFaces < 1 || maxFaces > 8) return "beauty face count out of range";
         if (!std::isfinite(stability) || stability < 0.0f || stability > 1.0f) return "beauty tracking stability out of range";
+        const auto nameValid = [](const char* name) {
+            for (const char* p = name; *p != '\0'; ++p) {
+                const char c = *p;
+                const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+                if (!letter && c != '-' && c != '_') return false;
+            }
+            return true;
+        };
         if (swapPack[sizeof(swapPack) - 1] != '\0') return "beauty swap pack name too long";
-        for (const char* p = swapPack; *p != '\0'; ++p) {
-            const char c = *p;
-            const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-            if (!letter && c != '-' && c != '_') return "beauty swap pack name invalid";
-        }
+        if (!nameValid(swapPack)) return "beauty swap pack name invalid";
+        if (swapTarget[sizeof(swapTarget) - 1] != '\0') return "beauty swap target name too long";
+        if (!nameValid(swapTarget)) return "beauty swap target name invalid";
         return {};
     }
 };
@@ -170,11 +189,16 @@ inline bool readBeauty(std::istream& in, BeautySettings& b, bool includeSwap = f
     }
     return b.validate().empty();
 }
-inline void writeBeautyDetection(std::ostream& out, const BeautyDetection& d, bool includeSwap = false) {
+// v35 / v30 appends the swap pack name, v37 / v32 the target profile name after
+// it (includeTarget, only with includeSwap); both "-" when empty.
+inline void writeBeautyDetection(std::ostream& out, const BeautyDetection& d, bool includeSwap = false, bool includeTarget = false) {
     out << int(d.quality) << ' ' << int(d.maxFaces) << ' ' << d.stability;
-    if (includeSwap) out << ' ' << (d.swapPack[0] == '\0' ? "-" : d.swapPack);
+    if (includeSwap) {
+        out << ' ' << (d.swapPack[0] == '\0' ? "-" : d.swapPack);
+        if (includeTarget) out << ' ' << (d.swapTarget[0] == '\0' ? "-" : d.swapTarget);
+    }
 }
-inline bool readBeautyDetection(std::istream& in, BeautyDetection& d, bool includeSwap = false) {
+inline bool readBeautyDetection(std::istream& in, BeautyDetection& d, bool includeSwap = false, bool includeTarget = false) {
     int quality = 0, faces = 0;
     if (!(in >> quality >> faces >> d.stability) || quality < 0 || quality > 2 || faces < 1 || faces > 8) return false;
     d.quality = uint8_t(quality); d.maxFaces = uint8_t(faces);
@@ -183,6 +207,12 @@ inline bool readBeautyDetection(std::istream& in, BeautyDetection& d, bool inclu
         if (!(in >> pack)) return false;
         d.setSwapPackName(pack == "-" ? std::string{} : pack);
         if (pack != "-" && d.swapPackName() != pack) return false;
+        if (includeTarget) {
+            std::string target;
+            if (!(in >> target)) return false;
+            d.setSwapTargetName(target == "-" ? std::string{} : target);
+            if (target != "-" && d.swapTargetName() != target) return false;
+        }
     }
     return d.validate().empty();
 }

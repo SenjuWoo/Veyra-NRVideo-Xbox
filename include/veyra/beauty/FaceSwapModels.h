@@ -78,6 +78,20 @@ bool projectInSwapperEmbedding(const std::array<float, 512>& embedding, const st
 // Face-swap packs root: VEYRA_FACE_SWAP_DIR when set (tests), else
 // runtime_local/face-swap under the user data directory.
 std::filesystem::path faceSwapPackRoot();
+// Target profiles (<name>.vprof): the user's in <pack root>/targets, the
+// built-in ones in face-swap/targets beside the executable and under the
+// application root. faceSwapTargetFolders() is the search order (user first).
+std::filesystem::path faceSwapUserTargetFolder();
+std::vector<std::filesystem::path> faceSwapBuiltinTargetFolders();
+std::vector<std::filesystem::path> faceSwapTargetFolders();
+// Counts every pack or target profile written by this process (the face
+// builder). The graph reloads its pack and profile when it changes, so a face
+// rebuilt under the name in use takes effect at once.
+uint64_t faceSwapContentGeneration();
+void faceSwapContentChanged();
+// "targets" is the user's target-profile folder inside the pack root: no pack
+// may take that name.
+bool faceSwapPackNameReserved(const std::string& name);
 
 // An environment variable's value (empty when unset); the swap's test and tuning overrides.
 std::string faceSwapEnv(const char* name);

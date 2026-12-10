@@ -267,7 +267,19 @@ struct QmlPlayerBridge::Impl {
     QString faceSwapTargetDir;
     QString faceSwapSourceDir;
     QString faceSwapPackName = QStringLiteral("lucia-custom");
-    QProcess* faceSwapEnrollProcess = nullptr;
+    // The native face builder's worker (buildFaceSwapFace / buildFaceSwapTarget):
+    // one build at a time; cancelled and joined when the bridge goes.
+    struct FaceSwapBuild {
+        std::thread worker;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        bool running = false;
+        double progress = 0.0;
+        QVariantList results;
+        ~FaceSwapBuild() {
+            if (cancel) cancel->store(true);
+            if (worker.joinable()) worker.join();
+        }
+    } faceSwapBuild;
 
     // The chain the UI edits, kept in step with the facade's pending settings.
     engine::EffectChain chain;

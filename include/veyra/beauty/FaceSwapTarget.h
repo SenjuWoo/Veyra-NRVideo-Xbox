@@ -24,7 +24,9 @@ struct FaceSwapProfile {
     float alike = 0.45f;    // negative score that marks a known look-alike
 };
 
-// Profile file (target.vprof in a pack directory, next to pack.txt), packed
+// Profile file (<name>.vprof in a targets folder - <face-swap root>/targets/
+// for the user's, <application root>/face-swap/targets/ for the built-in ones -
+// or target.vprof in an older pack directory, next to pack.txt), packed
 // little-endian: "VPRF", u32 version (1), u32 positives, u32 negatives, f32
 // strong, accept, reject, margin, alike, then the positive and the negative
 // embeddings, 512 f32 each. Strict load: magic, version, counts (positives
@@ -33,6 +35,25 @@ struct FaceSwapProfile {
 // the file).
 bool loadFaceSwapProfile(const std::filesystem::path& path, FaceSwapProfile& out, std::string& error);
 bool saveFaceSwapProfile(const std::filesystem::path& path, const FaceSwapProfile& profile, std::string& error);
+
+// Target profile names follow the pack name rules: [A-Za-z0-9_-]{1,64}.
+bool faceSwapTargetNameValid(const std::string& name);
+
+// Who the graph swaps, resolved in this order:
+//   1. the selected profile `<name>.vprof` in the first of `targetFolders` that
+//      has one (the user's targets folder, then the built-in one);
+//   2. target.vprof inside the donor pack folder (existing packs);
+//   3. the pack's own target embeddings (v5 / v6 packs) at the default thresholds;
+//   4. none: the swap never locks ("no target").
+// A file that exists but fails to load is skipped with a warning.
+struct FaceSwapProfileChoice {
+    std::shared_ptr<const FaceSwapProfile> profile;   // null: no target
+    std::string source;                               // what it came from (log / status)
+    bool fromPack = false;                            // the donor pack's own target data (packs made before target profiles)
+    std::vector<std::string> warnings;
+};
+FaceSwapProfileChoice resolveFaceSwapProfile(const std::string& targetName, const std::vector<std::filesystem::path>& targetFolders,
+                                             const std::filesystem::path& packDirectory, const FaceSwapPack& pack);
 
 // One recognizer result for one track.
 struct FaceSwapObservation {
@@ -67,6 +88,14 @@ struct FaceSwapTargetDecision {
 // evidence holds the lock; another takes it only with a clear lead, which keeps
 // two similar faces from trading the lock back and forth. Pure CPU logic, unit
 // tested and replayed against recorded traces.
+//
+// Session look learning: while a track holds the lock at full evidence, an
+// observation that counts for it (Strong or Accept) with a positive score in
+// [learnMin, learnNovel) - a look the profile knows only loosely -, a clear
+// margin over the look-alikes and a clean, frontal, sharp, large crop joins the
+// session's positives (at most learnMax, the oldest replaced). Those looks are
+// never saved; they go with the profile (setProfile) and with resetSession(),
+// not with reset() (a cut or seek restarts the tracks, the session goes on).
 class FaceSwapTarget {
 public:
     struct Config {
@@ -83,16 +112,25 @@ public:
         // track decided against waits min(rejectedMs, backoffMs x 2^(k-1)).
         double backoffMs = 125.0;
         size_t maxTracks = 64;
+        // Session look learning (see the class comment); learnMax 0 turns it off.
+        size_t learnMax = 16;
+        bool learnReplace = true;     // at learnMax the oldest learned look goes (false: learning stops)
+        float learnMin = 0.34f, learnNovel = 0.60f, learnMargin = 0.10f;
+        float learnNorm = 18.0f, learnSharpness = 2.0f, learnEyeRatio = 0.33f, learnFacePx = 90.0f;
     };
     struct Scores { float positive = -1.0f, negative = 0.0f; };
 
-    void setProfile(std::shared_ptr<const FaceSwapProfile> profile);   // also reset()
+    void setProfile(std::shared_ptr<const FaceSwapProfile> profile);   // also resetSession()
     void configure(const Config& config) { config_ = config; }
     const Config& config() const { return config_; }
     void setStrictness(float offset) { strictness_ = offset; }   // added to profile strong and accept (user slider)
-    void reset();                          // cut, seek, profile change: all evidence gone
-    // Max cosine over each gallery; positive = -1 without positives, negative = 0 without negatives.
+    void reset();                          // cut, seek, tracker reset: all evidence gone (learned looks stay)
+    void resetSession();                   // reset() and the session's learned looks
+    // Max cosine over each gallery (the session's learned looks count as
+    // positives); positive = -1 without positives, negative = 0 without negatives.
     Scores score(const FaceSwapEmbedding& embedding) const;
+    size_t learnedLooks() const { return learned_.size(); }
+    uint64_t learnedTotal() const { return learnedTotal_; }   // looks learned since the last resetSession()
     FaceSwapVerdict observe(const FaceSwapObservation& observation);
     // `present`: ids of the tracks on screen now (duplicates and 0 ignored).
     const FaceSwapTargetDecision& update(std::span<const uint32_t> present, double ptsMs);
@@ -133,6 +171,9 @@ private:
     std::shared_ptr<const FaceSwapProfile> profile_;
     Config config_{};
     float strictness_ = 0.0f;
+    std::vector<FaceSwapEmbedding> learned_;   // session looks (bounded by learnMax)
+    size_t learnedNext_ = 0;                   // ring position of the oldest look once full
+    uint64_t learnedTotal_ = 0;
     std::vector<Track> tracks_;
     uint32_t lockedId_ = 0;
     uint32_t newestId_ = 0;

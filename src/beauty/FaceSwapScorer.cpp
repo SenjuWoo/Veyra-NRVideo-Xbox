@@ -1,4 +1,5 @@
 #include "veyra/beauty/FaceSwapScorer.h"
+#include "veyra/beauty/FaceSwapModels.h"
 
 #include <cmath>
 #include <vector>
@@ -15,8 +16,6 @@
 
 namespace veyra::beauty {
 namespace {
-constexpr const wchar_t* kModelNames[] = {L"face_recognition_w600k_r50.onnx", L"face_recognition_w600k_mbf.onnx"};
-
 std::filesystem::path exeDirectory() {
     wchar_t exe[32768]{};
     const DWORD length = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
@@ -28,21 +27,6 @@ bool isFile(const std::filesystem::path& path) {
     return std::filesystem::is_regular_file(path, ec);
 }
 } // namespace
-
-std::filesystem::path locateFaceSwapModel()
-{
-    const auto root = runtime::applicationRoot();
-    // Managed (installed) layout: applicationRoot() is the app/ version dir, so
-    // runtime_local sits at its parent / under userDataDirectory(). Search those
-    // too, or the recognition model is never found in installed builds.
-    const std::filesystem::path folders[] = {runtime::userDataDirectory() / "models", root / "runtime" / "models",
-                                             root.parent_path() / "runtime_local" / "models",
-                                             root / "runtime_local" / "models", exeDirectory() / "models"};
-    for (const auto& folder : folders)
-        for (const auto* name : kModelNames)
-            if (isFile(folder / name)) return folder / name;
-    return {};
-}
 
 FaceSwapScorer::~FaceSwapScorer() { shutdown(); }
 
@@ -73,7 +57,7 @@ bool FaceSwapScorer::ensure()
 #else
     shutdown();
     error_.clear();
-    const auto model = locateFaceSwapModel();
+    const auto model = findFaceRecognitionModel();
     if (model.empty()) {
         error_ = "face recognition model not found (face_recognition_w600k_r50.onnx)";
         return false;

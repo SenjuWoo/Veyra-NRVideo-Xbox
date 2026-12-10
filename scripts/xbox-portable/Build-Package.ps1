@@ -37,7 +37,7 @@ if (Test-Path -LiteralPath $Output) { throw 'Output directory already exists.' }
 $stage = Join-Path $Output 'stage'
 $payload = Join-Path $stage 'payload'
 $versionRoot = Join-Path $payload 'app'
-$null = New-Item -ItemType Directory -Force -Path (Join-Path $versionRoot 'qml/Veyra'), (Join-Path $payload 'presets'), (Join-Path $versionRoot 'face-swap'), (Join-Path $versionRoot 'shaders')
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $versionRoot 'qml/Veyra'), (Join-Path $payload 'presets'), (Join-Path $versionRoot 'face-swap/targets'), (Join-Path $versionRoot 'shaders')
 foreach ($file in 'Install.cmd', 'Install-VeyraXbox.ps1', 'README.md', 'base.json') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stage
 }
@@ -53,7 +53,8 @@ $newQml = @($changedQml | Where-Object { !(Test-Path -LiteralPath (Join-Path $Do
 if ($newQml) { throw "New QML files need a qmldir entry in the payload: $($newQml.Name -join ', ')" }
 foreach ($qml in $changedQml) { Copy-Item -LiteralPath $qml.FullName -Destination (Join-Path $versionRoot 'qml/Veyra') }
 Copy-Item -Path (Join-Path $root 'presets/*.vpreset') -Destination (Join-Path $payload 'presets')
-Copy-Item -LiteralPath (Join-Path $root 'scripts/face-swap/enroll.py') -Destination (Join-Path $versionRoot 'face-swap')
+# The built-in face-swap target profile; the player builds faces natively.
+Copy-Item -LiteralPath (Join-Path $root 'assets/face-swap/targets/lucia.vprof') -Destination (Join-Path $versionRoot 'face-swap/targets')
 # The fork's player expects its own Beauty shader set (shared Beauty.hlsli header);
 # the donor's copies mismatch it, and BeautySwap.dxil does not exist upstream at all.
 Copy-Item -Path (Join-Path $build 'shaders/Beauty*.dxil') -Destination (Join-Path $versionRoot 'shaders')

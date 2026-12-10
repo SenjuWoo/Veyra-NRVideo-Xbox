@@ -1551,7 +1551,15 @@ private:
     void updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs,
                           uint32_t slot, bool trackerReset);
     bool swapTargetUsable() const { return swapProfile_ && swapEngineCreated_ && swapEngine_.identityTracksReady(); }
-    std::shared_ptr<const beauty::FaceSwapProfile> swapProfile_;   // the pack's identity reference (null: legacy gate)
+    // Who to swap (beauty::resolveFaceSwapProfile): the selected target profile,
+    // else the pack's target.vprof or target embeddings. Null: no target, the
+    // swap never locks.
+    std::shared_ptr<const beauty::FaceSwapProfile> swapProfile_;
+    uint64_t swapPackGeneration_ = 0;    // beauty::faceSwapContentGeneration() at the last pack load
+    bool swapProfileFromPack_ = false;   // the profile is the donor pack's own target data: the match slider applies
+    // The legacy gate's identity reference (the pack's target embeddings, else
+    // the profile's positives); empty: the gate never locks.
+    std::vector<beauty::FaceSwapEmbedding> swapIdentityRef_;
     beauty::FaceSwapTarget swapTarget_{};
     const beauty::FaceSwapProfile* swapTargetProfile_ = nullptr;    // profile swapTarget_ was last given
     uint64_t swapTargetEpoch_ = 0;            // bumped by every reset; requests of an older epoch are dropped

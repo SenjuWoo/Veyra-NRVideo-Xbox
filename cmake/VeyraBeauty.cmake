@@ -20,8 +20,12 @@ target_sources(veyra_pipeline PRIVATE
   src/beauty/FaceSwapLooks.cpp
   src/beauty/FaceSwapScorer.cpp
   src/beauty/FaceSwapEngine.cpp
+  src/beauty/FaceBuilder.cpp
   src/beauty/OrtRuntime.cpp
   src/pipeline/BeautyPass.cpp)
+# The built-in face-swap target profile (who is replaced by default), beside
+# the executables as packages ship it: <build>/face-swap/targets/lucia.vprof.
+configure_file("${CMAKE_SOURCE_DIR}/assets/face-swap/targets/lucia.vprof" "${CMAKE_BINARY_DIR}/face-swap/targets/lucia.vprof" COPYONLY)
 foreach(kernel Prep Stem Pointwise Depthwise Pool UpAdd Decode)
   string(TOLOWER "${kernel}" lower)
   veyra_add_compute_shader(veyra_shader_beauty_yunet_${lower} BeautyYuNet${kernel})
@@ -59,8 +63,9 @@ if(EXISTS "${VEYRA_ORT_DML_ROOT}/ort/build/native/include/dml_provider_factory.h
   target_include_directories(veyra_beauty_gpu_tests PRIVATE "${VEYRA_ORT_DML_ROOT}/ort/build/native/include" "${VEYRA_ORT_DML_ROOT}/dml/include")
 endif()
 
-# Targeted face swap: pack loading, the identity gate, pose picking, the crop
-# affine and the v35 settings round-trip (pure CPU, no GPU needed).
+# Targeted face swap: pack loading (v5 / v6 / v8), the identity gate, pose
+# picking, the crop affine, the target decision and its session learning, the
+# face builder's pure steps and the settings round-trip (pure CPU, no GPU needed).
 add_executable(veyra_face_swap_tests tests/beauty/FaceSwapTests.cpp)
 target_compile_features(veyra_face_swap_tests PRIVATE cxx_std_20)
 target_compile_options(veyra_face_swap_tests PRIVATE /utf-8)

@@ -1,5 +1,6 @@
 // Targeted face swap, pure CPU pieces: pack loading, identity gate, pose
 // picking, the crop affine, and the beauty settings v35 round-trip.
+#include "veyra/beauty/FaceBuilder.h"
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapPack.h"
@@ -84,7 +85,156 @@ static void testPackLoad() {
     const std::string noEmb = "VEYRA_FACE_SWAP_PACK 6 128 0.5 1\nfront 0.1 0.2 0 0 e0_target.rgba e0_source.rgba 0 0 0 0 0 0 0 0 0 0 " + pts + tris + " -\n";
     CHECK(loadFaceSwapPack(makePack(root / "noemb", noEmb), pack, error));
     CHECK(!pack.hasEmbeddings());
+    // v5: no FFHQ file token.
+    const std::string v5 = "VEYRA_FACE_SWAP_PACK 5 128 0.3 1\nfront 0 0 1 1 e0_target.rgba e0_source.rgba " + lm + " " + pts + tris + " " +
+                           embeddingText(1.0f) + " " + embeddingText(-1.5f) + "\n";
+    CHECK(loadFaceSwapPack(makePack(root / "v5", v5), pack, error));
+    CHECK(pack.entries.size() == 1 && pack.hasEmbeddings() && pack.entries[0].hasSourceEmbedding && !pack.entries[0].hasSourceFfhq);
+    CHECK(near(pack.entries[0].sourceEmbedding[0], -1.0f, 1e-5f) && near(pack.defaultMatch, 0.3f));
+    // Over 16 listed: a clear error, not a silent cut.
+    const std::string many = "VEYRA_FACE_SWAP_PACK 6 128 0.5 17\n" + good.substr(good.find('\n') + 1);
+    CHECK(!loadFaceSwapPack(makePack(root / "many", many), bad, error) && error.find("at most 16") != std::string::npos);
+    // Errors name the file.
+    CHECK(!loadFaceSwapPack(makePack(root / "zeroemb", zeroEmb), bad, error) && error.find("zeroemb/pack.txt") != std::string::npos);
     std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// The enroll.py-built packs in the private test data keep loading.
+static void testExistingPack() {
+    wchar_t* env = nullptr;
+    size_t envLength = 0;
+    fs::path dir;
+    if (_wdupenv_s(&env, &envLength, L"VEYRA_SWAP_TEST_DIR") == 0 && env) dir = env;
+    std::free(env);
+    if (dir.empty()) { std::printf("SKIP existing pack: VEYRA_SWAP_TEST_DIR not set\n"); return; }
+    FaceSwapPack pack;
+    std::string error;
+    const bool ok = loadFaceSwapPack(dir / "face-swap" / "lucia-default", pack, error);
+    if (!ok) std::printf("existing pack: %s\n", error.c_str());
+    CHECK(ok && pack.size == 256 && !pack.entries.empty() && pack.hasEmbeddings() && pack.entries[0].hasSourceFfhq &&
+          pack.entries[0].targetRgba.size() == 256u * 256u * 4u);
+}
+
+// v8: the donor face only, written by saveFaceSwapPack and read back exactly.
+static FaceSwapEntry v8Entry(const std::string& name, float yaw, uint8_t shade) {
+    FaceSwapEntry e;
+    e.name = name;
+    e.yaw = yaw;
+    e.pitch = 0.4321f;
+    e.sourceRgba.assign(size_t(128) * 128 * 4, shade);
+    e.sourceFfhqRgba.assign(size_t(256) * 256 * 4, uint8_t(shade / 2));
+    e.hasSourceFfhq = true;
+    e.sourceLandmarks = {0.351f, 0.402f, 0.649f, 0.398f, 0.5f, 0.55f, 0.41f, 0.75f, 0.59f, 0.751f};
+    e.hasLandmarks = true;
+    e.points.resize(468);
+    for (size_t i = 0; i < 468; ++i) e.points[i] = {float(i) / 467.0f * 1.2f - 0.1f, 0.123456789f + float(i % 7) * 0.1f};
+    e.triangles = {{0, 1, 2}, {465, 466, 467}};
+    for (size_t i = 0; i < 512; ++i) e.sourceEmbedding[i] = (i % 3 == 0 ? 1.0f : -0.5f) / std::sqrt(512.0f * 0.5f);
+    float n = 0.0f;
+    for (float v : e.sourceEmbedding) n += v * v;
+    for (float& v : e.sourceEmbedding) v /= std::sqrt(n);
+    e.hasSourceEmbedding = true;
+    return e;
+}
+
+static void testPackV8() {
+    const fs::path root = fs::temp_directory_path() / "veyra-face-swap-v8-tests";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "donor");
+    FaceSwapPack pack;
+    pack.size = 128;
+    pack.model = "hyperswap_1a_256";
+    pack.entries = {v8Entry("00-front", 0.01f, 180), v8Entry("01-left", -0.27f, 90)};
+    pack.entries[1].triangles.clear();
+    std::string error;
+    CHECK(saveFaceSwapPack(root / "donor", pack, error));
+    FaceSwapPack back;
+    const bool loaded = loadFaceSwapPack(root / "donor", back, error);
+    if (!loaded) std::printf("v8 load: %s\n", error.c_str());
+    CHECK(loaded);
+    CHECK(back.size == 128 && back.model == "hyperswap_1a_256" && back.entries.size() == 2 && near(back.defaultMatch, 0.45f));
+    CHECK(!back.hasEmbeddings());   // no target data in v8
+    bool same = back.entries.size() == 2;
+    for (size_t k = 0; same && k < 2; ++k) {
+        const auto& a = pack.entries[k];
+        const auto& b = back.entries[k];
+        same = a.name == b.name && a.yaw == b.yaw && a.pitch == b.pitch && a.sourceRgba == b.sourceRgba && a.sourceFfhqRgba == b.sourceFfhqRgba &&
+               b.hasSourceFfhq && b.hasSourceEmbedding && b.hasLandmarks && b.targetRgba.empty() && !b.hasEmbedding &&
+               a.sourceLandmarks == b.sourceLandmarks && a.points == b.points && a.triangles == b.triangles;
+        for (size_t i = 0; same && i < 512; ++i) same = near(a.sourceEmbedding[i], b.sourceEmbedding[i], 1e-6f);
+    }
+    CHECK(same);
+    CHECK(back.entries[0].sourceMeanLinear[0] > 0.4f && back.entries[1].sourceMeanLinear[0] < back.entries[0].sourceMeanLinear[0]);
+    // No model line: automatic.
+    pack.model.clear();
+    fs::create_directories(root / "auto");
+    CHECK(saveFaceSwapPack(root / "auto", pack, error) && loadFaceSwapPack(root / "auto", back, error) && back.model.empty());
+
+    // The writer refuses what the loader would refuse.
+    FaceSwapPack tooMany = pack;
+    tooMany.entries.assign(17, pack.entries[0]);
+    CHECK(!saveFaceSwapPack(root / "auto", tooMany, error) && error.find("1 to 16") != std::string::npos);
+    FaceSwapPack noEmb = pack;
+    noEmb.entries[0].hasSourceEmbedding = false;
+    CHECK(!saveFaceSwapPack(root / "auto", noEmb, error));
+    FaceSwapPack noFfhq = pack;
+    noFfhq.entries[0].hasSourceFfhq = false;
+    CHECK(!saveFaceSwapPack(root / "auto", noFfhq, error));
+
+    // Loader errors, each naming the manifest or the crop file.
+    std::string text;
+    {
+        std::ifstream in(root / "donor" / "pack.txt", std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    const auto variant = [&](const std::string& name, const std::string& manifest) {
+        const fs::path dir = root / name;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        for (const auto& f : fs::directory_iterator(root / "donor"))
+            if (f.path().filename() != "pack.txt") fs::copy_file(f.path(), dir / f.path().filename());
+        std::ofstream(dir / "pack.txt", std::ios::binary) << manifest;
+        FaceSwapPack p;
+        std::string e;
+        const bool ok = loadFaceSwapPack(dir, p, e);
+        return ok ? std::string() : (e.empty() ? std::string("?") : e);
+    };
+    const auto replaced = [&](const std::string& from, const std::string& to) {
+        std::string t = text;
+        const auto at = t.find(from);
+        if (at != std::string::npos) t.replace(at, from.size(), to);
+        return t;
+    };
+    CHECK(variant("ok", text).empty());
+    std::string e = variant("count17", replaced("VEYRA_FACE_SWAP_PACK 8 128 2", "VEYRA_FACE_SWAP_PACK 8 128 17"));
+    CHECK(e.find("count17/pack.txt") != std::string::npos && e.find("at most 16") != std::string::npos);
+    e = variant("count3", replaced("VEYRA_FACE_SWAP_PACK 8 128 2", "VEYRA_FACE_SWAP_PACK 8 128 3"));
+    CHECK(e.find("count3/pack.txt") != std::string::npos && e.find("entry 3") != std::string::npos);
+    e = variant("count1", replaced("VEYRA_FACE_SWAP_PACK 8 128 2", "VEYRA_FACE_SWAP_PACK 8 128 1"));
+    CHECK(e.find("unexpected data") != std::string::npos);
+    CHECK(variant("v7", replaced("VEYRA_FACE_SWAP_PACK 8", "VEYRA_FACE_SWAP_PACK 7")).find("unsupported pack version 7") != std::string::npos);
+    CHECK(!variant("size", replaced("VEYRA_FACE_SWAP_PACK 8 128", "VEYRA_FACE_SWAP_PACK 8 200")).empty());
+    CHECK(!variant("keyword", replaced("entry 01-left", "item 01-left")).empty());
+    CHECK(!variant("escape", replaced("00-source.rgba", "../00-source.rgba")).empty());
+    CHECK(!variant("noffhq", replaced("00-ffhq.rgba", "-")).empty());
+    CHECK(!variant("tri", replaced("\n2 0 1 2 465 466 467", "\n2 0 1 2 465 466 468")).empty());
+    CHECK(!variant("model", replaced("model hyperswap_1a_256", "model ../x")).empty());
+    {
+        std::string t = text;
+        t.resize(t.size() - 40);   // embedding cut short
+        CHECK(variant("cut", t).find("source embedding invalid") != std::string::npos);
+    }
+    {
+        // A crop of the wrong size names the crop file.
+        fs::remove_all(root / "crop", ec);
+        fs::create_directories(root / "crop");
+        for (const auto& f : fs::directory_iterator(root / "donor")) fs::copy_file(f.path(), root / "crop" / f.path().filename());
+        writeBytes(root / "crop" / "01-source.rgba", std::vector<uint8_t>(100, 1));
+        FaceSwapPack p;
+        CHECK(!loadFaceSwapPack(root / "crop", p, error) && error.find("crop/01-source.rgba") != std::string::npos);
+    }
     fs::remove_all(root, ec);
 }
 
@@ -369,6 +519,32 @@ static void testSettingsRoundTrip() {
     BeautyDetection invalid;
     invalid.setSwapPackName("bad/name");
     CHECK(!invalid.validate().empty());
+    // v37: the target profile name after the pack name; default "lucia", an
+    // older block keeps it, "-" stands for none.
+    CHECK(drestored.swapTargetName() == "lucia" && drestored.swapTargetIsDefault() && BeautyDetection{}.validate().empty());
+    detection.setSwapTargetName("my_target-2");
+    std::ostringstream tout;
+    writeBeautyDetection(tout, detection, true, true);
+    CHECK(tout.str().ends_with(" lucia-default my_target-2"));
+    std::istringstream tback(tout.str());
+    BeautyDetection trestored;
+    CHECK(readBeautyDetection(tback, trestored, true, true) && trestored == detection && trestored.swapTargetName() == "my_target-2");
+    detection.setSwapTargetName("");
+    std::ostringstream nout;
+    writeBeautyDetection(nout, detection, true, true);
+    std::istringstream nback(nout.str());
+    BeautyDetection nrestored;
+    CHECK(nout.str().ends_with(" -") && readBeautyDetection(nback, nrestored, true, true) && nrestored.swapTargetName().empty());
+    BeautyDetection shorter;
+    shorter.setSwapTargetName("abcdefgh");
+    shorter.setSwapTargetName("ab");
+    CHECK(shorter.swapTargetName() == "ab" && shorter == [] { BeautyDetection d; d.setSwapTargetName("ab"); return d; }());
+    BeautyDetection badTarget;
+    badTarget.setSwapTargetName("..\\x");
+    CHECK(!badTarget.validate().empty());
+    std::istringstream badTargetText("1 4 0.5 pack bad/name");
+    BeautyDetection badRead;
+    CHECK(!readBeautyDetection(badTargetText, badRead, true, true));
     BeautySettings outOfRange;
     outOfRange.swapMatch = 1.5f;
     CHECK(!outOfRange.validate().empty());
@@ -975,6 +1151,182 @@ template <typename T> static T readLe(const uint8_t* p) {
     return v;
 }
 
+// Session look learning (FaceSwapTarget::Config learn*): only the locked track
+// at full evidence, only Strong / Accept results that score loosely against the
+// known looks, clearly apart from the look-alikes, on a clean crop.
+static void testTargetLearning() {
+    const auto lockLook = targetFace(0.60f, 0.0f);   // strong but already well known: never learned
+    const auto loose = targetFace(0.50f, 0.0f);      // strong and loosely known: learnable
+    // A target locked on track 1 at full evidence, nothing learned yet.
+    const auto locked = [&](const FaceSwapTarget::Config& config = {}) {
+        auto t = makeTarget(config);
+        t.observe(sighting(1, lockLook, 0.0));
+        step(t, {1}, 0.0);
+        t.observe(sighting(1, lockLook, 100.0));
+        step(t, {1}, 100.0);
+        return t;
+    };
+    {   // The defaults are the brief's.
+        const FaceSwapTarget::Config c;
+        CHECK(c.learnMax == 16 && c.learnReplace && near(c.learnMin, 0.34f) && near(c.learnNovel, 0.60f) && near(c.learnMargin, 0.10f) &&
+              near(c.learnNorm, 18.0f) && near(c.learnSharpness, 2.0f) && near(c.learnEyeRatio, 0.33f) && near(c.learnFacePx, 90.0f));
+    }
+    {   // Fires: locked, full evidence, loose look on a clean crop.
+        auto t = locked();
+        CHECK(t.decision().lockedId == 1 && t.learnedLooks() == 0);
+        CHECK(t.observe(sighting(1, loose, 200.0)) == FaceSwapVerdict::Strong);
+        CHECK(t.learnedLooks() == 1 && t.learnedTotal() == 1);
+        CHECK(near(t.score(loose).positive, 1.0f, 1e-5f));    // the look now counts as a positive
+        CHECK(t.observe(sighting(1, loose, 300.0)) == FaceSwapVerdict::Strong);
+        CHECK(t.learnedLooks() == 1);                         // known now (1.0 >= novel): not learned twice
+        // A tracker reset (cut / seek) keeps the session's looks; a session
+        // reset and a profile change clear them.
+        t.reset();
+        CHECK(t.learnedLooks() == 1 && t.decision().lockedId == 0);
+        t.resetSession();
+        CHECK(t.learnedLooks() == 0 && t.learnedTotal() == 0 && near(t.score(loose).positive, 0.5f, 1e-5f));
+        auto u = locked();
+        u.observe(sighting(1, loose, 200.0));
+        CHECK(u.learnedLooks() == 1);
+        auto profile = std::make_shared<FaceSwapProfile>();
+        profile->positive.push_back(targetFace(1.0f, 0.0f));
+        u.setProfile(profile);
+        CHECK(u.learnedLooks() == 0);
+    }
+    {   // Not before full evidence: one strong (2) then accepts (3, 4).
+        auto t = makeTarget();
+        t.observe(sighting(1, lockLook, 0.0));
+        CHECK(step(t, {1}, 0.0).lockedId == 1);
+        const auto acceptable = targetFace(0.36f, 0.0f);
+        CHECK(t.observe(sighting(1, acceptable, 100.0)) == FaceSwapVerdict::Accept);
+        CHECK(t.learnedLooks() == 0);                         // evidence 3 of 4
+        step(t, {1}, 100.0);
+        CHECK(t.observe(sighting(1, acceptable, 200.0)) == FaceSwapVerdict::Accept);
+        CHECK(t.learnedLooks() == 1);                         // evidence 4: learned
+    }
+    {   // Not on a track that is not the locked one, however strong its evidence.
+        auto t = locked();
+        CHECK(t.observe(sighting(2, loose, 200.0)) == FaceSwapVerdict::Strong);
+        CHECK(step(t, {1, 2}, 200.0).lockedId == 1);
+        CHECK(t.observe(sighting(2, loose, 300.0)) == FaceSwapVerdict::Strong);
+        CHECK(step(t, {1, 2}, 300.0).lockedId == 1);
+        CHECK(t.learnedLooks() == 0);
+    }
+    {   // Never on a Reject, a Break or a look-alike.
+        auto t = locked();
+        CHECK(t.observe(sighting(1, targetFace(0.05f, 0.0f), 200.0)) == FaceSwapVerdict::Reject);
+        auto b = locked();
+        CHECK(b.observe(sighting(1, targetFace(0.05f, 0.0f, 3), 200.0)) == FaceSwapVerdict::Break);
+        auto a = locked();
+        CHECK(a.observe(sighting(1, targetFace(0.40f, 0.60f), 200.0)) == FaceSwapVerdict::LookAlike);
+        CHECK(t.learnedLooks() == 0 && b.learnedLooks() == 0 && a.learnedLooks() == 0);
+    }
+    {   // Counted for the target, yet not learned: score, margin and quality gates.
+        struct Case { const char* what; FaceSwapObservation o; FaceSwapVerdict verdict; };
+        const Case cases[] = {
+            {"well known", sighting(1, targetFace(0.65f, 0.0f), 200.0), FaceSwapVerdict::Strong},
+            {"below learnMin", sighting(1, targetFace(0.32f, 0.0f), 200.0), FaceSwapVerdict::Accept},
+            {"near a look-alike", sighting(1, targetFace(0.50f, 0.42f), 200.0), FaceSwapVerdict::Strong},
+            {"low norm", sighting(1, loose, 200.0, 17.0f), FaceSwapVerdict::Strong},
+            {"turned", sighting(1, loose, 200.0, 22.0f, 0.30f), FaceSwapVerdict::Strong},
+            {"soft", sighting(1, loose, 200.0, 22.0f, 0.40f, 1.5f), FaceSwapVerdict::Strong},
+            {"small", sighting(1, loose, 200.0, 22.0f, 0.40f, 2.0f, 80.0f), FaceSwapVerdict::Strong},
+        };
+        for (const Case& c : cases) {
+            auto t = locked();
+            const auto v = t.observe(c.o);
+            if (v != c.verdict || t.learnedLooks() != 0) std::printf("learning gate '%s': verdict %d learned %zu\n", c.what, int(v), t.learnedLooks());
+            CHECK(v == c.verdict && t.learnedLooks() == 0);
+        }
+    }
+    {   // Bounded: at learnMax the oldest look is replaced (or, without
+        // learnReplace, learning stops).
+        const auto lookA = targetFace(0.55f, 0.0f, 2), lookB = targetFace(0.55f, 0.0f, 3), lookC = targetFace(0.55f, 0.0f, 4);
+        for (const bool replace : {true, false}) {
+            FaceSwapTarget::Config config;
+            config.learnMax = 2;
+            config.learnReplace = replace;
+            auto t = makeTarget(config);
+            t.observe(sighting(1, lookA, 0.0));
+            step(t, {1}, 0.0);
+            double pts = 100.0;
+            for (const auto* look : {&lookA, &lookB, &lookC}) {
+                t.observe(sighting(1, *look, pts));
+                step(t, {1}, pts);
+                pts += 100.0;
+            }
+            CHECK(t.learnedLooks() == 2);
+            CHECK(t.learnedTotal() == (replace ? 3u : 2u));
+            CHECK(near(t.score(lookB).positive, 1.0f, 1e-5f));
+            CHECK(near(t.score(lookA).positive, replace ? 0.55f : 1.0f, 1e-5f));
+            CHECK(near(t.score(lookC).positive, replace ? 1.0f : 0.55f, 1e-5f));
+        }
+        FaceSwapTarget::Config off;
+        off.learnMax = 0;
+        auto t = locked(off);
+        t.observe(sighting(1, loose, 200.0));
+        CHECK(t.learnedLooks() == 0);
+    }
+}
+
+// Who the graph swaps: the selected profile (user folder, then built-in),
+// then the pack's target.vprof, then the pack's own target embeddings, then
+// nothing.
+static void testProfileResolution() {
+    const fs::path root = fs::temp_directory_path() / "veyra-face-swap-resolve";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path user = root / "user" / "targets", builtin = root / "app" / "targets", packDir = root / "user" / "donor";
+    for (const auto& d : {user, builtin, packDir}) fs::create_directories(d);
+    const auto profileWith = [](float strong) {
+        FaceSwapProfile p;
+        p.positive.push_back(targetFace(1.0f, 0.0f));
+        p.strong = strong;
+        return p;
+    };
+    std::string error;
+    CHECK(saveFaceSwapProfile(user / "lucia.vprof", profileWith(0.41f), error));
+    CHECK(saveFaceSwapProfile(builtin / "lucia.vprof", profileWith(0.42f), error));
+    CHECK(saveFaceSwapProfile(builtin / "other.vprof", profileWith(0.43f), error));
+    CHECK(saveFaceSwapProfile(packDir / "target.vprof", profileWith(0.44f), error));
+    FaceSwapPack embedded;
+    embedded.entries.resize(1);
+    embedded.entries[0].hasEmbedding = true;
+    embedded.entries[0].embedding = targetFace(0.0f, 0.0f, 5);
+    const FaceSwapPack donorOnly;
+    const std::vector<fs::path> folders{user, builtin};
+
+    auto c = resolveFaceSwapProfile("lucia", folders, packDir, embedded);
+    CHECK(c.profile && near(c.profile->strong, 0.41f) && c.source == "target 'lucia'");        // 1. user folder first
+    c = resolveFaceSwapProfile("other", folders, packDir, embedded);
+    CHECK(c.profile && near(c.profile->strong, 0.43f));                                         // 1. built-in folder
+    c = resolveFaceSwapProfile("missing", folders, packDir, embedded);
+    CHECK(c.profile && near(c.profile->strong, 0.44f) && c.source == "pack target.vprof" && !c.warnings.empty());   // 2.
+    fs::remove(packDir / "target.vprof", ec);
+    c = resolveFaceSwapProfile("missing", folders, packDir, embedded);
+    CHECK(c.profile && c.source == "pack embeddings" && c.profile->positive.size() == 1 && near(c.profile->strong, FaceSwapProfile{}.strong));   // 3.
+    c = resolveFaceSwapProfile("missing", folders, packDir, donorOnly);
+    CHECK(!c.profile && c.source == "no target");                                               // 4. never locks
+    c = resolveFaceSwapProfile("", folders, packDir, donorOnly);
+    CHECK(!c.profile);
+    // A broken user file is skipped with a warning; the built-in one still counts.
+    writeBytes(user / "lucia.vprof", std::vector<uint8_t>(40, 7));
+    c = resolveFaceSwapProfile("lucia", folders, packDir, donorOnly);
+    CHECK(c.profile && near(c.profile->strong, 0.42f) && !c.warnings.empty());
+    // Names follow the pack name rules: no path tricks.
+    c = resolveFaceSwapProfile("../app/targets/other", folders, packDir, donorOnly);
+    CHECK(!c.profile && !c.warnings.empty());
+    CHECK(faceSwapTargetNameValid("lucia") && faceSwapTargetNameValid("A_b-9") && !faceSwapTargetNameValid("") &&
+          !faceSwapTargetNameValid("a b") && !faceSwapTargetNameValid(std::string(65, 'x')));
+    // An empty profile with a target gives the swap a usable reference that
+    // FaceSwapTarget accepts directly.
+    FaceSwapTarget t;
+    c = resolveFaceSwapProfile("other", folders, packDir, donorOnly);
+    t.setProfile(c.profile);
+    CHECK(t.observe(sighting(1, targetFace(0.9f, 0.0f), 0.0)) == FaceSwapVerdict::Strong);
+    fs::remove_all(root, ec);
+}
+
 // target.vprof: a save / load round trip keeps galleries and thresholds; a
 // truncated file and a wrong magic are refused.
 static void testProfileFile() {
@@ -1015,6 +1367,80 @@ static void testProfileFile() {
     fs::remove(path, ec);
 }
 
+// One recorded trace (VOBS, target_sim.py --export) replayed through a fresh
+// FaceSwapTarget: per frame every record is observed, then the decision runs.
+struct ReplayResult {
+    bool ok = false;
+    int wrongOther = 0, wrongAlike = 0, lockedUnknown = 0, covered = 0, lucia = 0, luciaTracks = 0, neverLocked = 0;
+    uint64_t learnedTotal = 0;
+    size_t learnedKept = 0;
+};
+
+static ReplayResult replayClip(const fs::path& file, const std::shared_ptr<const FaceSwapProfile>& profile, const FaceSwapTarget::Config& config) {
+    ReplayResult out;
+    constexpr size_t kRecord = 2076;
+    struct Record { uint32_t frame, track; int32_t who; float norm, sharp, eye, px; const uint8_t* emb; };
+    const auto data = readAll(file);
+    const bool header = data.size() >= 12 && std::memcmp(data.data(), "VOBS", 4) == 0 && readLe<uint32_t>(&data[4]) == 1;
+    const size_t count = header ? readLe<uint32_t>(&data[8]) : 0;
+    if (!header || data.size() != 12 + count * kRecord) return out;
+    const auto record = [&](size_t i) {
+        const uint8_t* p = &data[12 + i * kRecord];
+        return Record{readLe<uint32_t>(p), readLe<uint32_t>(p + 4), readLe<int32_t>(p + 8), readLe<float>(p + 12),
+                      readLe<float>(p + 16), readLe<float>(p + 20), readLe<float>(p + 24), p + 28};
+    };
+    FaceSwapTarget target;
+    target.configure(config);
+    target.setProfile(profile);
+    std::map<uint32_t, uint32_t> observations;   // track -> records so far
+    std::map<uint32_t, uint32_t> firstLock;      // target track -> observations when first locked (0: never)
+    std::vector<Record> frame;
+    std::vector<uint32_t> present;
+    FaceSwapObservation o;
+    for (size_t i = 0; i < count;) {
+        frame.clear();
+        present.clear();
+        const uint32_t f = record(i).frame;
+        for (; i < count && record(i).frame == f; ++i) frame.push_back(record(i));
+        const double ptsMs = double(f) * 100.0;
+        for (const Record& r : frame) {
+            o.trackId = r.track;
+            std::memcpy(o.embedding.data(), r.emb, 512 * 4);
+            o.norm = r.norm;
+            o.sharpness = r.sharp;
+            o.eyeRatio = r.eye;
+            o.facePx = r.px;
+            o.ptsMs = ptsMs;
+            target.observe(o);
+            present.push_back(r.track);
+            ++observations[r.track];
+        }
+        const uint32_t locked = target.update(present, ptsMs).lockedId;
+        for (const Record& r : frame) {
+            if (r.who == 1) {
+                uint32_t& first = firstLock[r.track];
+                if (first == 0 && locked == r.track) first = observations[r.track];
+                if (r.eye >= 0.25f && r.px >= 40.0f) {
+                    ++out.lucia;
+                    if (locked == r.track) ++out.covered;
+                }
+            }
+            if (locked == r.track) {
+                if (r.who == -1) ++out.wrongOther;
+                else if (r.who == 2) ++out.wrongAlike;
+                else if (r.who == 0) ++out.lockedUnknown;
+            }
+        }
+    }
+    for (const auto& [track, first] : firstLock)
+        if (first == 0) ++out.neverLocked;
+    out.luciaTracks = int(firstLock.size());
+    out.learnedTotal = target.learnedTotal();
+    out.learnedKept = target.learnedLooks();
+    out.ok = true;
+    return out;
+}
+
 static void testTargetReplay() {
     wchar_t* env = nullptr;
     size_t envLength = 0;
@@ -1043,80 +1469,165 @@ static void testTargetReplay() {
     if (!profileError.empty()) std::printf("target-replay: %s\n", profileError.c_str());
     if (profile->positive.empty()) return;
 
-    constexpr size_t kRecord = 2076;
-    struct Record { uint32_t frame, track; int32_t who; float norm, sharp, eye, px; const uint8_t* emb; };
+    FaceSwapTarget::Config config;   // default Config: holdMs 0; the calibrated profile alone
+    config.learnMax = 0;
     for (const Expected& ex : expected) {
-        const auto data = readAll(bench / (std::string(ex.clip) + ".vobs"));
-        const bool header = data.size() >= 12 && std::memcmp(data.data(), "VOBS", 4) == 0 && readLe<uint32_t>(&data[4]) == 1;
-        const size_t count = header ? readLe<uint32_t>(&data[8]) : 0;
-        CHECK(header && data.size() == 12 + count * kRecord);
-        if (!header || data.size() != 12 + count * kRecord) continue;
-        const auto record = [&](size_t i) {
-            const uint8_t* p = &data[12 + i * kRecord];
-            return Record{readLe<uint32_t>(p), readLe<uint32_t>(p + 4), readLe<int32_t>(p + 8), readLe<float>(p + 12),
-                          readLe<float>(p + 16), readLe<float>(p + 20), readLe<float>(p + 24), p + 28};
-        };
-
-        FaceSwapTarget target;
-        target.setProfile(profile);   // default Config: holdMs 0
-        int wrongOther = 0, wrongAlike = 0, lockedUnknown = 0, covered = 0, lucia = 0;
-        std::map<uint32_t, uint32_t> observations;   // track -> records so far
-        std::map<uint32_t, uint32_t> firstLock;      // target track -> observations when first locked (0: never)
-        std::vector<Record> frame;
-        std::vector<uint32_t> present;
-        FaceSwapObservation o;
-        for (size_t i = 0; i < count;) {
-            frame.clear();
-            present.clear();
-            const uint32_t f = record(i).frame;
-            for (; i < count && record(i).frame == f; ++i) frame.push_back(record(i));
-            const double ptsMs = double(f) * 100.0;
-            for (const Record& r : frame) {
-                o.trackId = r.track;
-                std::memcpy(o.embedding.data(), r.emb, 512 * 4);
-                o.norm = r.norm;
-                o.sharpness = r.sharp;
-                o.eyeRatio = r.eye;
-                o.facePx = r.px;
-                o.ptsMs = ptsMs;
-                target.observe(o);
-                present.push_back(r.track);
-                ++observations[r.track];
-            }
-            const uint32_t locked = target.update(present, ptsMs).lockedId;
-            for (const Record& r : frame) {
-                if (r.who == 1) {
-                    uint32_t& first = firstLock[r.track];
-                    if (first == 0 && locked == r.track) first = observations[r.track];
-                    if (r.eye >= 0.25f && r.px >= 40.0f) {
-                        ++lucia;
-                        if (locked == r.track) ++covered;
-                    }
-                }
-                if (locked == r.track) {
-                    if (r.who == -1) ++wrongOther;
-                    else if (r.who == 2) ++wrongAlike;
-                    else if (r.who == 0) ++lockedUnknown;
-                }
-            }
-        }
-        int neverLocked = 0;
-        for (const auto& [track, first] : firstLock)
-            if (first == 0) ++neverLocked;
-        const int luciaTracks = int(firstLock.size());
+        const ReplayResult r = replayClip(bench / (std::string(ex.clip) + ".vobs"), profile, config);
+        CHECK(r.ok);
         std::printf("METRIC target-replay clip=%s wrongOther=%d wrongAlike=%d lockedUnknown=%d covered=%d lucia=%d luciaTracks=%d neverLocked=%d\n",
-                    ex.clip, wrongOther, wrongAlike, lockedUnknown, covered, lucia, luciaTracks, neverLocked);
-        CHECK(wrongOther == ex.wrongOther);
-        CHECK(wrongAlike == ex.wrongAlike);
-        CHECK(lockedUnknown == ex.lockedUnknown);
-        CHECK(covered == ex.covered);
-        CHECK(lucia == ex.lucia);
-        CHECK(luciaTracks == ex.luciaTracks);
-        CHECK(neverLocked == ex.neverLocked);
+                    ex.clip, r.wrongOther, r.wrongAlike, r.lockedUnknown, r.covered, r.lucia, r.luciaTracks, r.neverLocked);
+        CHECK(r.wrongOther == ex.wrongOther);
+        CHECK(r.wrongAlike == ex.wrongAlike);
+        CHECK(r.lockedUnknown == ex.lockedUnknown);
+        CHECK(r.covered == ex.covered);
+        CHECK(r.lucia == ex.lucia);
+        CHECK(r.luciaTracks == ex.luciaTracks);
+        CHECK(r.neverLocked == ex.neverLocked);
     }
 }
 
+// Session look learning against the prototype (target_sim.py --grow 0
+// --learn 16 with the profile's thresholds): the 13-still profile (the first 13
+// positives of the bench profile, its 16 look-alikes and thresholds) replayed
+// over the four traces. Without learning 2159 / 2293 covered (0.9416); with
+// learning, stopping at 16 looks per clip as the prototype does, 2228 / 2293
+// (0.9717); with the product rule (the oldest look replaced) 2232 / 2293
+// (0.9734). Never a wrong lock.
+static void testLearningReplay() {
+    wchar_t* env = nullptr;
+    size_t envLength = 0;
+    fs::path root;
+    if (_wdupenv_s(&env, &envLength, L"VEYRA_SWAP_TEST_DIR") == 0 && env) root = env;
+    std::free(env);
+    if (root.empty()) { std::printf("NOT RUN learning-replay: VEYRA_SWAP_TEST_DIR is not set\n"); return; }
+    const fs::path bench = root / "bench";
+    FaceSwapProfile full;
+    std::string error;
+    if (!loadFaceSwapProfile(bench / "profile.vprof", full, error) || full.positive.size() < 13) {
+        std::printf("NOT RUN learning-replay: %s\n", error.empty() ? "profile too small" : error.c_str());
+        return;
+    }
+    auto stills = std::make_shared<FaceSwapProfile>(full);
+    stills->positive.resize(13);
+    struct Expected { const char* clip; int covered, lucia, lockedUnknown, luciaTracks, neverLocked; uint64_t learned; };
+    struct Mode { const char* name; size_t learnMax; bool replace; int totalCovered; std::vector<Expected> clips; };
+    const Mode modes[] = {
+        {"none", 0, true, 2159,
+         {{"eZsu", 1553, 1604, 7, 61, 0, 0}, {"fz4s", 215, 225, 0, 10, 0, 0}, {"7yL8", 17, 47, 0, 10, 7, 0}, {"YOxD", 374, 417, 11, 22, 4, 0}}},
+        {"stop16", 16, false, 2228,
+         {{"eZsu", 1588, 1604, 51, 61, 0, 16}, {"fz4s", 218, 225, 0, 10, 0, 3}, {"7yL8", 17, 47, 0, 10, 7, 0}, {"YOxD", 405, 417, 36, 22, 1, 8}}},
+        {"ring16", 16, true, 2232,
+         {{"eZsu", 1592, 1604, 51, 61, 0, 25}, {"fz4s", 218, 225, 0, 10, 0, 3}, {"7yL8", 17, 47, 0, 10, 7, 0}, {"YOxD", 405, 417, 36, 22, 1, 8}}},
+    };
+    for (const Mode& mode : modes) {
+        FaceSwapTarget::Config config;
+        config.learnMax = mode.learnMax;
+        config.learnReplace = mode.replace;
+        int covered = 0, lucia = 0, wrong = 0;
+        for (const Expected& ex : mode.clips) {
+            const ReplayResult r = replayClip(bench / (std::string(ex.clip) + ".vobs"), stills, config);
+            CHECK(r.ok);
+            std::printf("METRIC learning-replay mode=%s clip=%s wrongOther=%d wrongAlike=%d lockedUnknown=%d covered=%d lucia=%d luciaTracks=%d "
+                        "neverLocked=%d learned=%llu kept=%zu\n",
+                        mode.name, ex.clip, r.wrongOther, r.wrongAlike, r.lockedUnknown, r.covered, r.lucia, r.luciaTracks, r.neverLocked,
+                        static_cast<unsigned long long>(r.learnedTotal), r.learnedKept);
+            CHECK(r.wrongOther == 0 && r.wrongAlike == 0);
+            CHECK(r.covered == ex.covered && r.lucia == ex.lucia && r.lockedUnknown == ex.lockedUnknown);
+            CHECK(r.luciaTracks == ex.luciaTracks && r.neverLocked == ex.neverLocked);
+            CHECK(r.learnedTotal == ex.learned && r.learnedKept <= 16);
+            covered += r.covered;
+            lucia += r.lucia;
+            wrong += r.wrongOther + r.wrongAlike;
+        }
+        std::printf("METRIC learning-replay mode=%s total covered=%d/%d = %.4f wrong=%d\n", mode.name, covered, lucia, double(covered) / std::max(lucia, 1),
+                    wrong);
+        CHECK(covered == mode.totalCovered && lucia == 2293 && wrong == 0);
+    }
+}
+
+// The face builder's pure steps: sharpness, the main-person cluster, entry and
+// positive picking.
+static FaceSwapEmbedding unitAxis(size_t axis, size_t mix = 512, float amount = 0.0f) {
+    FaceSwapEmbedding raw{}, out{};
+    raw[axis] = 1.0f;
+    if (mix < 512) raw[mix] = amount;
+    faceSwapNormalize(raw, out);
+    return out;
+}
+
+static void testFaceBuilderSteps() {
+    // Sharpness: a flat crop measures 0; a 1-pixel checkerboard of 0 / 255
+    // has Laplacian +-4 everywhere: variance 16, x1000.
+    std::vector<uint8_t> flat(112 * 112 * 3, 128), board(112 * 112 * 3);
+    for (size_t y = 0; y < 112; ++y)
+        for (size_t x = 0; x < 112; ++x)
+            for (size_t c = 0; c < 3; ++c) board[(y * 112 + x) * 3 + c] = ((x + y) & 1) ? 255 : 0;
+    CHECK(near(faceBuilderSharpness(flat.data()), 0.0f));
+    CHECK(near(faceBuilderSharpness(board.data()), 16000.0f, 1.0f));
+    // Only the centre 80 x 80 counts: noise in the 16-pixel border changes nothing.
+    auto framed = flat;
+    for (size_t y = 0; y < 112; ++y)
+        for (size_t x = 0; x < 112; ++x)
+            if (x < 15 || y < 15 || x > 96 || y > 96) framed[(y * 112 + x) * 3] = uint8_t((x * 37 + y * 11) & 255);
+    CHECK(near(faceBuilderSharpness(framed.data()), 0.0f));
+
+    // Cluster: four photos of one person (around axis 0), two of someone else,
+    // one of a third; the main person's four are kept, in input order.
+    std::vector<FaceSwapEmbedding> photos = {unitAxis(0, 1, 0.3f), unitAxis(5), unitAxis(0, 2, 0.4f), unitAxis(0, 3, 0.2f),
+                                             unitAxis(5, 6, 0.3f), unitAxis(0, 4, 0.5f), unitAxis(9)};
+    CHECK((faceBuilderCluster(photos, 0.45f) == std::vector<size_t>{0, 2, 3, 5}));
+    CHECK(faceBuilderCluster({}, 0.45f).empty());
+    CHECK((faceBuilderCluster({unitAxis(7)}, 0.45f) == std::vector<size_t>{0}));
+    // No two photos agree: the seed alone.
+    CHECK(faceBuilderCluster({unitAxis(1), unitAxis(2), unitAxis(3)}, 0.45f).size() == 1);
+
+    // Entries: all of them when they fit, the most frontal first.
+    CHECK((faceBuilderPickEntries({0.3f, -0.05f, 0.1f}, 16) == std::vector<size_t>{1, 2, 0}));
+    CHECK(faceBuilderPickEntries({}, 16).empty());
+    CHECK(faceBuilderPickEntries({0.1f}, 0).empty());
+    // More photos than entries: the frontal one, then the widest yaw spread.
+    const std::vector<float> yaw = {0.02f, 0.03f, 0.04f, -0.40f, 0.38f, 0.20f, -0.21f, 0.05f};
+    const auto picked = faceBuilderPickEntries(yaw, 3);
+    CHECK((picked == std::vector<size_t>{0, 4, 3}));
+    const auto five = faceBuilderPickEntries(yaw, 5);
+    CHECK(five.size() == 5 && five[0] == 0);
+    CHECK(std::find(five.begin(), five.end(), 5) != five.end() && std::find(five.begin(), five.end(), 6) != five.end());
+    for (size_t i = 1; i < five.size(); ++i) CHECK(std::fabs(yaw[five[i - 1]]) <= std::fabs(yaw[five[i]]));
+    std::vector<float> many(40);
+    for (size_t i = 0; i < many.size(); ++i) many[i] = -0.5f + float(i) / 39.0f;
+    CHECK(faceBuilderPickEntries(many, 16).size() == 16);
+
+    // Positives: near-duplicates (cosine above 0.95) collapse to one look.
+    std::vector<FaceSwapEmbedding> looks = {unitAxis(0), unitAxis(0, 1, 0.05f), unitAxis(0, 2, 0.6f), unitAxis(0, 2, 0.62f), unitAxis(0, 3, 0.9f)};
+    const auto kept = faceBuilderPickPositives(looks, 0.95f, 64);
+    CHECK(kept.size() == 3);
+    for (size_t i = 0; i < kept.size(); ++i)
+        for (size_t j = i + 1; j < kept.size(); ++j) CHECK(faceSwapCosine(looks[kept[i]], looks[kept[j]]) <= 0.95f);
+    CHECK(faceBuilderPickPositives(looks, 0.95f, 2).size() == 2);
+    CHECK(faceBuilderPickPositives(looks, 0.95f, 0).empty());
+    CHECK(faceBuilderPickPositives({}, 0.95f, 64).empty());
+    std::vector<FaceSwapEmbedding> distinct;
+    for (size_t i = 0; i < 80; ++i) distinct.push_back(unitAxis(i));
+    CHECK(faceBuilderPickPositives(distinct, 0.95f, FaceBuilderLimits::kMaxPositives).size() == 64);
+
+    CHECK(std::string(facePhotoResultName(FacePhotoResult::TooBlurred)) == "too blurred");
+    CHECK(std::string(facePhotoResultName(FacePhotoResult::OtherPerson)) == "other person");
+
+    // The builders refuse bad names and empty input before touching the GPU.
+    FaceBuilderOptions options;
+    const auto dir = fs::temp_directory_path() / "veyra-face-builder-test";
+    auto r = buildFaceSwapFacePack({}, dir / "bad name", options);
+    CHECK(!r.ok && r.error.find("letters") != std::string::npos);
+    r = buildFaceSwapFacePack({}, dir / "face", options);
+    CHECK(!r.ok && r.error == "no photos");
+    r = buildFaceSwapTargetProfile({}, dir / "target.txt", options);
+    CHECK(!r.ok && r.error.find("letters") != std::string::npos);
+    r = buildFaceSwapTargetProfile({}, dir / "target.vprof", options);
+    CHECK(!r.ok && r.error == "no photos");
+}
+
 int main() {
+    testFaceBuilderSteps();
     testPackLoad();
     testGate();
     testNoHandoffAlone();
@@ -1132,6 +1643,11 @@ int main() {
     testLookGuard();
     testProfileFile();
     testTargetReplay();
+    testTargetLearning();
+    testLearningReplay();
+    testProfileResolution();
+    testPackV8();
+    testExistingPack();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

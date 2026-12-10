@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -354,6 +355,34 @@ bool projectInSwapperEmbedding(const std::array<float, 512>& embedding, const st
 std::filesystem::path faceSwapPackRoot() {
     if (auto env = faceSwapEnvPath(L"VEYRA_FACE_SWAP_DIR"); !env.empty()) return env;
     return runtime::userDataDirectory() / "face-swap";
+}
+
+std::filesystem::path faceSwapUserTargetFolder() { return faceSwapPackRoot() / "targets"; }
+
+std::vector<std::filesystem::path> faceSwapBuiltinTargetFolders() {
+    std::vector<std::filesystem::path> folders{exeDirectory() / "face-swap" / "targets"};
+    const auto root = runtime::applicationRoot() / "face-swap" / "targets";
+    std::error_code ec;
+    if (!std::filesystem::equivalent(folders.front(), root, ec)) folders.push_back(root);
+    return folders;
+}
+
+std::vector<std::filesystem::path> faceSwapTargetFolders() {
+    std::vector<std::filesystem::path> folders{faceSwapUserTargetFolder()};
+    for (auto& folder : faceSwapBuiltinTargetFolders()) folders.push_back(std::move(folder));
+    return folders;
+}
+
+namespace {
+std::atomic<uint64_t> gFaceSwapContentGeneration{0};
+}
+uint64_t faceSwapContentGeneration() { return gFaceSwapContentGeneration.load(std::memory_order_relaxed); }
+void faceSwapContentChanged() { gFaceSwapContentGeneration.fetch_add(1, std::memory_order_relaxed); }
+
+bool faceSwapPackNameReserved(const std::string& name) {
+    static constexpr std::string_view reserved = "targets";
+    return name.size() == reserved.size() &&
+           std::equal(name.begin(), name.end(), reserved.begin(), [](char a, char b) { return (a >= 'A' && a <= 'Z' ? char(a + 32) : a) == b; });
 }
 
 std::string faceSwapEnv(const char* name) {

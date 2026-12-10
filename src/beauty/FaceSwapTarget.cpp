@@ -23,7 +23,7 @@ bool contains(const std::vector<uint32_t>& ids, uint32_t id) {
 
 void FaceSwapTarget::setProfile(std::shared_ptr<const FaceSwapProfile> profile) {
     profile_ = std::move(profile);
-    reset();
+    resetSession();
 }
 
 void FaceSwapTarget::reset() {
@@ -33,10 +33,18 @@ void FaceSwapTarget::reset() {
     decision_ = FaceSwapTargetDecision{};
 }
 
+void FaceSwapTarget::resetSession() {
+    reset();
+    learned_.clear();
+    learnedNext_ = 0;
+    learnedTotal_ = 0;
+}
+
 FaceSwapTarget::Scores FaceSwapTarget::score(const FaceSwapEmbedding& embedding) const {
     Scores scores;
     if (!profile_) return scores;
     for (const FaceSwapEmbedding& p : profile_->positive) scores.positive = std::max(scores.positive, faceSwapCosine(embedding, p));
+    for (const FaceSwapEmbedding& p : learned_) scores.positive = std::max(scores.positive, faceSwapCosine(embedding, p));
     if (!profile_->negative.empty()) {
         scores.negative = -1.0f;
         for (const FaceSwapEmbedding& n : profile_->negative) scores.negative = std::max(scores.negative, faceSwapCosine(embedding, n));
@@ -118,6 +126,22 @@ FaceSwapVerdict FaceSwapTarget::observe(const FaceSwapObservation& o) {
     if (verdict != FaceSwapVerdict::Neutral || o.norm >= config_.minNorm) {
         track.last = o.embedding;
         track.hasLast = true;
+    }
+    // Session look learning: the locked track at full evidence, a result that
+    // counts for it yet scores only loosely against the known looks, clearly
+    // apart from the look-alikes, on a clean frontal sharp large crop.
+    const bool counts = verdict == FaceSwapVerdict::Strong || verdict == FaceSwapVerdict::Accept;
+    if (config_.learnMax > 0 && counts && o.trackId == lockedId_ && track.e >= emax && sp >= config_.learnMin && sp < config_.learnNovel &&
+        m >= config_.learnMargin && o.norm >= config_.learnNorm && o.sharpness >= config_.learnSharpness &&
+        o.eyeRatio >= config_.learnEyeRatio && o.facePx >= config_.learnFacePx) {
+        if (learned_.size() < config_.learnMax) {
+            learned_.push_back(o.embedding);
+            ++learnedTotal_;
+        } else if (config_.learnReplace) {
+            learned_[learnedNext_ % learned_.size()] = o.embedding;
+            learnedNext_ = (learnedNext_ + 1) % learned_.size();
+            ++learnedTotal_;
+        }
     }
     const bool negative = verdict == FaceSwapVerdict::Reject || verdict == FaceSwapVerdict::Break || verdict == FaceSwapVerdict::LookAlike;
     track.negatives = negative ? track.negatives + 1 : 0;
@@ -396,6 +420,64 @@ bool saveFaceSwapProfile(const std::filesystem::path& path, const FaceSwapProfil
         return false;
     }
     return true;
+}
+
+bool faceSwapTargetNameValid(const std::string& name) {
+    if (name.empty() || name.size() > 64) return false;
+    return std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+
+FaceSwapProfileChoice resolveFaceSwapProfile(const std::string& targetName, const std::vector<std::filesystem::path>& targetFolders,
+                                             const std::filesystem::path& packDirectory, const FaceSwapPack& pack) {
+    FaceSwapProfileChoice choice;
+    const auto tryFile = [&](const std::filesystem::path& file, const std::string& source) {
+        std::error_code ec;
+        if (file.empty() || !std::filesystem::is_regular_file(file, ec)) return false;
+        auto profile = std::make_shared<FaceSwapProfile>();
+        std::string error;
+        if (!loadFaceSwapProfile(file, *profile, error)) {
+            choice.warnings.push_back(source + " ignored (" + error + ")");
+            return false;
+        }
+        choice.profile = std::move(profile);
+        choice.source = source;
+        return true;
+    };
+    if (!targetName.empty()) {
+        if (!faceSwapTargetNameValid(targetName)) {
+            choice.warnings.push_back("target name '" + targetName + "' is not valid");
+        } else {
+            bool found = false;
+            for (const auto& folder : targetFolders) {
+                if (folder.empty()) continue;
+                const auto file = folder / (targetName + ".vprof");
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(file, ec)) continue;
+                found = true;
+                if (tryFile(file, "target '" + targetName + "'")) return choice;
+            }
+            if (!found) choice.warnings.push_back("target '" + targetName + "' not found");
+        }
+    }
+    if (!packDirectory.empty() && tryFile(packDirectory / "target.vprof", "pack target.vprof")) {
+        choice.fromPack = true;
+        return choice;
+    }
+    if (pack.hasEmbeddings()) {
+        auto profile = std::make_shared<FaceSwapProfile>();
+        for (const auto& entry : pack.entries)
+            if (entry.hasEmbedding) profile->positive.push_back(entry.embedding);
+        if (!profile->positive.empty()) {
+            choice.profile = std::move(profile);
+            choice.source = "pack embeddings";
+            choice.fromPack = true;
+            return choice;
+        }
+    }
+    choice.source = "no target";
+    return choice;
 }
 
 } // namespace veyra::beauty

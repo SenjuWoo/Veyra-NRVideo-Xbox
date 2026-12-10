@@ -340,6 +340,8 @@ def main():
     copy(args.build / 'virtualcam/veyra-camera-setup.exe', 'virtualcam/veyra-camera-setup.exe')
     for f in sorted((args.build / 'shaders').rglob('*.dxil')):
         copy(f, 'shaders/' + f.relative_to(args.build / 'shaders').as_posix())
+    # The built-in face-swap target profile (who the targeted swap replaces by default).
+    copy(ROOT / 'assets/face-swap/targets/lucia.vprof', 'face-swap/targets/lucia.vprof')
     # --no-system-d3d-compiler (issue #436, 2.2.3 plan G4): windeployqt otherwise ships an
     # old d3dcompiler_47.dll (6.3.9600) next to the program. It loads before the system
     # copy (10.0.x) and fails AMD NR's cs_5_1 shaders on the first frame (X3506) and AMF's

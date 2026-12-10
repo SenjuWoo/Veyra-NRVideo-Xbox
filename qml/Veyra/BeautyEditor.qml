@@ -240,12 +240,22 @@ ColumnLayout {
         }
         VRow {
             label: qsTr("换脸资源包")
-            hint: qsTr("放在应用数据目录 face-swap 文件夹下的资源包（用 scripts/face-swap/enroll.py 生成）")
+            hint: qsTr("应用数据目录 face-swap 文件夹下的资源包，可用下方的照片生成")
             VSelect {
                 objectName: editor.namePrefix + "-swapPack"
                 options: (veyra.faceSwapPacks ?? [])
                 value: (editor.detection.swapPack && editor.detection.swapPack.length > 0) ? editor.detection.swapPack : qsTr("无")
                 onPicked: id => veyra.setFaceSwapPack(id)
+            }
+        }
+        VRow {
+            label: qsTr("目标脸资料")
+            hint: qsTr("要替换的人：内置资料或用目标脸图片生成的资料")
+            VSelect {
+                objectName: editor.namePrefix + "-swapTarget"
+                options: (veyra.faceSwapTargets ?? [])
+                value: (editor.detection.swapTarget && editor.detection.swapTarget.length > 0) ? editor.detection.swapTarget : qsTr("无")
+                onPicked: id => veyra.setFaceSwapTarget(id)
             }
         }
         VRow {
@@ -298,15 +308,29 @@ ColumnLayout {
             VButton {
                 objectName: editor.namePrefix + "-swapEnroll"
                 text: qsTr("生成资源包")
-                property bool ready: (veyra.faceSwapTargetDir ?? "").length > 0 && (veyra.faceSwapSourceDir ?? "").length > 0
+                property bool ready: (veyra.faceSwapSourceDir ?? "").length > 0 && !(veyra.faceSwapBuilding ?? false)
                 enabled: ready
-                onClicked: if (ready) veyra.enrollFaceSwapPack(veyra.faceSwapTargetDir, veyra.faceSwapSourceDir, swapPackNameField.text)
+                onClicked: if (ready) veyra.buildFaceSwapFace(veyra.faceSwapSourceDir, swapPackNameField.text)
+            }
+            VButton {
+                objectName: editor.namePrefix + "-swapBuildTarget"
+                text: qsTr("生成目标脸资料")
+                ghost: true
+                property bool ready: (veyra.faceSwapTargetDir ?? "").length > 0 && !(veyra.faceSwapBuilding ?? false)
+                enabled: ready
+                onClicked: if (ready) veyra.buildFaceSwapTarget(veyra.faceSwapTargetDir, swapPackNameField.text)
             }
         }
         Text {
             visible: (veyra.faceSwapEnrollStatus ?? "").length > 0
             Layout.fillWidth: true
             text: veyra.faceSwapEnrollStatus ?? ""
+            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
+        }
+        Text {
+            visible: (veyra.faceSwapBuildResults ?? []).length > 0
+            Layout.fillWidth: true
+            text: (veyra.faceSwapBuildResults ?? []).map(r => r.name + " · " + r.label).join("\n")
             color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
         }
         VRow {

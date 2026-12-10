@@ -6,17 +6,12 @@
 
 namespace veyra::beauty {
 
-// The recognition model files the swap gate embeds faces with (InsightFace
-// buffalo_l ArcFace, 512-d: w600k_r50 preferred, w600k_mbf also accepted).
-// Optional and never part of the source tree: searched in runtime/models,
-// runtime_local/models and models/ next to the executable, like the YuNet
-// detector model. Empty when absent.
-std::filesystem::path locateFaceSwapModel();
-
 // Identity scorer over the shipped onnxruntime.dll (runtime/vfg-dml, the same
 // copy RIFE and AMD VFG load). Loaded dynamically: no link dependency, and a
 // build without the staged ORT headers compiles the scorer out (ready()
-// stays false and the gate falls back to its largest-face mode).
+// stays false and the legacy gate has no identity: it never locks). The
+// recognition model (InsightFace buffalo_l ArcFace, 512-d) comes from the one
+// locator, findFaceRecognitionModel() (FaceSwapModels.h).
 class FaceSwapScorer {
 public:
     FaceSwapScorer() = default;

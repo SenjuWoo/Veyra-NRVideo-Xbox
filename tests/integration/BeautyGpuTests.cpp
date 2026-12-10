@@ -24,11 +24,15 @@
 //   timing-*          GPU milliseconds of the node and of the shared detection
 //   swap-footage      opt-in harness: a real clip (VEYRA_FOOTAGE_CLIP) through the swap,
 //                     one JSON line per frame of what the pipeline decided (see swapFootageCase)
+//   face-builder      the native face builder on private photos (see faceBuilderCase)
 // VEYRA_BEAUTY_GPU_DEBUG=1 enables the D3D12 debug layer and fails on its errors.
 #include "veyra/pipeline/EnhanceGraph.h"
 #include "veyra/beauty/OrtRuntime.h"
+#include "veyra/beauty/FaceBuilder.h"
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapModels.h"
+#include "veyra/beauty/FaceSwapPack.h"
+#include "veyra/beauty/FaceSwapTarget.h"
 #include "veyra/engine/GraphDescription.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/gfx/CommandSlotRing.h"
@@ -1027,11 +1031,17 @@ fs::path swapTestDir() {
     const char* d = std::getenv("VEYRA_SWAP_TEST_DIR");
     return d && *d ? fs::path(d) : fs::path();
 }
+// The pack the swap cases select: lucia-default, or VEYRA_TEST_SWAP_PACK (a
+// pack under VEYRA_FACE_SWAP_DIR, e.g. one the face builder made).
+std::string swapTestPack() {
+    const char* v = std::getenv("VEYRA_TEST_SWAP_PACK");
+    return v && *v ? std::string(v) : std::string("lucia-default");
+}
 // Looks the gate learned in an earlier case (or run) must not decide this one.
 void forgetLearnedLooks() {
     const char* dir = std::getenv("VEYRA_FACE_SWAP_DIR");
     std::error_code ec;
-    if (dir && *dir) fs::remove(fs::path(dir) / "lucia-default" / "learned-looks.bin", ec);
+    if (dir && *dir) fs::remove(fs::path(dir) / swapTestPack() / "learned-looks.bin", ec);
 }
 bool swapInputs(const char* name) {
     if (!swapTestDir().empty() && fs::is_directory(swapTestDir() / "lucia")) {
@@ -1074,13 +1084,19 @@ BeautySettings swapNodeSettings(bool on) {
     node.swap = on;
     node.swapStrength = 1.0f;
     node.swapMatch = 0.30f;
+    // With a pack that carries its own target data the target's strictness is
+    // swapMatch - the pack's default match: 0.30 on the test pack (default
+    // 0.2325) is +0.0675. With a selected target profile the slider does not act.
+    if (const char* v = std::getenv("VEYRA_TEST_SWAP_MATCH"); v && *v) node.swapMatch = float(std::atof(v));
     if (const char* v = std::getenv("VEYRA_TEST_SWAP_POSE")) node.swapMaxPose = float(std::atof(v));
     if (const char* v = std::getenv("VEYRA_TEST_SWAP_SHAPE")) node.swapShape = float(std::atof(v));
     return node;
 }
 engine::EnhancementSettings swapSettingsFor(bool on) {
     auto s = withBeauty(swapNodeSettings(on));
-    s.beautyDetection.setSwapPackName("lucia-default");
+    s.beautyDetection.setSwapPackName(swapTestPack());
+    // The target profile: the built-in "lucia" unless VEYRA_TEST_SWAP_TARGET names another.
+    if (const char* v = std::getenv("VEYRA_TEST_SWAP_TARGET")) s.beautyDetection.setSwapTargetName(v);
     if (const char* v = std::getenv("VEYRA_TEST_STABILITY")) s.beautyDetection.stability = float(std::atof(v));
     return s;
 }
@@ -2180,6 +2196,9 @@ void recognizerBatchBench(Gpu& gpu) {
                 cpuMs.push_back(wall);
             }
         }
+        // A refused run leaves the first timestamp list in flight: let the
+        // queue finish before anything it uses is released.
+        if (!made) waitQueue();
         const auto median = [](std::vector<double> x) { if (x.empty()) return -1.0; std::sort(x.begin(), x.end()); return x[x.size() / 2]; };
         const double g = median(gpuMs), c = median(cpuMs);
         std::printf("METRIC case=swap-bench recognizer pinned=%s rows=%u gpuMs=%.3f cpuMs=%.3f runs=%zu%s%s\n",
@@ -2567,6 +2586,277 @@ int swapFootageCase() {
     return finish(*gpu, "swap-footage");
 }
 
+// ---- Native face builder -------------------------------------------------------
+// The in-process builder (FaceBuilder.h) on the private test pictures:
+//   donor/single/  one photo of the replacement face: the pack built from it
+//                  must carry the same identity as the enroll.py test pack
+//                  (face-swap/lucia-default, cosine >= 0.98)
+//   donor/set/     more photos of that face (plus a picture of someone else,
+//                  a blurred copy, a tiny copy and a blank picture: each must
+//                  get its own result)
+//   looks/         target stills: a target profile, each positive reported
+//                  against the nearest positive of bench/profile.vprof
+// Output stays in the case's output folder (VEYRA_FACE_BUILDER_OUT overrides).
+beauty::FaceBuilderPhoto builderPhoto(const sink::RgbaImage& image, const std::string& name) {
+    beauty::FaceBuilderPhoto p;
+    p.name = name;
+    if (image.pixels.size() == size_t(image.width) * image.height * 4) { p.width = image.width; p.height = image.height; p.rgba = image.pixels; }
+    return p;
+}
+std::vector<std::pair<fs::path, beauty::FaceBuilderPhoto>> builderPhotos(const fs::path& dir) {
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file()) files.push_back(it->path());
+    std::sort(files.begin(), files.end());
+    std::vector<std::pair<fs::path, beauty::FaceBuilderPhoto>> out;
+    for (const auto& f : files) {
+        sink::RgbaImage image;
+        sink::loadImage(f.wstring(), image);
+        out.emplace_back(f, builderPhoto(image, f.filename().string()));
+    }
+    return out;
+}
+// Three box passes of radius r: close to a Gaussian of sigma ~ r.
+sink::RgbaImage boxBlurred(sink::RgbaImage image, int r) {
+    std::vector<uint8_t> tmp(image.pixels.size());
+    const int w = int(image.width), h = int(image.height);
+    for (int pass = 0; pass < 6; ++pass) {
+        const bool horizontal = pass % 2 == 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    int sum = 0;
+                    for (int k = -r; k <= r; ++k) {
+                        const int xx = horizontal ? std::clamp(x + k, 0, w - 1) : x, yy = horizontal ? y : std::clamp(y + k, 0, h - 1);
+                        sum += image.pixels[(size_t(yy) * w + xx) * 4 + c];
+                    }
+                    tmp[(size_t(y) * w + x) * 4 + c] = uint8_t(sum / (2 * r + 1));
+                }
+        for (size_t i = 0; i < tmp.size(); i += 4) { tmp[i + 3] = 255; }
+        std::swap(image.pixels, tmp);
+    }
+    return image;
+}
+void printBuild(const char* what, const beauty::FaceBuildResult& r) {
+    for (const auto& p : r.photos)
+        std::printf("METRIC case=face-builder build=%s photo=%s result=\"%s\" facePx=%.0f sharpness=%.3f eyeRatio=%.3f yaw=%+.3f pitch=%+.3f norm=%.2f cluster=%.3f mesh=%d stored=%d\n",
+                    what, p.name.c_str(), beauty::facePhotoResultName(p.result), p.facePx, p.sharpness, p.eyeRatio, p.yaw, p.pitch, p.norm,
+                    p.clusterCosine, p.mesh ? 1 : 0, p.stored ? 1 : 0);
+    std::printf("METRIC case=face-builder build=%s ok=%d accepted=%zu stored=%zu error=\"%s\"\n", what, r.ok ? 1 : 0, r.accepted, r.stored, r.error.c_str());
+}
+const beauty::FacePhotoReport* reportFor(const beauty::FaceBuildResult& r, const std::string& name) {
+    for (const auto& p : r.photos)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+
+int faceBuilderCase() {
+    const fs::path root = swapTestDir();
+    if (root.empty() || !fs::is_directory(root / "donor")) {
+        std::printf("SKIP face-builder: VEYRA_SWAP_TEST_DIR (donor/, looks/, face-swap/, bench/) not set\n");
+        return 0;
+    }
+    auto gpu = std::make_unique<Gpu>();
+    // The builder records on its own queue of the harness device, so the
+    // debug layer (VEYRA_BEAUTY_GPU_DEBUG) sees its work too.
+    if (!gpu->start(engine::EnhancementSettings{}, 64, 64, false)) { check(false, "face-builder: device"); return finish(*gpu, "face-builder"); }
+    const fs::path out = wideEnv(L"VEYRA_FACE_BUILDER_OUT").empty() ? gOut / "face-builder" : fs::path(wideEnv(L"VEYRA_FACE_BUILDER_OUT"));
+    std::error_code ec;
+    fs::create_directories(out, ec);
+    beauty::FaceBuilderOptions options;
+    options.device = gpu->ctx.device();
+    options.replace = true;
+    size_t progressCalls = 0;
+    options.progress = [&](size_t, size_t, const beauty::FacePhotoReport&) { ++progressCalls; };
+
+    // 1. One photo: the identity of the enroll.py pack. That photo's face box
+    // is about 92 x 118 px, just over the face-size check.
+    const auto single = builderPhotos(root / "donor" / "single");
+    check(single.size() == 1 && !single[0].second.rgba.empty(), "face-builder: one donor photo");
+    std::vector<beauty::FaceBuilderPhoto> photos;
+    for (const auto& [path, photo] : single) photos.push_back(photo);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto one = beauty::buildFaceSwapFacePack(photos, out / "single" / "lucia-default", options);
+    const double oneMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    printBuild("single", one);
+    std::printf("METRIC case=face-builder build=single ms=%.0f progressCalls=%zu\n", oneMs, progressCalls);
+    check(one.ok && one.stored >= 1, "face-builder: single-photo pack built");
+    check(progressCalls == photos.size(), "face-builder: progress after every photo");
+    beauty::FaceSwapPack native, enrolled;
+    std::string error;
+    const bool nativeLoads = beauty::loadFaceSwapPack(out / "single" / "lucia-default", native, error);
+    check(nativeLoads, "face-builder: the built pack loads (" + error + ")");
+    if (nativeLoads) {
+        size_t withMesh = 0;
+        for (const auto& e : native.entries) withMesh += e.points.size() == 468;
+        std::string magic;
+        unsigned version = 0;
+        std::ifstream manifest(out / "single" / "lucia-default" / "pack.txt");
+        manifest >> magic >> version;
+        std::printf("METRIC case=face-builder pack=single version=%u entries=%zu meshEntries=%zu model=\"%s\" defaultMatch=%.4f\n", version,
+                    native.entries.size(), withMesh, native.model.c_str(), native.defaultMatch);
+        check(version == 8 && !native.entries.empty() && native.entries[0].hasSourceFfhq && native.entries[0].hasSourceEmbedding &&
+              native.entries[0].targetRgba.empty() && !native.entries[0].hasEmbedding,
+              "face-builder: v8 entries (source crop, FFHQ crop, source embedding, no target data)");
+    }
+    const bool enrolledLoads = beauty::loadFaceSwapPack(root / "face-swap" / "lucia-default", enrolled, error);
+    check(enrolledLoads && !enrolled.entries.empty() && enrolled.entries[0].hasSourceEmbedding, "face-builder: enroll.py pack loads");
+    if (one.ok && enrolledLoads && !enrolled.entries.empty()) {
+        const float cosine = beauty::faceSwapCosine(one.identity, enrolled.entries[0].sourceEmbedding);
+        std::printf("METRIC case=face-builder sourceEmbeddingCosine=%.6f (native vs enroll.py)\n", cosine);
+        check(cosine >= 0.98f, std::format("face-builder: source embedding matches enroll.py (cosine {:.4f} >= 0.98)", cosine));
+        if (nativeLoads && !native.entries.empty() && native.entries[0].hasLandmarks && enrolled.entries[0].hasLandmarks) {
+            float worst = 0.0f;
+            for (size_t k = 0; k < 10; ++k) worst = std::max(worst, std::fabs(native.entries[0].sourceLandmarks[k] - enrolled.entries[0].sourceLandmarks[k]));
+            std::printf("METRIC case=face-builder landmarkUvMaxDiff=%.6f (native vs enroll.py, first entry)\n", worst);
+        }
+        // The FFHQ crop has no colour match in either tool: compare it directly.
+        if (nativeLoads && !native.entries.empty() && native.entries[0].sourceFfhqRgba.size() == enrolled.entries[0].sourceFfhqRgba.size()) {
+            const auto& a = native.entries[0].sourceFfhqRgba;
+            const auto& b = enrolled.entries[0].sourceFfhqRgba;
+            double sum = 0.0;
+            int worst = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (i % 4 == 3) continue;
+                const int d = std::abs(int(a[i]) - int(b[i]));
+                sum += d;
+                worst = std::max(worst, d);
+            }
+            std::printf("METRIC case=face-builder ffhqCropMeanAbs=%.3f ffhqCropMax=%d (8-bit, native vs enroll.py)\n", sum / double(a.size() / 4 * 3), worst);
+        }
+    }
+    // An existing pack is kept unless replacing is asked for.
+    options.replace = false;
+    const auto again = beauty::buildFaceSwapFacePack(photos, out / "single" / "lucia-default", options);
+    check(!again.ok && again.error.find("already exists") != std::string::npos && fs::exists(out / "single" / "lucia-default" / "pack.txt"),
+          "face-builder: an existing pack stays without replace");
+    options.replace = true;
+    // Cancelled before the first photo: nothing written.
+    std::atomic<bool> cancel{true};
+    options.cancel = &cancel;
+    const auto cancelled = beauty::buildFaceSwapFacePack(photos, out / "cancelled" / "face", options);
+    check(cancelled.cancelled && !cancelled.ok && !fs::exists(out / "cancelled" / "face"), "face-builder: cancel stops the build");
+    options.cancel = nullptr;
+    // The targets folder is never a face, and only a face folder is replaced
+    // (replace is on): both stay as they were.
+    {
+        fs::create_directories(out / "guard" / "targets", ec);
+        fs::create_directories(out / "guard" / "notes", ec);
+        { std::ofstream(out / "guard" / "targets" / "kept.vprof") << "x"; std::ofstream(out / "guard" / "notes" / "kept.txt") << "x"; }
+        const auto reserved = beauty::buildFaceSwapFacePack(photos, out / "guard" / "targets", options);
+        const auto mixedCase = beauty::buildFaceSwapFacePack(photos, out / "guard" / "Targets", options);
+        const auto notFace = beauty::buildFaceSwapFacePack(photos, out / "guard" / "notes", options);
+        check(!reserved.ok && !mixedCase.ok && fs::exists(out / "guard" / "targets" / "kept.vprof"), "face-builder: the name 'targets' is refused, its folder stays");
+        check(!notFace.ok && fs::exists(out / "guard" / "notes" / "kept.txt"), "face-builder: a folder that is not a face is not replaced");
+    }
+    // A photo handed over as a loader is decoded when its turn comes and gives
+    // the same face; the write count moves with every face written.
+    {
+        std::vector<beauty::FaceBuilderPhoto> lazy;
+        size_t loads = 0;
+        for (const auto& p : photos) {
+            beauty::FaceBuilderPhoto l;
+            l.name = p.name;
+            l.load = [&loads, &p](beauty::FaceBuilderPhoto& o) { ++loads; o.width = p.width; o.height = p.height; o.rgba = p.rgba; };
+            lazy.push_back(std::move(l));
+        }
+        const uint64_t before = beauty::faceSwapContentGeneration();
+        const auto viaLoader = beauty::buildFaceSwapFacePack(lazy, out / "lazy" / "face", options);
+        check(viaLoader.ok && loads == photos.size() && one.ok && beauty::faceSwapCosine(viaLoader.identity, one.identity) > 0.9999f,
+              "face-builder: a photo given as a loader builds the same face");
+        check(beauty::faceSwapContentGeneration() == before + 1, "face-builder: a written face moves the content generation");
+    }
+
+    // 2. The set: every donor photo, someone else, and photos that must be refused.
+    photos.clear();
+    std::vector<std::string> donorNames;
+    for (const auto& [path, photo] : builderPhotos(root / "donor" / "set")) {
+        auto p = photo;
+        p.name = "set-" + p.name;
+        donorNames.push_back(p.name);
+        photos.push_back(std::move(p));
+    }
+    for (const auto& [path, photo] : single) { auto p = photo; p.name = "single-" + p.name; donorNames.push_back(p.name); photos.push_back(std::move(p)); }
+    // The blurred and the tiny copy come from the donor photo with the largest
+    // face (009, about 282 px wide), so only the blur / the size can refuse them.
+    sink::RgbaImage largest;
+    sink::loadImage((root / "donor" / "set" / "009.jpg").wstring(), largest);
+    const bool haveLargest = largest.width > 0;
+    if (haveLargest) {
+        photos.push_back(builderPhoto(boxBlurred(largest, std::max(2, int(std::max(largest.width, largest.height) / 120))), "blurred"));
+        photos.push_back(builderPhoto(resized(largest, std::max(32u, largest.width / 8), std::max(32u, largest.height / 8)), "tiny"));
+    }
+    sink::RgbaImage blank;
+    blank.width = 640; blank.height = 480; blank.pixels.assign(size_t(640) * 480 * 4, 128);
+    photos.push_back(builderPhoto(blank, "blank"));
+    sink::RgbaImage other;
+    sink::loadImage((root / "lucia" / "images.jpg").wstring(), other);
+    photos.push_back(builderPhoto(other, "other-person"));
+    beauty::FaceBuilderPhoto broken;
+    broken.name = "broken";
+    broken.width = 10; broken.height = 10;
+    photos.push_back(broken);
+    const auto set = beauty::buildFaceSwapFacePack(photos, out / "set" / "lucia-default", options);
+    printBuild("set", set);
+    check(set.ok && set.photos.size() == photos.size(), "face-builder: set pack built, a result for every photo");
+    size_t donorsAccepted = 0;
+    for (const auto& name : donorNames)
+        if (const auto* r = reportFor(set, name); r && r->result == beauty::FacePhotoResult::Accepted) ++donorsAccepted;
+    std::printf("METRIC case=face-builder build=set donorAccepted=%zu/%zu\n", donorsAccepted, donorNames.size());
+    check(donorsAccepted >= 1, "face-builder: donor photos accepted");
+    // The single photo is also in the set: the same picture twice is one entry.
+    if (!single.empty() && set.ok) {
+        const auto* a = reportFor(set, "set-" + single[0].second.name);
+        const auto* b = reportFor(set, "single-" + single[0].second.name);
+        check(a && b && a->result == beauty::FacePhotoResult::Accepted && b->result == beauty::FacePhotoResult::Accepted && a->stored != b->stored,
+              "face-builder: the same picture given twice is stored once");
+    }
+    const auto resultIs = [&](const std::string& name, beauty::FacePhotoResult want) {
+        const auto* r = reportFor(set, name);
+        check(r && r->result == want, std::format("face-builder: {} -> {} (got {})", name, beauty::facePhotoResultName(want),
+                                                  r ? beauty::facePhotoResultName(r->result) : "missing"));
+    };
+    if (haveLargest) { resultIs("blurred", beauty::FacePhotoResult::TooBlurred); resultIs("tiny", beauty::FacePhotoResult::FaceTooSmall); }
+    if (!single.empty()) resultIs("single-" + single[0].second.name, beauty::FacePhotoResult::Accepted);
+    resultIs("blank", beauty::FacePhotoResult::NoFace);
+    resultIs("broken", beauty::FacePhotoResult::Unreadable);
+    if (other.width) resultIs("other-person", beauty::FacePhotoResult::OtherPerson);
+    if (set.ok && one.ok)
+        std::printf("METRIC case=face-builder setVsSingleIdentityCosine=%.4f\n", beauty::faceSwapCosine(set.identity, one.identity));
+
+    // 3. Target profile from the looks stills.
+    photos.clear();
+    for (const auto& [path, photo] : builderPhotos(root / "looks")) photos.push_back(photo);
+    check(!photos.empty(), "face-builder: target stills (looks/)");
+    const fs::path profilePath = out / "targets" / "looks.vprof";
+    const auto target = beauty::buildFaceSwapTargetProfile(photos, profilePath, options);
+    printBuild("target", target);
+    check(target.ok && target.stored >= 1, "face-builder: target profile built");
+    beauty::FaceSwapProfile built, bench;
+    const bool builtLoads = beauty::loadFaceSwapProfile(profilePath, built, error);
+    const bool benchLoads = beauty::loadFaceSwapProfile(root / "bench" / "profile.vprof", bench, error);
+    check(builtLoads && built.negative.empty() && built.positive.size() == target.stored && built.positive.size() <= 64, "face-builder: profile loads (positives only)");
+    check(benchLoads, "face-builder: bench profile loads");
+    if (builtLoads && benchLoads) {
+        const beauty::FaceSwapProfile defaults;
+        check(built.strong == defaults.strong && built.accept == defaults.accept && built.reject == defaults.reject, "face-builder: default thresholds");
+        float lowest = 2.0f;
+        for (const auto& p : target.photos) {
+            if (!(p.norm > 0.0f)) continue;
+            float bestPos = -2.0f, bestNeg = -2.0f;
+            for (const auto& b : bench.positive) bestPos = std::max(bestPos, beauty::faceSwapCosine(p.embedding, b));
+            for (const auto& b : bench.negative) bestNeg = std::max(bestNeg, beauty::faceSwapCosine(p.embedding, b));
+            if (p.stored) lowest = std::min(lowest, bestPos);
+            // Refused stills too: how good their embedding would have been.
+            std::printf("METRIC case=face-builder %s=%s result=\"%s\" nearestBenchPositive=%.4f nearestBenchNegative=%.4f\n", p.stored ? "positive" : "refused",
+                        p.name.c_str(), beauty::facePhotoResultName(p.result), bestPos, bestNeg);
+        }
+        std::printf("METRIC case=face-builder positives=%zu lowestNearestBenchPositive=%.4f\n", built.positive.size(), lowest);
+    }
+    return finish(*gpu, "face-builder");
+}
+
 struct Case { std::string name; std::function<int()> run; };
 std::vector<Case> cases() {
     std::vector<Case> c;
@@ -2597,6 +2887,7 @@ std::vector<Case> cases() {
     c.push_back({"swap-ab", [] { return swapAbCase(); }});
     c.push_back({"swap-ghost", [] { return swapGhostCase(); }});
     c.push_back({"swap-footage", [] { return swapFootageCase(); }});
+    c.push_back({"face-builder", [] { return faceBuilderCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});
