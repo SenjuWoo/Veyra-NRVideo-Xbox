@@ -11,6 +11,19 @@ struct BeautyFace {
 };
 static const uint kBeautyMaxFaces = 8u;
 
+// The detector's own five points per track slot (FaceTracker::keypoints(), written by
+// BeautyTrack.hlsl): entry i belongs to Faces[1 + i] and is reordered with it. They are
+// the raw points of the detection that last updated the track, never smoothed: the
+// recognizer's crop must be aligned on what the detector saw in that very frame.
+// YuNet order (image-left eye, image-right eye, nose, image-left / image-right mouth
+// corner), source fractions.
+struct BeautyKeypoints {
+    float4 p01;     // point 0 x, y, point 1 x, y
+    float4 p23;     // point 2 x, y, point 3 x, y
+    float4 p4;      // point 4 x, y, ms since that detection (0: this frame's), its raw score
+    float4 box;     // that detection's box width, height (fractions), 0, 0
+};
+
 // Face outlines from the face mesh (FaceMeshGpu, BeautyMeshDecode.hlsl): one block of
 // kShapeEntries float2 per face slot, in source-frame fractions, read by the node passes.
 //   0: (1 when the face has a usable mesh, the mesh's face score); 2-3: contour box

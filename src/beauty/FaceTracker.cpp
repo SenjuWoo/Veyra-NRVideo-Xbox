@@ -12,7 +12,7 @@ namespace veyra::beauty {
 namespace {
 constexpr const wchar_t* kModelNames[] = {L"face_detection_yunet_2023mar.onnx", L"face_detection_yunet_2026may.onnx"};
 constexpr UINT kTrackConstants = 16;
-constexpr UINT kDescriptorsPerSlot = 3;     // t0 (unused), u0 faces, u1 candidates
+constexpr UINT kDescriptorsPerSlot = 4;     // t0 (unused), u0 faces, u1 candidates, u2 keypoints
 constexpr UINT64 kFaceBytes = 64;
 
 pipeline::ComPtr<ID3D12Resource> makeBuffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags,
@@ -56,14 +56,16 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
     if (!detector_.initialize(device, model, config, error)) { shutdown(); return false; }
     std::vector<uint8_t> cs;
     if (!pipeline::loadShaderBytes("BeautyTrack.dxil", cs) ||
-        !track_.create(device, cs, ringSlots * kDescriptorsPerSlot, 1, 2, kTrackConstants)) {
+        !track_.create(device, cs, ringSlots * kDescriptorsPerSlot, 1, 3, kTrackConstants)) {
         error = "face tracking pass creation failed"; shutdown(); return false;
     }
     faces_ = makeBuffer(device, kFaceEntries * kFaceBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COMMON);
+    keypoints_ = makeBuffer(device, UINT64(kFaceEntries - 1) * kKeypointBytes, D3D12_HEAP_TYPE_DEFAULT,
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     shapes_ = makeBuffer(device, FaceMeshGpu::kShapeBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_COMMON);
-    if (!faces_ || !shapes_) { error = "face buffer allocation failed"; shutdown(); return false; }
+    if (!faces_ || !keypoints_ || !shapes_) { error = "face buffer allocation failed"; shutdown(); return false; }
     D3D12_DESCRIPTOR_HEAP_DESC sd{};
     sd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; sd.NumDescriptors = 1; sd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     if (FAILED(device->CreateDescriptorHeap(&sd, IID_PPV_ARGS(&staging_)))) { error = "face tracker descriptor heap failed"; shutdown(); return false; }
@@ -91,6 +93,12 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
         raw.Buffer.NumElements = UINT(detector_.candidateBufferBytes() / 4);
         raw.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         device->CreateUnorderedAccessView(detector_.candidateBuffer(s), nullptr, &raw, at(s * kDescriptorsPerSlot + 2));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC points{};
+        points.Format = DXGI_FORMAT_UNKNOWN;
+        points.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        points.Buffer.NumElements = kFaceEntries - 1;
+        points.Buffer.StructureByteStride = kKeypointBytes;
+        device->CreateUnorderedAccessView(keypoints_.Get(), nullptr, &points, at(s * kDescriptorsPerSlot + 3));
         readbacks_.push_back(makeBuffer(device, kFaceEntries * kFaceBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
         if (!readbacks_.back()) { error = "face status readback allocation failed"; shutdown(); return false; }
         shapeReadbacks_.push_back(makeBuffer(device, FaceMeshGpu::kShapeBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST));
@@ -101,6 +109,9 @@ bool FaceTracker::initialize(ID3D12Device* device, const std::filesystem::path& 
     pending_.assign(ringSlots, false);
     shapePending_.assign(ringSlots, false);
     lmPending_.assign(ringSlots, false);
+    slotSeq_.assign(ringSlots, 0);
+    slotEpoch_.assign(ringSlots, 0);
+    slotFence_.assign(ringSlots, 0);
     slots_ = ringSlots;
     ready_ = true;
     // The face mesh is optional: without it every face keeps the oval from its box.
@@ -124,13 +135,20 @@ void FaceTracker::shutdown()
     track_ = {};
     staging_.Reset();
     faces_.Reset();
+    keypoints_.Reset();
     readbacks_.clear();
     shapeReadbacks_.clear();
     lmReadbacks_.clear();
     pending_.clear();
     shapePending_.clear();
     lmPending_.clear();
+    slotSeq_.clear();
+    slotEpoch_.clear();
+    slotFence_.clear();
+    recordSeq_ = epoch_ = snapSeq_ = snapEpoch_ = 0;
+    polled_ = false;
     tracks_.clear();
+    stateTracks_.clear();
     shapesSnapshot_.clear();
     landmarksSnapshot_.clear();
     swapReadback_ = false;
@@ -161,7 +179,11 @@ bool FaceTracker::record(ID3D12GraphicsCommandList* list, pipeline::StateTracker
     // Every new frame is detected (about 0.3 ms at the balanced size on an RTX 5070):
     // the faces are this frame's, so the region never trails the picture.
     const bool detect = !sameFrame;
-    const double scale = double(detection_.inputLongSide()) / double(std::max(f.width, f.height));
+    // The swap's recognizer crops are aligned on the detector's five points: at
+    // 640 px they are as good as a much heavier detector's, at 512 or 320 too
+    // coarse for small faces. Without a swap the quality setting decides.
+    const uint32_t longSide = f.swapDetail ? 640u : detection_.inputLongSide();
+    const double scale = double(longSide) / double(std::max(f.width, f.height));
     const uint32_t width = std::clamp(uint32_t(std::lround(f.width * scale)), 32u, 640u);
     const uint32_t height = std::clamp(uint32_t(std::lround(f.height * scale)), 32u, 640u);
     if (detect) {
@@ -190,14 +212,22 @@ bool FaceTracker::record(ID3D12GraphicsCommandList* list, pipeline::StateTracker
     c[13] = bitsOf(80.0f);      // a new face fades in over this long
     c[14] = bitsOf(threshold_);
     tracker.transition(list, faces_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker.transition(list, keypoints_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     const auto gpu = [&](UINT index) { return track_.heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(index) * track_.increment; };
     track_.bind(list, reinterpret_cast<const float*>(c), gpu(f.slot * kDescriptorsPerSlot), gpu(f.slot * kDescriptorsPerSlot + 1));
     list->Dispatch(1, 1, 1);
     tracker.uavBarrier(list, faces_.Get());
+    tracker.uavBarrier(list, keypoints_.Get());
+    tracker.transition(list, keypoints_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     tracker.transition(list, faces_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyBufferRegion(readbacks_[f.slot].Get(), 0, faces_.Get(), 0, swapReadback_ ? kFaceEntries * kFaceBytes : kFaceBytes);
     tracker.transition(list, faces_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     pending_[f.slot] = true;
+    // Which frame this slot's status belongs to; the fence value follows when the list is submitted.
+    if (f.reset) ++epoch_;
+    slotSeq_[f.slot] = ++recordSeq_;
+    slotEpoch_[f.slot] = epoch_;
+    slotFence_[f.slot] = 0;
     // The outlines of this frame's tracks, smoothed like the tracks themselves. While the
     // status of the last frames reports no face, the mesh's ~45 dispatches would find
     // only empty slots: its outlines are cleared once instead, and a face that appears
@@ -245,7 +275,43 @@ bool FaceTracker::record(ID3D12GraphicsCommandList* list, pipeline::StateTracker
 void FaceTracker::collect(uint32_t slot)
 {
     if (!ready_ || slot >= slots_) return;
+    if (polled_ && pending_[slot] && slotSeq_[slot] < snapSeq_) {
+        // collectCompleted() already delivered a newer frame: never step back.
+        pending_[slot] = shapePending_[slot] = lmPending_[slot] = false;
+        return;
+    }
+    read(slot);
+}
+
+void FaceTracker::submitted(uint32_t slot, uint64_t fenceValue)
+{
+    if (!ready_ || slot >= slots_ || !pending_[slot] || slotFence_[slot] != 0) return;
+    slotFence_[slot] = fenceValue;
+}
+
+bool FaceTracker::collectCompleted(ID3D12Fence* fence)
+{
+    if (!ready_ || !fence) return false;
+    const uint64_t completed = fence->GetCompletedValue();
+    int newest = -1;
+    for (uint32_t s = 0; s < slots_; ++s)
+        if (pending_[s] && slotFence_[s] != 0 && slotFence_[s] <= completed && (newest < 0 || slotSeq_[s] > slotSeq_[uint32_t(newest)]))
+            newest = int(s);
+    if (newest < 0) return false;
+    polled_ = true;
+    const uint64_t seq = slotSeq_[uint32_t(newest)];
+    read(uint32_t(newest));
+    // Older statuses would only move the snapshot back in time.
+    for (uint32_t s = 0; s < slots_; ++s)
+        if (pending_[s] && slotSeq_[s] < seq) pending_[s] = shapePending_[s] = lmPending_[s] = false;
+    return true;
+}
+
+void FaceTracker::read(uint32_t slot)
+{
     if (pending_[slot]) {
+        snapSeq_ = slotSeq_[slot];
+        snapEpoch_ = slotEpoch_[slot];
         void* mapped = nullptr;
         D3D12_RANGE range{0, SIZE_T(swapReadback_ ? kFaceEntries * kFaceBytes : kFaceBytes)};
         if (SUCCEEDED(readbacks_[slot]->Map(0, &range, &mapped)) && mapped) {
@@ -255,8 +321,13 @@ void FaceTracker::collect(uint32_t slot)
             faceCount_ = std::min(meta[0], 8u);
             candidates_ = meta[3];
             if (swapReadback_) {
+                // The whole state: present faces first (meta.x of them), then the faint ones (header.motion.x in all).
+                uint32_t stateCount = 0;
+                std::memcpy(&stateCount, bytes + 32, sizeof(stateCount));
+                stateCount = std::clamp(stateCount, faceCount_, 8u);
                 tracks_.clear();
-                for (uint32_t i = 0; i < faceCount_; ++i) {
+                stateTracks_.clear();
+                for (uint32_t i = 0; i < stateCount; ++i) {
                     const auto* entry = bytes + (i + 1) * kFaceBytes;
                     float box[4], shape[4];
                     uint32_t faceMeta[4];
@@ -268,7 +339,8 @@ void FaceTracker::collect(uint32_t slot)
                     track.cx = box[0]; track.cy = box[1]; track.hw = box[2]; track.hh = box[3];
                     track.cosRoll = shape[0]; track.sinRoll = shape[1];
                     track.score = shape[2]; track.presence = shape[3];
-                    tracks_.push_back(track);
+                    if (i < faceCount_) tracks_.push_back(track);
+                    stateTracks_.push_back(track);
                 }
             }
             D3D12_RANGE none{0, 0};

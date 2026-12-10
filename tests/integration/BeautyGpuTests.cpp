@@ -2052,7 +2052,15 @@ int swapBenchCase() {
 //                           wall clock; 0 (default): unpaced, same-frame network
 //   VEYRA_FOOTAGE_DUMP_EVERY  N > 0: every Nth output at half size, footage-frames\f<i>.jpg
 //   VEYRA_FOOTAGE_MATCH     identity threshold (default: the pack's, as the app adopts it)
+//   VEYRA_FOOTAGE_NO_CUT_RESET  1: the graph's scene cuts do not reset the face tracker
+//                           (live capture of GPU surfaces has no cut detection)
 // The first frame is a reset, no later ones: cuts are the pipeline's to find.
+// With a target profile the line also carries the decision ("target": state,
+// locked evidence and score, best present score), "snapAge" (frames between the
+// tracker snapshot used and this frame) and "obs" (recognizer results applied in
+// this frame: positive / negative gallery score, norm, sharpness, eye ratio, face
+// px, verdict in FaceSwapVerdict order); per track "e" is its evidence and
+// "identity" its last positive score.
 // The engine is loaded (warm) before the second frame, so runs are comparable.
 std::wstring wideEnv(const wchar_t* name) {
     wchar_t value[32768]{};
@@ -2136,6 +2144,9 @@ int swapFootageCase() {
     const bool started = gpu->start(settings, w, h, false, false);
     check(started, "swap-footage: swap graph starts");
     if (!started) return finish(*gpu, "swap-footage");
+    const bool noCutReset = num("VEYRA_FOOTAGE_NO_CUT_RESET", 0.0) == 1.0;
+    gpu->graph->setBeautySceneCutReset(!noCutReset);
+    if (noCutReset) std::printf("swap-footage: scene cuts do not reset the face tracker\n");
 
     std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
     check(bool(out), "swap-footage: JSONL opens (" + outPath.string() + ")");
@@ -2204,13 +2215,22 @@ int swapFootageCase() {
         std::string line = std::format("{{\"f\":{},\"pts\":{},\"tracks\":[", f, json4(pts));
         for (size_t k = 0; k < d.tracks.size(); ++k) {
             const auto& t = d.tracks[k];
-            line += std::format("{}{{\"id\":{},\"cx\":{},\"cy\":{},\"hw\":{},\"hh\":{},\"score\":{},\"presence\":{},\"yaw\":{},\"pitch\":{},\"mesh\":{},\"meshScore\":{},\"identity\":{}}}",
+            line += std::format("{}{{\"id\":{},\"cx\":{},\"cy\":{},\"hw\":{},\"hh\":{},\"score\":{},\"presence\":{},\"yaw\":{},\"pitch\":{},\"mesh\":{},\"meshScore\":{},\"identity\":{},\"e\":{}}}",
                                 k ? "," : "", t.id, json4(t.cx), json4(t.cy), json4(t.hw), json4(t.hh), json4(t.score), json4(t.presence), json4(t.yaw),
-                                json4(t.pitch), t.mesh ? 1 : 0, json4(t.meshScore), t.identityKnown ? json4(t.identity) : std::string("null"));
+                                json4(t.pitch), t.mesh ? 1 : 0, json4(t.meshScore), t.identityKnown ? json4(t.identity) : std::string("null"),
+                                json4(t.evidence));
         }
-        line += std::format("],\"locked\":{},\"lockedIdentity\":{},\"engineLocked\":{},\"aligned\":{},\"faceReady\":{},\"netRuns\":{},\"idRuns\":{},\"visibility\":{}}}\n",
+        line += std::format("],\"locked\":{},\"lockedIdentity\":{},\"engineLocked\":{},\"aligned\":{},\"faceReady\":{},\"netRuns\":{},\"idRuns\":{},\"visibility\":{}",
                             d.lockedId, json4(d.lockedIdentity), d.engineLockedId, d.aligned ? "true" : "false", d.faceReady ? "true" : "false",
                             d.networkRuns, d.identityRuns, json4(d.visibility));
+        line += std::format(",\"target\":{{\"state\":{},\"e\":{},\"score\":{},\"best\":{}}},\"snapAge\":{},\"obs\":[", d.targetState,
+                            json4(d.targetEvidence), json4(d.targetScore), json4(d.targetBest), d.snapAge);
+        for (size_t k = 0; k < d.observations.size(); ++k) {
+            const auto& o = d.observations[k];
+            line += std::format("{}{{\"id\":{},\"sp\":{},\"sn\":{},\"norm\":{},\"sharp\":{},\"eye\":{},\"px\":{},\"v\":{}}}", k ? "," : "", o.id,
+                                json4(o.positive), json4(o.negative), json4(o.norm), json4(o.sharpness), json4(o.eyeRatio), json4(o.facePx), o.verdict);
+        }
+        line += "]}\n";
         out << line;
         if (frames % 30 == 0) out.flush();
         withTrack += !d.tracks.empty();

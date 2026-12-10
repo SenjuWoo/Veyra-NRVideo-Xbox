@@ -13,7 +13,9 @@
 // where it stopped; a new face fades in, except after a reset or in a picture. A
 // track continues at a lower score than a new one needs (tKeepThreshold against
 // tStartThreshold), so a face near the threshold does not flicker. Nothing is read
-// back for the picture.
+// back for the picture. Next to every track the pass keeps the five points of the
+// detection that last updated it (Keypoints, unsmoothed, with their age), for the
+// face swap's recognizer crops.
 #include "BeautyFaces.hlsli"
 
 cbuffer TrackParams : register(b0) {
@@ -35,6 +37,7 @@ cbuffer TrackParams : register(b0) {
 };
 RWStructuredBuffer<BeautyFace> Faces : register(u0);
 RWByteAddressBuffer Candidates : register(u1);
+RWStructuredBuffer<BeautyKeypoints> Keypoints : register(u2);   // one per track slot (Faces[1 + i])
 
 static const uint kGroup = 1024u;
 static const float kMatchIou = 0.2;       // against the track moved on to this frame
@@ -75,6 +78,24 @@ float lowpass(float cutoffHz, float dtMs) {
     return 1.0 / (1.0 + tauMs / max(dtMs, 1e-3));
 }
 float2 lastCentre(BeautyFace f) { return float2(asfloat(f.meta.z), asfloat(f.meta.w)); }
+BeautyKeypoints noKeypoints() {
+    BeautyKeypoints k;
+    k.p01 = 0.0; k.p23 = 0.0; k.p4 = 0.0; k.box = 0.0;
+    return k;
+}
+// The candidate's five points and box as fractions of the source, measured now (age 0).
+BeautyKeypoints candidateKeypoints(uint o, float2 det, float score) {
+    const float4 a = asfloat(Candidates.Load4(o + 16u));
+    const float4 b = asfloat(Candidates.Load4(o + 32u));
+    const float2 c = asfloat(Candidates.Load2(o + 48u));
+    const float2 size = asfloat(Candidates.Load2(o + 8u));
+    BeautyKeypoints k;
+    k.p01 = a / det.xyxy;
+    k.p23 = b / det.xyxy;
+    k.p4 = float4(c / det, 0.0, score);
+    k.box = float4(size / det, 0.0, 0.0);
+    return k;
+}
 
 [numthreads(1024, 1, 1)]
 void main(uint t : SV_GroupIndex) {
@@ -131,12 +152,15 @@ void main(uint t : SV_GroupIndex) {
     uint count = (reset || still) ? 0u : min(asuint(header.motion.x), kBeautyMaxFaces);
     uint nextId = reset ? 1u : max(header.meta.y, 1u);
     BeautyFace tracks[kBeautyMaxFaces];
+    BeautyKeypoints points[kBeautyMaxFaces];   // parallel to tracks, reordered with them
     float4 predicted[kBeautyMaxFaces];
     bool matched[kBeautyMaxFaces];
     for (uint i = 0; i < kBeautyMaxFaces; ++i) {
         tracks[i] = Faces[1 + i];
+        points[i] = noKeypoints();
+        if (i < count) points[i] = Keypoints[i];
         matched[i] = false;
-        if (i < count) tracks[i].motion.z += dt;
+        if (i < count) { tracks[i].motion.z += dt; points[i].p4.z += dt; }   // a missed track keeps its points, they age
         // Where the face is now if it kept its speed since its last detection (for the grace period at most).
         predicted[i] = tracks[i].box;
         predicted[i].xy = lastCentre(tracks[i]) + tracks[i].motion.xy * min(tracks[i].motion.z, tGraceMs);
@@ -189,6 +213,7 @@ void main(uint t : SV_GroupIndex) {
             f.meta.y += 1u;
             f.meta.zw = asuint(f.box.xy);
             tracks[best] = f;
+            points[best] = candidateKeypoints(o, det, score);
             matched[best] = true;
         } else if (score >= tStartThreshold && count < min(tMaxFaces, kBeautyMaxFaces)) {
             BeautyFace f;
@@ -197,6 +222,7 @@ void main(uint t : SV_GroupIndex) {
             f.motion = 0.0;
             f.meta = uint4(nextId++, 1u, asuint(box.x), asuint(box.y));
             tracks[count] = f;
+            points[count] = candidateKeypoints(o, det, score);
             matched[count] = true;
             ++count;
         }
@@ -210,6 +236,7 @@ void main(uint t : SV_GroupIndex) {
             if (f.motion.z > tGraceMs) f.shape.w = saturate(f.shape.w - dt / max(tFadeMs, 1.0));
             if (f.shape.w <= 0.0) continue;
         }
+        points[kept] = points[m];
         tracks[kept++] = f;
     }
     // The reported count (UI + downstream passes) only includes faces at
@@ -221,13 +248,14 @@ void main(uint t : SV_GroupIndex) {
     // step was shorter than half the fade-in: at 30-60 fps a face was never
     // reported until a lucky long frame let it through.)
     BeautyFace ordered[kBeautyMaxFaces];
+    BeautyKeypoints orderedPoints[kBeautyMaxFaces];
     uint counted = 0;
     for (uint m = 0; m < kept; ++m)
-        if (tracks[m].shape.w >= 0.5) ordered[counted++] = tracks[m];
+        if (tracks[m].shape.w >= 0.5) { orderedPoints[counted] = points[m]; ordered[counted++] = tracks[m]; }
     uint total = counted;
     for (uint m = 0; m < kept; ++m)
-        if (tracks[m].shape.w < 0.5) ordered[total++] = tracks[m];
-    for (uint m = 0; m < kept; ++m) tracks[m] = ordered[m];
+        if (tracks[m].shape.w < 0.5) { orderedPoints[total] = points[m]; ordered[total++] = tracks[m]; }
+    for (uint m = 0; m < kept; ++m) { tracks[m] = ordered[m]; points[m] = orderedPoints[m]; }
     header.meta = uint4(counted, nextId, header.meta.z + 1u, n);
     header.motion.x = asfloat(kept);
     Faces[0] = header;
@@ -235,5 +263,8 @@ void main(uint t : SV_GroupIndex) {
         BeautyFace f = tracks[w];
         if (w >= kept) { f.box = 0.0; f.shape = float4(1.0, 0.0, 0.0, 0.0); f.motion = 0.0; f.meta = 0u; }
         Faces[1 + w] = f;
+        BeautyKeypoints k = noKeypoints();
+        if (w < kept) k = points[w];
+        Keypoints[w] = k;
     }
 }

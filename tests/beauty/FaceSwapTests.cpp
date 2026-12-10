@@ -846,22 +846,44 @@ template <typename T> static T readLe(const uint8_t* p) {
     return v;
 }
 
-static bool loadTargetProfile(const fs::path& path, FaceSwapProfile& out) {
-    const auto data = readAll(path);
-    if (data.size() < 40 || std::memcmp(data.data(), "VPRF", 4) != 0 || readLe<uint32_t>(&data[4]) != 1) return false;
-    const uint32_t nP = readLe<uint32_t>(&data[8]), nN = readLe<uint32_t>(&data[12]);
-    if (data.size() != 36 + (size_t(nP) + nN) * 512 * 4) return false;
-    out.strong = readLe<float>(&data[16]);
-    out.accept = readLe<float>(&data[20]);
-    out.reject = readLe<float>(&data[24]);
-    out.margin = readLe<float>(&data[28]);
-    out.alike = readLe<float>(&data[32]);
-    const uint8_t* p = &data[36];
-    out.positive.resize(nP);
-    out.negative.resize(nN);
-    for (auto& e : out.positive) { std::memcpy(e.data(), p, 512 * 4); p += 512 * 4; }
-    for (auto& e : out.negative) { std::memcpy(e.data(), p, 512 * 4); p += 512 * 4; }
-    return true;
+// target.vprof: a save / load round trip keeps galleries and thresholds; a
+// truncated file and a wrong magic are refused.
+static void testProfileFile() {
+    const fs::path dir = fs::temp_directory_path() / "veyra-face-swap-tests";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path path = dir / "target.vprof";
+    FaceSwapProfile profile;
+    profile.strong = 0.45f; profile.accept = 0.34f; profile.reject = 0.18f; profile.margin = 0.05f; profile.alike = 0.45f;
+    for (int g = 0; g < 5; ++g) {
+        FaceSwapEmbedding e{};
+        for (int i = 0; i < 512; ++i) e[size_t(i)] = std::sin(float(i * (g + 1)) * 0.37f) + (i == g ? 3.0f : 0.0f);
+        FaceSwapEmbedding unit{};
+        CHECK(faceSwapNormalize(e, unit));
+        (g < 3 ? profile.positive : profile.negative).push_back(unit);
+    }
+    std::string error;
+    CHECK(saveFaceSwapProfile(path, profile, error));
+    FaceSwapProfile loaded;
+    CHECK(loadFaceSwapProfile(path, loaded, error));
+    CHECK(loaded.positive.size() == 3 && loaded.negative.size() == 2);
+    CHECK(loaded.strong == profile.strong && loaded.accept == profile.accept && loaded.reject == profile.reject &&
+          loaded.margin == profile.margin && loaded.alike == profile.alike);
+    bool same = loaded.positive.size() == 3 && loaded.negative.size() == 2;
+    for (size_t i = 0; same && i < 3; ++i) same = faceSwapCosine(loaded.positive[i], profile.positive[i]) > 0.99999f;
+    for (size_t i = 0; same && i < 2; ++i) same = faceSwapCosine(loaded.negative[i], profile.negative[i]) > 0.99999f;
+    CHECK(same);
+
+    auto bytes = readAll(path);
+    CHECK(bytes.size() == 36 + 5 * 512 * 4);
+    FaceSwapProfile rejected;
+    std::vector<uint8_t> truncated(bytes.begin(), bytes.end() - 4);
+    writeBytes(path, truncated);
+    CHECK(!loadFaceSwapProfile(path, rejected, error));
+    bytes[0] = 'X';
+    writeBytes(path, bytes);
+    CHECK(!loadFaceSwapProfile(path, rejected, error));
+    fs::remove(path, ec);
 }
 
 static void testTargetReplay() {
@@ -887,7 +909,9 @@ static void testTargetReplay() {
         }
     }
     auto profile = std::make_shared<FaceSwapProfile>();
-    CHECK(loadTargetProfile(bench / "profile.vprof", *profile));
+    std::string profileError;
+    CHECK(loadFaceSwapProfile(bench / "profile.vprof", *profile, profileError));
+    if (!profileError.empty()) std::printf("target-replay: %s\n", profileError.c_str());
     if (profile->positive.empty()) return;
 
     constexpr size_t kRecord = 2076;
@@ -976,6 +1000,7 @@ int main() {
     testShape();
     testLayout();
     testTarget();
+    testProfileFile();
     testTargetReplay();
     std::printf("face swap: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

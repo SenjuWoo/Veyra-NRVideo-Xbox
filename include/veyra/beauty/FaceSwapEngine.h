@@ -124,11 +124,30 @@ public:
     struct IdentityResult {
         uint32_t trackId = 0;
         std::array<float, 512> embedding{};   // raw recognizer output (not normalized)
+        // Track requests only (zero for IdentityCrop requests): measured on the
+        // GPU in the frame the crop was cut from.
+        float eyeRatio = 0.0f;    // eye distance / track box width
+        float facePx = 0.0f;      // track box width, source pixels
+        float sharpness = 0.0f;   // Laplacian variance of the crop's centre x 1000 (BeautySwapSharp.hlsl)
     };
     bool identityReady() const;
+    // The track request below can run (its select and sharpness passes loaded too).
+    bool identityTracksReady() const;
     bool identityBusy() const { return idInflight_ || (idRecorded_ && idRecordedFrame_ == frame_); }   // one request at a time
+    // Legacy gate: crops aligned on the CPU (FaceSwapGate path).
     bool recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source, uint32_t width,
                         uint32_t height, float workingToWhite, uint32_t slot, const std::vector<IdentityCrop>& crops);
+    // Track request: the GPU picks the rows from this frame's tracker output
+    // (`faces` / `keypoints`, FaceTracker buffers, non-pixel SRV) - first every
+    // track whose id is above `knownMaxId` (faces the caller has not heard of,
+    // highest id first), then `ids` in order (at most kIdentityBatch are read),
+    // only tracks detected this frame - and aligns each crop on the detector's
+    // own five points of this frame (BeautySwapSelect / Embed / Sharp.hlsl).
+    // The results describe themselves: takeIdentity returns each row's track id
+    // with its measurements, so nothing of one request mixes with another's.
+    bool recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source, uint32_t width,
+                        uint32_t height, float workingToWhite, uint32_t slot, ID3D12Resource* faces, ID3D12Resource* keypoints,
+                        const std::vector<uint32_t>& ids, uint32_t knownMaxId);
     bool identityRecorded() const { return idRecorded_; }
     void runIdentity();
     bool takeIdentity(std::vector<IdentityResult>& out);
@@ -286,7 +305,12 @@ private:
     pipeline::ComputePass maskPrep_, maskResolve_;
     bool masksEnabled_ = true;
     void runIdentityJob(const NetJob& job);
-    pipeline::ComputePass embed_;
+    pipeline::ComputePass embed_, select_, sharp_;
+    // Row descriptions of a track request (BeautySwapSelect.hlsl layout), copied
+    // after the embeddings into the same readback.
+    static constexpr uint32_t kIdMetaRowBytes = 64;
+    static constexpr uint64_t kIdMetaOffset = uint64_t(kIdentityBatch) * 512 * 4;
+    bool idSelfDescribing_ = false;             // the recorded / in-flight request is a track request
     Microsoft::WRL::ComPtr<ID3D12Fence> idDoneFence_;
     uint64_t idDoneValue_ = 0, idInflightDone_ = 0, idRuns_ = 0;
     bool idRecorded_ = false, idInflight_ = false;

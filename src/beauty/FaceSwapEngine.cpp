@@ -785,8 +785,14 @@ struct FaceSwapEngine::Instance {
     OrtIoBinding* idBinding = nullptr;
 #endif
     Tensor idIn, idOut;
-    ComPtr<ID3D12Resource> idReadback;
-    pipeline::ComputePass embed;   // sets_ x [t0 source, u0 idIn]
+    ComPtr<ID3D12Resource> idReadback;   // embeddings, then the request's row descriptions (kIdMetaOffset)
+    ComPtr<ID3D12Resource> idMeta;       // row descriptions (BeautySwapSelect.hlsl), UAV between uses
+    pipeline::ComputePass embed;   // sets_ x [t0 source, u0 idIn, u1 idMeta]
+    pipeline::ComputePass select;  // [t0 tracker faces, t1 tracker keypoints, u0 idMeta]
+    pipeline::ComputePass sharp;   // [t0 unused, u0 idIn, u1 idMeta]
+    ID3D12Resource* selectFaces = nullptr;       // tracker buffers the select views point at
+    ID3D12Resource* selectKeypoints = nullptr;
+    bool tracksReady = false;                    // the track request can run
     ComPtr<ID3D12CommandAllocator> idAllocator;
     ComPtr<ID3D12GraphicsCommandList> idList;
     ComPtr<ID3D12Resource> crop;     // this frame's target crop (statistics; copied to input when a run starts)
@@ -855,7 +861,7 @@ void FaceSwapEngine::shutdown() {
     shapeRejects_ = 0;
     idInstance_.reset();
     idTracks_.clear();
-    idRecorded_ = idInflight_ = false;
+    idRecorded_ = idInflight_ = idSelfDescribing_ = false;
     workerDone_ = false;
     {
         std::lock_guard lock(preparedMutex_);
@@ -865,7 +871,7 @@ void FaceSwapEngine::shutdown() {
     retired_.clear();
     face_.Reset();
     state_.Reset();
-    align_ = {}; pack_ = {}; stats_ = {}; post_ = {}; maskPrep_ = {}; maskResolve_ = {}; embed_ = {};
+    align_ = {}; pack_ = {}; stats_ = {}; post_ = {}; maskPrep_ = {}; maskResolve_ = {}; embed_ = {}; select_ = {}; sharp_ = {};
     idSources_.clear();
     packSources_.clear();
     configKey_.clear();
@@ -963,10 +969,18 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
         maskPrep_ = {}; maskResolve_ = {};
     }
     // Identity crops for the gate's recognizer (network queue): t0 source | u0
-    // tensor, bilinear s1; without it the gate keeps its CPU scorer.
-    if (!netQueue_ || !embed_.loadShader("BeautySwapEmbed.dxil", cs) || !embed_.create(device, cs, 2, 1, 1, 12, 0, true)) {
+    // tensor, u1 row descriptions, bilinear s1; without it the gate keeps its CPU scorer.
+    if (!netQueue_ || !embed_.loadShader("BeautySwapEmbed.dxil", cs) || !embed_.create(device, cs, 3, 1, 2, 12, 0, true)) {
         if (netQueue_) log::warn("beauty-swap", "identity crop shader failed to load; the gate scores on the CPU");
         embed_ = {};
+    }
+    // Track requests (rows picked and aligned on the GPU): select t0 faces, t1
+    // keypoints | u0 rows; sharpness t0 unused | u0 tensor, u1 rows. Without
+    // them only the legacy CPU-aligned crops can be scored.
+    if (embed_.pso && (!select_.loadShader("BeautySwapSelect.dxil", cs) || !select_.create(device, cs, 3, 2, 1, 20) ||
+                       !sharp_.loadShader("BeautySwapSharp.dxil", cs) || !sharp_.create(device, cs, 3, 1, 2, 4))) {
+        log::warn("beauty-swap", "identity request shaders failed to load; track requests unavailable");
+        select_ = {}; sharp_ = {};
     }
     idSources_.assign(sets_, nullptr);
     D3D12_SHADER_RESOURCE_VIEW_DESC structured{};
@@ -1611,21 +1625,40 @@ bool FaceSwapEngine::commit(std::unique_ptr<Prepared> prepared) {
             const int64_t inShape[4] = {int64_t(im.batch), 3, 112, 112}, outShape[2] = {int64_t(im.batch), 512};
             inst->idIn.buffer = makeBuffer(device, inBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
             inst->idOut.buffer = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
-            inst->idReadback = makeBuffer(device, outBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
-            bool idOk = inst->idIn.buffer && inst->idOut.buffer && inst->idReadback && tensor(inst->idIn, inShape, 4, inBytes) &&
+            constexpr uint64_t metaBytes = uint64_t(kIdentityBatch) * kIdMetaRowBytes;
+            inst->idReadback = makeBuffer(device, kIdMetaOffset + metaBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+            inst->idMeta = makeBuffer(device, metaBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+            bool idOk = inst->idIn.buffer && inst->idOut.buffer && inst->idReadback && inst->idMeta && tensor(inst->idIn, inShape, 4, inBytes) &&
                         tensor(inst->idOut, outShape, 2, outBytes) &&
                         ort::check(rt.api->CreateIoBinding(im.session, &inst->idBinding), "IoBinding", &error) &&
                         ort::check(rt.api->BindInput(inst->idBinding, im.inName.c_str(), inst->idIn.value), "bind", &error) &&
                         ort::check(rt.api->BindOutput(inst->idBinding, im.outName.c_str(), inst->idOut.value), "bind", &error) &&
-                        clonePass(device, embed_, sets_ * 2, inst->embed) &&
+                        clonePass(device, embed_, sets_ * 3, inst->embed) &&
                         SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&inst->idAllocator))) &&
                         SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, inst->idAllocator.Get(), nullptr,
                                                             IID_PPV_ARGS(&inst->idList))) &&
                         SUCCEEDED(inst->idList->Close());
             if (idOk) {
-                for (uint32_t set = 0; set < sets_; ++set) rawUav(device, inst->idIn.buffer.Get(), cpuAt(inst->embed, set * 2 + 1));
+                for (uint32_t set = 0; set < sets_; ++set) {
+                    rawUav(device, inst->idIn.buffer.Get(), cpuAt(inst->embed, set * 3 + 1));
+                    rawUav(device, inst->idMeta.Get(), cpuAt(inst->embed, set * 3 + 2));
+                }
                 inst->identity = prepared->identity;
                 inst->identityReady = true;
+                // Track requests: the tracker views are staged on first use (recordIdentity).
+                if (select_.pso && sharp_.pso && clonePass(device, select_, 3, inst->select) && clonePass(device, sharp_, 3, inst->sharp)) {
+                    rawUav(device, inst->idMeta.Get(), cpuAt(inst->select, 2));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC none{};
+                    none.Format = DXGI_FORMAT_R32_TYPELESS;
+                    none.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    none.Buffer.NumElements = 1;
+                    none.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    stager_.stageSrv(nullptr, &none, inst->sharp.heap.Get(), 0);
+                    rawUav(device, inst->idIn.buffer.Get(), cpuAt(inst->sharp, 1));
+                    rawUav(device, inst->idMeta.Get(), cpuAt(inst->sharp, 2));
+                    inst->tracksReady = true;
+                }
             } else {
                 log::warn("beauty-swap", "GPU identity scorer disabled: tensor or descriptor setup failed (" + error + "); CPU scorer kept");
             }
@@ -1960,6 +1993,10 @@ bool FaceSwapEngine::identityReady() const {
     return current_ && current_->identityReady && netQueue_ && idDoneFence_ && launchFence_;
 }
 
+bool FaceSwapEngine::identityTracksReady() const {
+    return identityReady() && current_->tracksReady;
+}
+
 bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,
                                     uint32_t width, uint32_t height, float workingToWhite, uint32_t slot,
                                     const std::vector<IdentityCrop>& crops) {
@@ -1973,7 +2010,7 @@ bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::S
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
-        stager_.stageSrv(source, &srv, inst.embed.heap.Get(), set * 2);
+        stager_.stageSrv(source, &srv, inst.embed.heap.Get(), set * 3);
         idSources_[set] = source;
     }
     tracker.transition(list, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1983,12 +2020,83 @@ bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::S
         uint32_t c[12]{};
         for (int i = 0; i < 6; ++i) c[i] = bits(crops[r].invM[size_t(i)]);
         c[6] = width; c[7] = height; c[8] = bits(workingToWhite); c[9] = r * 3u * 112u * 112u * 4u;
-        inst.embed.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.embed, set * 2), gpuAt(inst.embed, set * 2 + 1));
+        inst.embed.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.embed, set * 3), gpuAt(inst.embed, set * 3 + 1));
         list->Dispatch(14, 14, 1);
         idTracks_[r] = crops[r].trackId;
     }
     uavBarrier(list, {inst.idIn.buffer.Get()});
     idInstance_ = current_;
+    idSelfDescribing_ = false;
+    idRecorded_ = true;
+    idRecordedFrame_ = frame_;
+    return true;
+}
+
+bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,
+                                    uint32_t width, uint32_t height, float workingToWhite, uint32_t slot, ID3D12Resource* faces,
+                                    ID3D12Resource* keypoints, const std::vector<uint32_t>& ids, uint32_t knownMaxId) {
+    if (!identityTracksReady() || identityBusy() || !list || !source || !faces || !keypoints || !width || !height) return false;
+    auto& inst = *current_;
+    const uint32_t set = slot % sets_;
+    if (idSources_[set] != source) {
+        // This set's previous frame is fenced by the ring before the slot is reused.
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = source->GetDesc().Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        stager_.stageSrv(source, &srv, inst.embed.heap.Get(), set * 3);
+        idSources_[set] = source;
+    }
+    if (inst.selectFaces != faces || inst.selectKeypoints != keypoints) {
+        // The tracker's buffers live as long as the graph: staged once per instance,
+        // before any frame used these views.
+        D3D12_SHADER_RESOURCE_VIEW_DESC structured{};
+        structured.Format = DXGI_FORMAT_UNKNOWN;
+        structured.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        structured.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        structured.Buffer.StructureByteStride = 64;
+        structured.Buffer.NumElements = UINT(faces->GetDesc().Width / 64);
+        stager_.stageSrv(faces, &structured, inst.select.heap.Get(), 0);
+        structured.Buffer.NumElements = UINT(keypoints->GetDesc().Width / 64);
+        stager_.stageSrv(keypoints, &structured, inst.select.heap.Get(), 1);
+        inst.selectFaces = faces;
+        inst.selectKeypoints = keypoints;
+    }
+    tracker.transition(list, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.transition(list, faces, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.transition(list, keypoints, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const uint32_t rows = std::min<uint32_t>(inst.identity->batch, kIdentityBatch);
+    // 1. Rows: which tracks, their crop transforms and measurements.
+    {
+        uint32_t c[20]{};
+        for (size_t i = 0; i < ids.size() && i < kIdentityBatch; ++i) c[i] = ids[i];
+        c[4] = knownMaxId; c[5] = rows; c[6] = width; c[7] = height;
+        const auto tpl = faceSwapTemplate(112.0f);   // image-left eye, image-right eye, nose, mouth corners (YuNet order)
+        for (size_t k = 0; k < 5; ++k) { c[8 + k * 2] = bits(tpl[k][0]); c[9 + k * 2] = bits(tpl[k][1]); }
+        inst.select.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.select, 0), gpuAt(inst.select, 2));
+        list->Dispatch(1, 1, 1);
+        uavBarrier(list, {inst.idMeta.Get()});
+    }
+    // 2. The crops (a row without a track becomes zeros).
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t c[12]{};
+        c[6] = width; c[7] = height; c[8] = bits(workingToWhite); c[9] = r * 3u * 112u * 112u * 4u;
+        c[10] = r; c[11] = 1u;
+        inst.embed.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.embed, set * 3), gpuAt(inst.embed, set * 3 + 1));
+        list->Dispatch(14, 14, 1);
+    }
+    uavBarrier(list, {inst.idIn.buffer.Get()});
+    // 3. Sharpness of each crop into its row.
+    {
+        uint32_t c[4]{rows, 0u, 0u, 0u};
+        inst.sharp.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.sharp, 0), gpuAt(inst.sharp, 1));
+        list->Dispatch(rows, 1, 1);
+        uavBarrier(list, {inst.idMeta.Get(), inst.idIn.buffer.Get()});
+    }
+    idTracks_.clear();
+    idInstance_ = current_;
+    idSelfDescribing_ = true;
     idRecorded_ = true;
     idRecordedFrame_ = frame_;
     return true;
@@ -2034,6 +2142,14 @@ void FaceSwapEngine::runIdentityJob(const NetJob& job) {
         inst.idList->CopyBufferRegion(inst.idReadback.Get(), 0, inst.idOut.buffer.Get(), 0, uint64_t(inst.identity->batch) * 512 * 4);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         inst.idList->ResourceBarrier(1, &b);
+        // The request's row descriptions travel with its embeddings (the graph
+        // queue wrote them before the launch fence this queue waited on).
+        b.Transition = {inst.idMeta.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        inst.idList->ResourceBarrier(1, &b);
+        inst.idList->CopyBufferRegion(inst.idReadback.Get(), kIdMetaOffset, inst.idMeta.Get(), 0, uint64_t(kIdentityBatch) * kIdMetaRowBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        inst.idList->ResourceBarrier(1, &b);
         if (SUCCEEDED(inst.idList->Close())) {
             ID3D12CommandList* lists[] = {inst.idList.Get()};
             netQueue_->ExecuteCommandLists(1, lists);
@@ -2056,6 +2172,31 @@ bool FaceSwapEngine::takeIdentity(std::vector<IdentityResult>& out) {
     ++idRuns_;
     auto inst = std::move(idInstance_);
     if (idFailed_.exchange(false) || !inst || !inst->idReadback) return false;
+    if (idSelfDescribing_) {
+        // Track request: every row names its track (0: unused) and carries its
+        // own measurements, all from the one readback of this request.
+        const uint32_t rows = std::min<uint32_t>(inst->identity->batch, kIdentityBatch);
+        const uint8_t* data = nullptr;
+        D3D12_RANGE range{0, SIZE_T(kIdMetaOffset + uint64_t(kIdentityBatch) * kIdMetaRowBytes)}, none{0, 0};
+        if (FAILED(inst->idReadback->Map(0, &range, reinterpret_cast<void**>(const_cast<uint8_t**>(&data)))) || !data) return false;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint8_t* meta = data + kIdMetaOffset + size_t(r) * kIdMetaRowBytes;
+            uint32_t id = 0;
+            float m[3]{};
+            std::memcpy(&id, meta, 4);
+            std::memcpy(m, meta + 4, sizeof(m));
+            if (id == 0) continue;
+            IdentityResult result;
+            result.trackId = id;
+            std::memcpy(result.embedding.data(), data + size_t(r) * 512 * 4, 512 * 4);
+            result.eyeRatio = m[0];
+            result.facePx = m[1];
+            result.sharpness = m[2];
+            out.push_back(result);
+        }
+        inst->idReadback->Unmap(0, &none);
+        return true;
+    }
     const uint32_t rows = std::min<uint32_t>(uint32_t(idTracks_.size()), inst->identity->batch);
     const float* data = nullptr;
     D3D12_RANGE range{0, SIZE_T(rows) * 512 * 4}, none{0, 0};

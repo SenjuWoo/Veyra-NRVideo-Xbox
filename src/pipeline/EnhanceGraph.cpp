@@ -778,6 +778,43 @@ bool EnhanceGraph::ensureSwapPack()
     if (pack.hasEmbeddings() && !identityMode) {
         log::warn("beauty-swap", "identity scoring unavailable (" + swapScorer_.error() + "); the swap falls back to the largest face");
     }
+    // Identity reference of the target decision (FaceSwapTarget): the pack's
+    // calibrated profile (target.vprof, with look-alike negatives) when it has
+    // one, else a profile of the pack's own target embeddings at the default
+    // thresholds. Without either the legacy gate decides.
+    {
+        swapProfile_.reset();
+        std::string profileSource;
+        const auto profilePath = directory / "target.vprof";
+        std::error_code exists;
+        if (std::filesystem::is_regular_file(profilePath, exists)) {
+            auto profile = std::make_shared<beauty::FaceSwapProfile>();
+            std::string profileError;
+            if (beauty::loadFaceSwapProfile(profilePath, *profile, profileError)) {
+                swapProfile_ = std::move(profile);
+                profileSource = "target.vprof";
+            } else {
+                log::warn("beauty-swap", "pack '" + name + "': target profile ignored (" + profileError + ")");
+            }
+        }
+        if (!swapProfile_ && pack.hasEmbeddings()) {
+            auto profile = std::make_shared<beauty::FaceSwapProfile>();
+            for (const auto& entry : pack.entries)
+                if (entry.hasEmbedding) profile->positive.push_back(entry.embedding);
+            if (!profile->positive.empty()) {
+                swapProfile_ = std::move(profile);
+                profileSource = "pack embeddings";
+            }
+        }
+        if (swapProfile_)
+            log::info("beauty-swap", std::format("pack '{}': target profile from {}: {} positive, {} look-alike; strong {:.3f} accept {:.3f} "
+                                                 "reject {:.3f} margin {:.3f} alike {:.3f}",
+                                                 name, profileSource, swapProfile_->positive.size(), swapProfile_->negative.size(),
+                                                 swapProfile_->strong, swapProfile_->accept, swapProfile_->reject, swapProfile_->margin,
+                                                 swapProfile_->alike));
+        else
+            log::info("beauty-swap", "pack '" + name + "': no target profile; the legacy gate decides");
+    }
     flushSwapLooks(true);
     swapPack_ = std::move(pack);
     swapPackOk_ = true;
@@ -796,6 +833,7 @@ bool EnhanceGraph::ensureSwapPack()
     // swap starts on the first frame after that finishes.
     if (swapEngineCreated_) swapEngine_.configure(name, swapPack_, swapModelPreference(swapPack_));
     swapGate_.reset();
+    swapTargetProfile_ = nullptr;   // the target decision restarts on the new profile (updateSwapTarget)
     swapIdentityCache_.clear();
     swapLockedSlot_ = -1; swapLockedId_ = 0; swapEngineLockedId_ = 0; swapLockedIdentity_ = -1;
     swapLastEvalPtsMs_ = -1e9;
@@ -1186,6 +1224,132 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
     }
 }
 
+void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs,
+                                    uint32_t slot, bool trackerReset)
+{
+    swapTargetActive_ = true;
+    swapObservations_.clear();
+    if (!faceTracker_ || !source || !swapProfile_) return;
+    const auto* settings = swapSettings();
+    // The validated defaults, except a faster re-check of the lock and a higher
+    // eye-ratio floor for a trustworthy miss: this detector reports slightly
+    // wider eye ratios on turned heads than the one the defaults came from.
+    beauty::FaceSwapTarget::Config config;
+    config.verifyLockedMs = 100.0;
+    config.minEyeRatio = 0.32f;
+    swapTarget_.configure(config);
+    // The user's match slider moves the profile's thresholds. The UI replaces an
+    // untouched slider by the pack's default, so that value means "as calibrated".
+    const float base = swapPack_.defaultMatch > 0.0f ? swapPack_.defaultMatch : 0.45f;
+    swapTarget_.setStrictness(std::clamp((settings ? settings->swapMatch : base) - base, -0.08f, 0.20f));
+
+    // 1. Resets: tracker reset (seek, cut, new source: track ids restart at 1),
+    // a new profile, or the swap (re)starting. Requests recorded before carry an
+    // older epoch and are dropped when they arrive.
+    const bool restarted = swapTargetLastFrame_ == UINT64_MAX || realFrameIndex_ < swapTargetLastFrame_ ||
+                           realFrameIndex_ > swapTargetLastFrame_ + 1;
+    swapTargetLastFrame_ = realFrameIndex_;
+    const bool newProfile = swapTargetProfile_ != swapProfile_.get();
+    if (newProfile) {
+        swapTarget_.setProfile(swapProfile_);
+        swapTargetProfile_ = swapProfile_.get();
+    }
+    if (trackerReset || newProfile || restarted) {
+        swapTarget_.reset();
+        ++swapTargetEpoch_;
+        swapTargetProbes_ = 3;   // ask the GPU for whatever faces it has, even before the CPU knows any
+        swapTargetLockLostPts_ = -1e300;
+        swapTargetLogPts_ = -1e300;
+        swapTargetDecision_ = {};
+        swapLockedId_ = 0;
+        swapLockedIdentity_ = -1.0f;
+    }
+
+    // 2. A finished recognizer request: one observation per row.
+    std::vector<uint32_t> observed;
+    std::vector<beauty::FaceSwapEngine::IdentityResult> results;
+    if (swapEngine_.takeIdentity(results) && swapIdRequest_.valid && swapIdRequest_.epoch == swapTargetEpoch_) {
+        for (const auto& r : results) {
+            double squares = 0.0;
+            for (const float v : r.embedding) squares += double(v) * v;
+            beauty::FaceSwapObservation o;
+            if (r.trackId == 0 || !beauty::faceSwapNormalize(r.embedding, o.embedding)) continue;
+            o.trackId = r.trackId;
+            o.norm = float(std::sqrt(squares));
+            o.sharpness = r.sharpness;
+            o.eyeRatio = r.eyeRatio;
+            o.facePx = r.facePx;
+            o.ptsMs = swapIdRequest_.ptsMs;
+            const auto scores = swapTarget_.score(o.embedding);
+            const auto verdict = swapTarget_.observe(o);
+            ++swapIdentityResults_;
+            observed.push_back(r.trackId);
+            if (swapObservations_.size() < beauty::FaceSwapEngine::kIdentityBatch)
+                swapObservations_.push_back({r.trackId, scores.positive, scores.negative, o.norm, o.sharpness, o.eyeRatio, o.facePx, int(verdict)});
+        }
+    }
+
+    // 3. The decision over the faces on screen: the newest finished tracker
+    // snapshot (polled, never waited for; one of an older tracker epoch names
+    // other faces and is ignored) plus the tracks just observed.
+    faceTracker_->collectCompleted(ring_->fence());
+    const bool snapshotCurrent = faceTracker_->snapshotRecord() > 0 && faceTracker_->snapshotEpoch() == faceTracker_->epoch();
+    swapSnapAge_ = snapshotCurrent ? int(faceTracker_->recordCount() - faceTracker_->snapshotRecord()) : -1;
+    std::vector<uint32_t> present;
+    if (snapshotCurrent)
+        for (const auto& t : faceTracker_->stateTracks())
+            if (t.id != 0 && t.presence > 0.0f) present.push_back(t.id);
+    present.insert(present.end(), observed.begin(), observed.end());
+    const uint32_t lockedBefore = swapLockedId_;
+    swapTargetDecision_ = swapTarget_.update(present, ptsMs);
+    const auto& decision = swapTargetDecision_;
+    if (lockedBefore != 0 && decision.lockedId == 0 && std::find(present.begin(), present.end(), lockedBefore) == present.end())
+        swapTargetLockLostPts_ = ptsMs;
+    swapLockedId_ = decision.lockedId;
+    swapLockedIdentity_ = decision.lockedId ? decision.score : -1.0f;
+    swapBestIdentity_ = decision.bestScore;
+    if (decision.lockedId != lockedBefore) {
+        log::info("beauty-swap", std::format("target {} id={} score={:.3f} evidence={:.1f} faces={}", decision.lockedId ? "locked:" : "released:",
+                                             decision.lockedId ? decision.lockedId : lockedBefore, decision.score, decision.evidence,
+                                             decision.faces));
+        swapTargetLogPts_ = ptsMs;
+    } else if (!decision.lockedId && decision.faces > 0 &&
+               (ptsMs - swapTargetLogPts_ >= 5000.0 || (std::fabs(decision.bestScore - swapTargetLogBest_) >= 0.05f && ptsMs - swapTargetLogPts_ >= 1000.0))) {
+        // Why nothing is swapped, throttled: the best score among the faces on screen.
+        log::info("beauty-swap", std::format("target searching: faces={} best={:.3f} strong={:.3f}", decision.faces, decision.bestScore,
+                                             swapProfile_->strong));
+        swapTargetLogPts_ = ptsMs;
+        swapTargetLogBest_ = decision.bestScore;
+    }
+
+    // 4. The next request while none is in flight: the tracks the decision wants
+    // scored, and (rows the GPU fills itself) any face newer than the newest id
+    // the CPU knows. After a reset and for half a second after the lock's face
+    // disappeared, a request goes out even without due ids, so a face the
+    // snapshot does not show yet is found in the frame it appears. An empty
+    // scene records nothing.
+    if (!swapEngine_.identityBusy()) {
+        std::vector<uint32_t> ids;
+        swapTarget_.schedule(present, ptsMs, beauty::FaceSwapEngine::kIdentityBatch, ids);
+        const bool probe = swapTargetProbes_ > 0 || ptsMs - swapTargetLockLostPts_ <= 500.0;
+        if ((!ids.empty() || probe) &&
+            swapEngine_.recordIdentity(list, tracker_, source, srcW, srcH, desc_.hdrWorking() ? 80.0f / 203.0f : 1.0f, slot, faceTracker_->faces(),
+                                       faceTracker_->keypoints(), ids, swapTarget_.newestKnownId())) {
+            swapIdRequest_ = {true, swapTargetEpoch_, ptsMs};
+            if (swapTargetProbes_ > 0) --swapTargetProbes_;
+        }
+    }
+
+    // The locked track's slot in the snapshot: scopes the restore / smoothing
+    // masks only (the engine finds the face by id on the GPU in the frame).
+    swapLockedSlot_ = -1;
+    if (swapLockedId_) {
+        const auto& snaps = faceTracker_->tracks();
+        for (size_t i = 0; i < snaps.size(); ++i)
+            if (snaps[i].id == swapLockedId_) { swapLockedSlot_ = int(i); break; }
+    }
+}
+
 EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
 {
     SwapDebug d;
@@ -1201,6 +1365,15 @@ EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
     d.networkRuns = swapEngine_.networkRuns();
     d.identityRuns = swapEngine_.identityRuns();
     d.visibility = swapEngine_.faceVisibility();
+    d.targetActive = swapTargetActive_;
+    if (swapTargetActive_) {
+        d.targetState = int(swapTargetDecision_.state);
+        d.targetEvidence = swapTargetDecision_.evidence;
+        d.targetScore = swapTargetDecision_.score;
+        d.targetBest = swapTargetDecision_.bestScore;
+        d.snapAge = swapSnapAge_;
+        d.observations = swapObservations_;
+    }
     if (!faceTracker_) return d;
     const auto& snaps = faceTracker_->tracks();
     const auto& shapes = faceTracker_->shapesSnapshot();
@@ -1212,10 +1385,14 @@ EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
         const auto pose = swapPoseFromShapes(shapes, i);
         t.yaw = pose.first; t.pitch = pose.second;
         if (shapes.size() >= (i + 1) * 128) { t.mesh = shapes[i * 128][0] >= 0.5f; t.meshScore = shapes[i * 128][1]; }
-        // Same expiry as the gate's last evaluation (4 s of media time; the
-        // locked track keeps its score).
-        if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end() &&
+        if (swapTargetActive_) {
+            // Target decision: the track's last positive score and its evidence.
+            t.identityKnown = swapTarget_.lastScore(s.id, t.identity);
+            t.evidence = swapTarget_.evidence(s.id);
+        } else if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end() &&
             (swapLastEvalPtsMs_ - it->second.ptsMs < 4000.0 || s.id == swapLockedId_)) {
+            // Same expiry as the gate's last evaluation (4 s of media time; the
+            // locked track keeps its score).
             t.identityKnown = true;
             t.identity = it->second.score;
         }
@@ -4039,6 +4216,9 @@ bool EnhanceGraph::createComputePasses()
 
 bool EnhanceGraph::submitGraph(uint32_t slot) {
     if(!ring_->submitAndSignal(slot))return false;
+    // The face status recorded into this list is complete at this fence value
+    // (FaceTracker::collectCompleted polls it; nothing waits).
+    if(faceTracker_)faceTracker_->submitted(slot,ring_->lastSignaledValue());
     if(activeGpuDirectFrame_){
         activeGpuDirectFrame_->gpuRead(context_.fence(),ring_->lastSignaledValue());
         activeGpuDirectFrame_=nullptr;
@@ -5048,6 +5228,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
     gpuTimer_.mark(list,GpuStage::Color);
 
     // Both CPU source layouts feed the same bounded scene/cadence history.
+    bool sceneOnlyReset=false;   // this frame's reset comes from the scene analysis alone (setBeautySceneCutReset)
     auto analyzeLuma = [&](std::vector<uint8_t>& sample) {
         auto& hist=lumaHistogram_;std::fill(hist.begin(),hist.end(),0.0);double sad=0;
         for(auto v:sample)hist[v]+=1.0/sample.size();
@@ -5067,6 +5248,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         const auto analysis=scene_.analyze(realFrameIndex_,hist,sad,static_cast<uint64_t>(std::max(0.0,ptsMs)*1000),sourceStep);
         if(analysis.isSceneCut||analysis.isCadenceBreak){
             if(out.detectedReset==ResetReason::None)out.detectedReset=analysis.isSceneCut?ResetReason::SceneCut:ResetReason::CadenceBreak;
+            if(!reset)sceneOnlyReset=true;
             reset=true;prevValid_=false;if(analysis.isSceneCut)++metrics_.sceneCutCount;
             veyra::log::info("scene",std::format("history boundary frame={} ptsMs={} cutCandidate={} cadenceBreak={} sad={} histogramDistance={}",
                 realFrameIndex_,ptsMs,analysis.isSceneCut,analysis.isCadenceBreak,analysis.sadScore,analysis.histogramDistance));
@@ -5462,7 +5644,10 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             beauty::FaceTracker::Frame frameFaces;
             frameFaces.source=faces;frameFaces.width=srcW_;frameFaces.height=srcH_;frameFaces.hdr=desc_.hdrWorking();
             frameFaces.slot=slot;frameFaces.frameId=sourceFrameId;frameFaces.ptsMs=ptsMs;frameFaces.reset=reset;
+            // Test hook: a reset found only by the scene analysis leaves the faces alone (live GPU capture has no cut detection).
+            if(!swapSceneCutReset_&&sceneOnlyReset)frameFaces.reset=false;
             frameFaces.still=desc_.stillImage;
+            frameFaces.swapDetail=swapAnyActive();
             if(!faceTracker_->record(list,tracker_,frameFaces)){
                 if(!beautyDetectFailureLogged_)veyra::log::error("beauty-detect","face tracking could not be recorded; beauty nodes keep the last faces");
                 beautyDetectFailureLogged_=true;
@@ -5475,7 +5660,10 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 faceTracker_->setSwapReadback(true);
                 if (!ensureSwapPack()) faceTracker_->setSwapReadback(false);
                 else {
-                    updateSwapGate(list, faces, srcW_, srcH_, ptsMs, slot);
+                    // A target profile and the GPU recognizer: the target decision;
+                    // otherwise the legacy gate.
+                    if (swapTargetUsable()) updateSwapTarget(list, faces, srcW_, srcH_, ptsMs, slot, frameFaces.reset);
+                    else { swapTargetActive_ = false; updateSwapGate(list, faces, srcW_, srcH_, ptsMs, slot); }
                     // Swap engine: align/pack/light on this list; the network
                     // starts on its own queue after this list is submitted
                     // (realtime: used from the frame it finishes; offline and
@@ -8048,6 +8236,8 @@ void EnhanceGraph::shutdown()
     flushSwapLooks(true);swapLooks_.clear();swapLooksFile_.clear();swapHandoffs_=0;swapIdentityResults_=0;swapLockedSinceId_=0;
     swapLastEvalPtsMs_=-1e9;swapLockedSlot_=-1;swapLockedId_=0;swapEngineLockedId_=0;swapLockedIdentity_=-1;
     swapIdentityCache_.clear();swapGate_.reset();
+    swapProfile_.reset();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
+    swapTargetLastFrame_=UINT64_MAX;swapTargetProbes_=0;swapTargetLockLostPts_=-1e300;swapIdRequest_={};swapSnapAge_=-1;swapTargetActive_=false;
     for(auto& roi:swapRois_){roi.readback.Reset();roi.pending=false;}swapRoiNext_=0;
     beautyNodesActive_=beautyOriginalValid_=beautyDetectFailureLogged_=false;beautyNotice_.clear();
     sourcePostOutput_=nullptr;

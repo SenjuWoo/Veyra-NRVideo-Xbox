@@ -4,8 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace veyra::beauty {
@@ -21,6 +23,16 @@ struct FaceSwapProfile {
     float margin = 0.05f;   // positive - negative needed for strong / accept
     float alike = 0.45f;    // negative score that marks a known look-alike
 };
+
+// Profile file (target.vprof in a pack directory, next to pack.txt), packed
+// little-endian: "VPRF", u32 version (1), u32 positives, u32 negatives, f32
+// strong, accept, reject, margin, alike, then the positive and the negative
+// embeddings, 512 f32 each. Strict load: magic, version, counts (positives
+// 1..4096, negatives 0..4096), the exact file size and finite values are
+// checked; every embedding is re-normalized to unit length (a zero one rejects
+// the file).
+bool loadFaceSwapProfile(const std::filesystem::path& path, FaceSwapProfile& out, std::string& error);
+bool saveFaceSwapProfile(const std::filesystem::path& path, const FaceSwapProfile& profile, std::string& error);
 
 // One recognizer result for one track.
 struct FaceSwapObservation {
@@ -86,6 +98,8 @@ public:
     void schedule(std::span<const uint32_t> present, double ptsMs, size_t budget, std::vector<uint32_t>& out) const;
     uint32_t newestKnownId() const { return newestId_; }   // highest track id seen by observe()/update(); 0 after reset()
     float evidence(uint32_t trackId) const;                // 0 for unknown tracks
+    // The track's last positive score; false when it was never scored (diagnostics).
+    bool lastScore(uint32_t trackId, float& positive) const;
 
 private:
     struct Track {

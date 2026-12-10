@@ -15,6 +15,7 @@
 #include "veyra/beauty/FaceSwapScorer.h"
 #include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapEngine.h"
+#include "veyra/beauty/FaceSwapTarget.h"
 #include "veyra/pipeline/NrInstance.h"
 #include "veyra/pipeline/ResolutionPlan.h"
 #include "veyra/pipeline/SmartSr.h"
@@ -1062,11 +1063,23 @@ public:
     // gate itself refreshes every 250-500 ms of media time), the gate's lock and
     // the engine state after the last frame. engineRan: the engine was invoked
     // for the last frame (its aligned / face-ready / locked id are stale otherwise).
+    // With a target profile and the GPU recognizer (FaceSwapTarget path) the
+    // identity of a track is its last positive score, `evidence` its evidence,
+    // and the frame also reports the decision, the snapshot age (frames between
+    // the tracker snapshot used and this frame, -1 when it was discarded as
+    // older than the last tracker reset) and the recognizer results applied in
+    // this frame.
     struct SwapDebugTrack {
         uint32_t id = 0;
         float cx = 0, cy = 0, hw = 0, hh = 0, score = 0, presence = 0, yaw = 0, pitch = 0, identity = -1.0f;
         bool identityKnown = false, mesh = false;
         float meshScore = 0;
+        float evidence = 0;
+    };
+    struct SwapDebugObservation {
+        uint32_t id = 0;
+        float positive = -1.0f, negative = 0.0f, norm = 0.0f, sharpness = 0.0f, eyeRatio = 0.0f, facePx = 0.0f;
+        int verdict = 0;   // beauty::FaceSwapVerdict in enum order
     };
     struct SwapDebug {
         std::vector<SwapDebugTrack> tracks;
@@ -1077,8 +1090,16 @@ public:
         uint64_t networkRuns = 0, identityRuns = 0;
         float visibility = -1.0f;
         bool packOk = false, engineReady = false;
+        bool targetActive = false;
+        int targetState = 0;   // beauty::FaceSwapTargetState in enum order
+        float targetEvidence = 0.0f, targetScore = -1.0f, targetBest = -1.0f;
+        int snapAge = -1;
+        std::vector<SwapDebugObservation> observations;
     };
     SwapDebug swapDebug() const;
+    // Tests: scene cuts the graph finds reset the face tracker (default). Off
+    // measures the live GPU-capture path, which has no cut detection.
+    void setBeautySceneCutReset(bool on) { swapSceneCutReset_ = on; }
     bool beautyDetectorReady() const { return faceTracker_&&faceTracker_->ready(); }
     uint32_t beautyFaceCount() const { return faceTracker_?faceTracker_->faceCount():0; }
     uint64_t beautyDetections() const { return faceTracker_?faceTracker_->detections():0; }
@@ -1501,6 +1522,30 @@ private:
     }
     bool ensureSwapPack();
     void updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs, uint32_t slot);
+    // Who to swap, from a target profile (FaceSwapTarget): replaces the gate
+    // above while a profile is loaded and the recognizer runs on the GPU.
+    // Recognizer requests name track ids; the GPU cuts and aligns the crops in
+    // the frame itself from the detector's own points (FaceSwapEngine track
+    // requests), and results come back describing themselves.
+    void updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs,
+                          uint32_t slot, bool trackerReset);
+    bool swapTargetUsable() const { return swapProfile_ && swapEngineCreated_ && swapEngine_.identityTracksReady(); }
+    std::shared_ptr<const beauty::FaceSwapProfile> swapProfile_;   // the pack's identity reference (null: legacy gate)
+    beauty::FaceSwapTarget swapTarget_{};
+    const beauty::FaceSwapProfile* swapTargetProfile_ = nullptr;    // profile swapTarget_ was last given
+    uint64_t swapTargetEpoch_ = 0;            // bumped by every reset; requests of an older epoch are dropped
+    uint64_t swapTargetLastFrame_ = UINT64_MAX;   // realFrameIndex_ of the last updateSwapTarget (a gap = swap toggled on)
+    uint32_t swapTargetProbes_ = 0;           // empty-list requests left after the last reset
+    double swapTargetLockLostPts_ = -1e300;   // when the lock last ended because its track disappeared
+    struct SwapIdentityRequest { bool valid = false; uint64_t epoch = 0; double ptsMs = 0.0; };
+    SwapIdentityRequest swapIdRequest_{};     // the one recognizer request in flight
+    beauty::FaceSwapTargetDecision swapTargetDecision_{};
+    std::vector<SwapDebugObservation> swapObservations_;   // applied in the last frame (<= kIdentityBatch)
+    int swapSnapAge_ = -1;
+    double swapTargetLogPts_ = -1e300;
+    float swapTargetLogBest_ = -2.0f;
+    bool swapTargetActive_ = false;           // the last frame decided with FaceSwapTarget
+    bool swapSceneCutReset_ = true;
     void applySwapTarget(BeautyPass& pass);
     float swapShapeStrength_ = -1.0f;   // test override of the head-shape gain (< 0: none)
     float swapShapeEnv_ = -2.0f;        // VEYRA_FACE_SWAP_SHAPE (-2 unread, -1 unset)

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <utility>
 
 namespace veyra::beauty {
@@ -199,6 +201,115 @@ void FaceSwapTarget::schedule(std::span<const uint32_t> present, double ptsMs, s
 float FaceSwapTarget::evidence(uint32_t trackId) const {
     const Track* t = find(trackId);
     return t ? t->e : 0.0f;
+}
+
+bool FaceSwapTarget::lastScore(uint32_t trackId, float& positive) const {
+    const Track* t = find(trackId);
+    if (!t || !t->scored) return false;
+    positive = t->sp;
+    return true;
+}
+
+namespace {
+constexpr char kProfileMagic[4] = {'V', 'P', 'R', 'F'};
+constexpr uint32_t kProfileVersion = 1;
+constexpr uint32_t kProfileMaxCount = 4096;
+constexpr size_t kProfileHeader = 36;
+constexpr size_t kEmbeddingBytes = 512 * sizeof(float);
+
+template <typename T> T readLe(const uint8_t* p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));   // x64 is little-endian like the file
+    return v;
+}
+template <typename T> void writeLe(std::vector<uint8_t>& out, T v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), p, p + sizeof(T));
+}
+} // namespace
+
+bool loadFaceSwapProfile(const std::filesystem::path& path, FaceSwapProfile& out, std::string& error) {
+    const std::string name = path.filename().string();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) { error = name + ": cannot read (" + ec.message() + ")"; return false; }
+    // The largest valid file: both galleries at their cap.
+    if (size < kProfileHeader || size > kProfileHeader + size_t(2) * kProfileMaxCount * kEmbeddingBytes) {
+        error = name + ": size " + std::to_string(size) + " is not a profile";
+        return false;
+    }
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (!in || !in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) {
+            error = name + ": read failed";
+            return false;
+        }
+    }
+    if (std::memcmp(data.data(), kProfileMagic, 4) != 0) { error = name + ": not a VPRF profile"; return false; }
+    const uint32_t version = readLe<uint32_t>(&data[4]);
+    if (version != kProfileVersion) { error = name + ": unsupported version " + std::to_string(version); return false; }
+    const uint32_t nP = readLe<uint32_t>(&data[8]), nN = readLe<uint32_t>(&data[12]);
+    if (nP == 0 || nP > kProfileMaxCount || nN > kProfileMaxCount) {
+        error = name + ": gallery sizes " + std::to_string(nP) + " / " + std::to_string(nN) + " out of range";
+        return false;
+    }
+    if (data.size() != kProfileHeader + (size_t(nP) + nN) * kEmbeddingBytes) {
+        error = name + ": size " + std::to_string(data.size()) + " does not match " + std::to_string(nP) + " + " + std::to_string(nN) + " embeddings";
+        return false;
+    }
+    FaceSwapProfile profile;
+    float* thresholds[] = {&profile.strong, &profile.accept, &profile.reject, &profile.margin, &profile.alike};
+    for (size_t i = 0; i < 5; ++i) {
+        *thresholds[i] = readLe<float>(&data[16 + i * 4]);
+        if (!std::isfinite(*thresholds[i])) { error = name + ": non-finite threshold"; return false; }
+    }
+    const uint8_t* p = &data[kProfileHeader];
+    const auto readGallery = [&](uint32_t count, std::vector<FaceSwapEmbedding>& gallery) {
+        gallery.resize(count);
+        for (auto& e : gallery) {
+            FaceSwapEmbedding raw;
+            std::memcpy(raw.data(), p, kEmbeddingBytes);
+            p += kEmbeddingBytes;
+            if (!faceSwapNormalize(raw, e)) return false;   // non-finite or zero
+        }
+        return true;
+    };
+    if (!readGallery(nP, profile.positive) || !readGallery(nN, profile.negative)) {
+        error = name + ": an embedding is zero or not finite";
+        return false;
+    }
+    out = std::move(profile);
+    return true;
+}
+
+bool saveFaceSwapProfile(const std::filesystem::path& path, const FaceSwapProfile& profile, std::string& error) {
+    if (profile.positive.empty() || profile.positive.size() > kProfileMaxCount || profile.negative.size() > kProfileMaxCount) {
+        error = "profile gallery sizes out of range";
+        return false;
+    }
+    std::vector<uint8_t> data;
+    data.reserve(kProfileHeader + (profile.positive.size() + profile.negative.size()) * kEmbeddingBytes);
+    data.insert(data.end(), kProfileMagic, kProfileMagic + 4);
+    writeLe(data, kProfileVersion);
+    writeLe(data, uint32_t(profile.positive.size()));
+    writeLe(data, uint32_t(profile.negative.size()));
+    for (float v : {profile.strong, profile.accept, profile.reject, profile.margin, profile.alike}) {
+        if (!std::isfinite(v)) { error = "profile threshold not finite"; return false; }
+        writeLe(data, v);
+    }
+    for (const auto* gallery : {&profile.positive, &profile.negative})
+        for (const FaceSwapEmbedding& e : *gallery) {
+            FaceSwapEmbedding unit;
+            if (!faceSwapNormalize(e, unit)) { error = "profile embedding zero or not finite"; return false; }
+            for (float v : unit) writeLe(data, v);
+        }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out || !out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()))) {
+        error = path.filename().string() + ": write failed";
+        return false;
+    }
+    return true;
 }
 
 } // namespace veyra::beauty
