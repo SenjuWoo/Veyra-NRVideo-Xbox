@@ -22,10 +22,13 @@
 //   swap              targeted face swap: the enrolled Lucia locks and is replaced,
 //                     a different woman never locks (env images, see swapCase)
 //   timing-*          GPU milliseconds of the node and of the shared detection
+//   swap-footage      opt-in harness: a real clip (VEYRA_FOOTAGE_CLIP) through the swap,
+//                     one JSON line per frame of what the pipeline decided (see swapFootageCase)
 // VEYRA_BEAUTY_GPU_DEBUG=1 enables the D3D12 debug layer and fails on its errors.
 #include "veyra/pipeline/EnhanceGraph.h"
 #include "veyra/beauty/OrtRuntime.h"
 #include "veyra/beauty/FaceSwapGate.h"
+#include "veyra/beauty/FaceSwapModels.h"
 #include "veyra/engine/GraphDescription.h"
 #include "veyra/engine/EffectChain.h"
 #include "veyra/gfx/CommandSlotRing.h"
@@ -34,6 +37,8 @@
 #include <d3d12sdklayers.h>
 #include <DirectXPackedVector.h>
 #include <objbase.h>
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -46,9 +51,11 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 extern "C" {
 #include <libavutil/frame.h>
@@ -232,6 +239,7 @@ struct Gpu {
     std::unique_ptr<pipeline::EnhanceGraph> graph = std::make_unique<pipeline::EnhanceGraph>(ctx, ring);
     pipeline::EnhanceGraphDesc desc;
     bool up = false, debug = std::getenv("VEYRA_BEAUTY_GPU_DEBUG") != nullptr;
+    bool realtime = false;   // the next start() builds a realtime-preview graph (async swap network, like the live app)
     uint64_t frameId = 0;
     std::string error;
     bool start(const engine::EnhancementSettings& settings, unsigned w, unsigned h, bool hdr, bool still = true,
@@ -250,7 +258,7 @@ struct Gpu {
         engine::StageRequest request; request.width = w; request.height = h; request.stillImage = still;
         request.nodeOrder = order; request.exportJob = exportJob;
         engine::describeStages(request, settings, desc);
-        desc.stillImage = still;
+        desc.stillImage = still; desc.realtimePreview = realtime;
         if (!model.empty()) desc.beautyModelPath = model;
         if (!desc.fixedExecutionPlanError.empty()) { error = desc.fixedExecutionPlanError; std::cout << "plan error: " << error << std::endl; return false; }
         frameId = 0;
@@ -2031,6 +2039,227 @@ int swapBenchCase() {
     return finish(*gpu, "swap-bench");
 }
 
+// ---- footage harness -------------------------------------------------------------------
+// Measurement only (opt-in, never judges quality; fails only when the pipeline
+// cannot run): a real clip, decoded by ffmpeg into RGBA frames at the media
+// rate, frame by frame through tracker -> identity -> gate -> engine -> node.
+// One JSON line per frame (header line first) for an offline scorer.
+//   VEYRA_FOOTAGE_CLIP      video (required; NOT RUN without it)
+//   VEYRA_FOOTAGE_OUT       JSONL (default <output-dir>\swap-footage.jsonl)
+//   VEYRA_FOOTAGE_FPS       30          VEYRA_FOOTAGE_SIZE  2560x1440
+//   VEYRA_FOOTAGE_START / VEYRA_FOOTAGE_DURATION   seconds (optional)
+//   VEYRA_FOOTAGE_REALTIME  1: realtime-preview graph (async network) paced to the
+//                           wall clock; 0 (default): unpaced, same-frame network
+//   VEYRA_FOOTAGE_DUMP_EVERY  N > 0: every Nth output at half size, footage-frames\f<i>.jpg
+//   VEYRA_FOOTAGE_MATCH     identity threshold (default: the pack's, as the app adopts it)
+// The first frame is a reset, no later ones: cuts are the pipeline's to find.
+// The engine is loaded (warm) before the second frame, so runs are comparable.
+std::wstring wideEnv(const wchar_t* name) {
+    wchar_t value[32768]{};
+    const DWORD n = GetEnvironmentVariableW(name, value, DWORD(std::size(value)));
+    return n && n < std::size(value) ? std::wstring(value, n) : std::wstring();
+}
+std::string utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(size_t(std::max(n, 0)), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+std::string jsonText(const std::string& s) {
+    std::string o = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if (uint8_t(c) < 0x20) o += std::format("\\u{:04x}", unsigned(uint8_t(c)));
+        else o += c;
+    }
+    return o + "\"";
+}
+std::string json4(double v) { return std::isfinite(v) ? std::format("{:.4f}", v) : std::string("null"); }
+// First output line of a shell command ("" when it fails).
+std::string commandLine(const std::string& cmd) {
+    FILE* p = _popen(cmd.c_str(), "r");
+    if (!p) return {};
+    char buf[256]{};
+    std::string out = std::fgets(buf, sizeof(buf), p) ? std::string(buf) : std::string();
+    while (std::fgets(buf, sizeof(buf), p)) {}
+    _pclose(p);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+// The source tree's commit (this file's checkout), "+dirty" with tracked edits.
+std::string sourceCommit() {
+    if (const char* v = std::getenv("VEYRA_FOOTAGE_COMMIT"); v && *v) return v;
+    std::error_code ec;
+    const fs::path dir = fs::path(__FILE__).parent_path();
+    if (!fs::is_directory(dir, ec)) return {};
+    const std::string git = "git -C \"" + dir.string() + "\" ";
+    std::string sha = commandLine(git + "rev-parse --short HEAD 2>nul");
+    if (!sha.empty() && !commandLine(git + "status --porcelain --untracked-files=no 2>nul").empty()) sha += "+dirty";
+    return sha;
+}
+
+int swapFootageCase() {
+    const std::wstring clip = wideEnv(L"VEYRA_FOOTAGE_CLIP");
+    if (clip.empty()) { std::printf("NOT RUN swap-footage: VEYRA_FOOTAGE_CLIP not set\n"); return finish(*std::make_unique<Gpu>(), "swap-footage"); }
+    if (!swapInputs("swap-footage")) return finish(*std::make_unique<Gpu>(), "swap-footage");
+    std::error_code ec;
+    const bool clipOk = fs::is_regular_file(clip, ec);
+    check(clipOk, "swap-footage: clip exists (" + utf8(clip) + ")");
+    const auto num = [](const char* name, double fallback) { const char* v = std::getenv(name); return v && *v ? std::atof(v) : fallback; };
+    const double fps = num("VEYRA_FOOTAGE_FPS", 30.0), start = num("VEYRA_FOOTAGE_START", -1.0), duration = num("VEYRA_FOOTAGE_DURATION", -1.0);
+    const bool realtime = num("VEYRA_FOOTAGE_REALTIME", 0.0) == 1.0;
+    const int dumpEvery = int(num("VEYRA_FOOTAGE_DUMP_EVERY", 0.0));
+    unsigned w = 2560, h = 1440;
+    if (const char* v = std::getenv("VEYRA_FOOTAGE_SIZE"); v && *v && std::sscanf(v, "%ux%u", &w, &h) != 2) w = h = 0;
+    const bool sizeOk = w >= 64 && h >= 64 && w <= 7680 && h <= 4320 && !(w & 1) && !(h & 1);
+    check(sizeOk && fps > 0.0 && fps <= 240.0, std::format("swap-footage: frame size {}x{} and rate {:.3f}", w, h, fps));
+    auto gpu = std::make_unique<Gpu>();
+    if (!clipOk || !sizeOk || !(fps > 0.0 && fps <= 240.0)) return finish(*gpu, "swap-footage");
+    const fs::path outPath = wideEnv(L"VEYRA_FOOTAGE_OUT").empty() ? gOut / "swap-footage.jsonl" : fs::path(wideEnv(L"VEYRA_FOOTAGE_OUT"));
+    const fs::path frameDir = gOut / "footage-frames";
+    if (dumpEvery > 0) fs::create_directories(frameDir, ec);
+    if (outPath.has_parent_path()) fs::create_directories(outPath.parent_path(), ec);
+
+    // Same swap setup as swapCase, at the threshold the app adopts on a pack pick.
+    auto settings = swapSettingsFor(true);
+    const std::string packName = settings.beautyDetection.swapPackName();
+    if (const char* v = std::getenv("VEYRA_FOOTAGE_MATCH"); v && *v) settings.beauty.swapMatch = float(std::atof(v));
+    else {
+        beauty::FaceSwapPack pack;
+        std::string packError;
+        if (beauty::loadFaceSwapPack(beauty::faceSwapPackRoot() / packName, pack, packError))
+            settings.beauty.swapMatch = std::clamp(pack.defaultMatch, 0.05f, 0.95f);
+        else std::printf("WARN swap-footage: pack '%s' not readable (%s); match stays %.3f\n", packName.c_str(), packError.c_str(), settings.beauty.swapMatch);
+    }
+    gpu->realtime = realtime;
+    const bool started = gpu->start(settings, w, h, false, false);
+    check(started, "swap-footage: swap graph starts");
+    if (!started) return finish(*gpu, "swap-footage");
+
+    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+    check(bool(out), "swap-footage: JSONL opens (" + outPath.string() + ")");
+    if (!out) return finish(*gpu, "swap-footage");
+    out << std::format("{{\"header\":1,\"clip\":{},\"fps\":{},\"width\":{},\"height\":{},\"realtime\":{},\"pack\":{},\"match\":{},\"commit\":{}}}\n",
+                       jsonText(utf8(clip)), json4(fps), w, h, realtime ? 1 : 0, jsonText(packName), json4(settings.beauty.swapMatch),
+                       jsonText(sourceCommit()));
+
+    // ffmpeg -> fixed-size RGBA frames on a binary pipe (one frame in memory).
+    std::wstring cmd = L"ffmpeg -v error -nostdin";
+    if (start >= 0.0) cmd += std::format(L" -ss {:.3f}", start);
+    cmd += L" -i \"" + clip + L"\"";
+    if (duration > 0.0) cmd += std::format(L" -t {:.3f}", duration);
+    cmd += std::format(L" -vf fps={},scale={}:{}:flags=bicubic -f rawvideo -pix_fmt rgba -", fps, w, h);
+    std::printf("swap-footage: %s\n", utf8(cmd).c_str());
+    FILE* pipe = _wpopen(cmd.c_str(), L"rb");
+    check(pipe != nullptr, "swap-footage: ffmpeg starts");
+    if (!pipe) return finish(*gpu, "swap-footage");
+    _setmode(_fileno(pipe), _O_BINARY);
+    AVFrame* frame = av_frame_alloc();
+    if (frame) {
+        frame->format = AV_PIX_FMT_RGBA; frame->width = int(w); frame->height = int(h);
+        frame->color_range = AVCOL_RANGE_JPEG; frame->color_trc = AVCOL_TRC_IEC61966_2_1; frame->colorspace = AVCOL_SPC_RGB;
+        if (av_frame_get_buffer(frame, 32) < 0) av_frame_free(&frame);
+    }
+    const auto readFrame = [&] {
+        for (unsigned y = 0; y < h; ++y)
+            if (std::fread(frame->data[0] + size_t(y) * frame->linesize[0], 1, size_t(w) * 4, pipe) != size_t(w) * 4) return false;
+        return true;
+    };
+
+    const double frameMs = 1000.0 / fps;
+    uint64_t frames = 0, withTrack = 0, locked = 0, swapped = 0, acquisitions = 0, late = 0;
+    std::set<uint32_t> lockedIds;
+    uint32_t prevLocked = 0;
+    const bool allocated = frame != nullptr;
+    bool ok = allocated, warm = true;
+    double warmupMs = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto paceStart = t0;
+    sink::RgbaImage shot;
+    while (ok && readFrame()) {
+        const uint64_t f = frames;
+        if (realtime && f > 0) {
+            const auto due = paceStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(double(f - 1) * frameMs));
+            if (std::chrono::steady_clock::now() > due + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(frameMs))) ++late;
+            std::this_thread::sleep_until(due);
+        }
+        const double pts = double(f) * frameMs;
+        pipeline::EnhanceGraph::FrameOutputs outputs;
+        ok = gpu->graph->process(frame, pts, f == 0, outputs, f + 1);
+        // Unpaced: each frame completes before the next (tracker results one frame later, deterministic).
+        if (ok && !realtime) ok = gpu->ring.waitIdle();
+        if (!ok) { check(false, std::format("swap-footage: frame {} processed", f)); break; }
+        ++frames;
+        if (f == 0) {
+            // The network loads on a worker from the first frame: wait for it once.
+            const auto w0 = std::chrono::steady_clock::now();
+            while (gpu->graph->beautySwapLoading() && std::chrono::steady_clock::now() - w0 < std::chrono::seconds(90)) Sleep(20);
+            warm = !gpu->graph->beautySwapLoading();
+            warmupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+            std::printf("swap-footage: engine %s after %.0f ms\n", warm ? "loaded" : "still loading", warmupMs);
+            paceStart = std::chrono::steady_clock::now();
+        }
+        const auto d = gpu->graph->swapDebug();
+        std::string line = std::format("{{\"f\":{},\"pts\":{},\"tracks\":[", f, json4(pts));
+        for (size_t k = 0; k < d.tracks.size(); ++k) {
+            const auto& t = d.tracks[k];
+            line += std::format("{}{{\"id\":{},\"cx\":{},\"cy\":{},\"hw\":{},\"hh\":{},\"score\":{},\"presence\":{},\"yaw\":{},\"pitch\":{},\"mesh\":{},\"meshScore\":{},\"identity\":{}}}",
+                                k ? "," : "", t.id, json4(t.cx), json4(t.cy), json4(t.hw), json4(t.hh), json4(t.score), json4(t.presence), json4(t.yaw),
+                                json4(t.pitch), t.mesh ? 1 : 0, json4(t.meshScore), t.identityKnown ? json4(t.identity) : std::string("null"));
+        }
+        line += std::format("],\"locked\":{},\"lockedIdentity\":{},\"engineLocked\":{},\"aligned\":{},\"faceReady\":{},\"netRuns\":{},\"idRuns\":{},\"visibility\":{}}}\n",
+                            d.lockedId, json4(d.lockedIdentity), d.engineLockedId, d.aligned ? "true" : "false", d.faceReady ? "true" : "false",
+                            d.networkRuns, d.identityRuns, json4(d.visibility));
+        out << line;
+        if (frames % 30 == 0) out.flush();
+        withTrack += !d.tracks.empty();
+        locked += d.lockedId != 0;
+        swapped += d.lockedId != 0 && d.aligned && d.faceReady;
+        if (d.lockedId) lockedIds.insert(d.lockedId);
+        acquisitions += prevLocked == 0 && d.lockedId != 0;
+        prevLocked = d.lockedId;
+        if (dumpEvery > 0 && f % uint64_t(dumpEvery) == 0) {
+            auto* texture = gpu->graph->videoFrameResource(outputs.videoSlot);
+            const bool read = texture && (texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM ? sink::readRgba8(gpu->ctx, gpu->ring, texture, shot)
+                                                                                                    : gpu->readHalf(texture, shot));
+            to8bit(shot);
+            if (read && shot.pixels.size() == size_t(shot.width) * shot.height * 4) {
+                sink::RgbaImage half;
+                half.width = shot.width / 2; half.height = shot.height / 2; half.pixels.resize(size_t(half.width) * half.height * 4);
+                for (unsigned y = 0; y < half.height; ++y)
+                    for (unsigned x = 0; x < half.width; ++x)
+                        for (int c = 0; c < 4; ++c) {
+                            const auto at = [&](unsigned xx, unsigned yy) { return unsigned(shot.pixels[(size_t(yy) * shot.width + xx) * 4 + c]); };
+                            half.pixels[(size_t(y) * half.width + x) * 4 + c] = uint8_t((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4);
+                        }
+                const auto path = frameDir / std::format("f{}.jpg", f);
+                fs::remove(path, ec);
+                if (!sink::saveImage(path.wstring(), half, true, sink::ImageAlpha::Opaque)) std::printf("WARN could not save %s\n", path.string().c_str());
+            } else std::printf("WARN swap-footage: frame %llu not read back\n", static_cast<unsigned long long>(f));
+        }
+    }
+    const double wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    av_frame_free(&frame);
+    const int ffmpegExit = _pclose(pipe);
+    out.flush();
+    const bool written = bool(out);
+    out.close();
+    if (gpu->up) gpu->ring.waitIdle();
+    const double runMs = std::max(1.0, wallMs - warmupMs);
+    std::printf("METRIC case=swap-footage frames=%llu withTrack=%llu locked=%llu lockedSwapped=%llu distinctLocked=%zu acquisitions=%llu "
+                "wallMs=%.0f warmupMs=%.0f fps=%.2f realtime=%d late=%llu ffmpegExit=%d match=%.4f engine=\"%s\" out=%s\n",
+                static_cast<unsigned long long>(frames), static_cast<unsigned long long>(withTrack), static_cast<unsigned long long>(locked),
+                static_cast<unsigned long long>(swapped), lockedIds.size(), static_cast<unsigned long long>(acquisitions), wallMs, warmupMs,
+                double(frames) / (runMs / 1000.0), realtime ? 1 : 0, static_cast<unsigned long long>(late), ffmpegExit, settings.beauty.swapMatch,
+                gpu->graph->beautySwapEngine().c_str(), outPath.string().c_str());
+    check(allocated, "swap-footage: frame buffer allocated");
+    check(frames > 0, std::format("swap-footage: ffmpeg decoded frames (exit code {})", ffmpegExit));
+    check(ok && warm, "swap-footage: every frame ran through the pipeline with the engine loaded");
+    check(written, "swap-footage: JSONL written");
+    return finish(*gpu, "swap-footage");
+}
+
 struct Case { std::string name; std::function<int()> run; };
 std::vector<Case> cases() {
     std::vector<Case> c;
@@ -2060,6 +2289,7 @@ std::vector<Case> cases() {
     c.push_back({"tracking-enter", [] { return trackingEnterCase(); }});
     c.push_back({"swap-ab", [] { return swapAbCase(); }});
     c.push_back({"swap-ghost", [] { return swapGhostCase(); }});
+    c.push_back({"swap-footage", [] { return swapFootageCase(); }});
     c.push_back({"tune", [] { return tuneCase(); }});
     c.push_back({"timing-1080p", [] { return timingCase("timing-1080p", 1920, 1080); }});
     c.push_back({"timing-2160p", [] { return timingCase("timing-2160p", 3840, 2160); }});

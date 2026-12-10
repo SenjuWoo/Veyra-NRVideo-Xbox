@@ -1186,6 +1186,44 @@ void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resourc
     }
 }
 
+EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
+{
+    SwapDebug d;
+    d.lockedId = swapLockedId_;
+    d.lockedIdentity = swapLockedIdentity_;
+    d.packOk = swapPackOk_;
+    d.engineReady = swapEngineCreated_ && swapEngine_.ready();
+    // The frame path invokes the engine only with a pack, a ready engine and a lock.
+    d.engineRan = d.engineReady && swapPackOk_ && swapAnyActive() && swapLockedId_ != 0;
+    d.engineLockedId = d.engineRan ? swapEngine_.lockedTrack() : 0;
+    d.aligned = d.engineRan && swapEngine_.alignedThisFrame();
+    d.faceReady = d.engineRan && swapEngine_.faceReady();
+    d.networkRuns = swapEngine_.networkRuns();
+    d.identityRuns = swapEngine_.identityRuns();
+    d.visibility = swapEngine_.faceVisibility();
+    if (!faceTracker_) return d;
+    const auto& snaps = faceTracker_->tracks();
+    const auto& shapes = faceTracker_->shapesSnapshot();
+    d.tracks.reserve(snaps.size());
+    for (size_t i = 0; i < snaps.size(); ++i) {
+        const auto& s = snaps[i];
+        SwapDebugTrack t;
+        t.id = s.id; t.cx = s.cx; t.cy = s.cy; t.hw = s.hw; t.hh = s.hh; t.score = s.score; t.presence = s.presence;
+        const auto pose = swapPoseFromShapes(shapes, i);
+        t.yaw = pose.first; t.pitch = pose.second;
+        if (shapes.size() >= (i + 1) * 128) { t.mesh = shapes[i * 128][0] >= 0.5f; t.meshScore = shapes[i * 128][1]; }
+        // Same expiry as the gate's last evaluation (4 s of media time; the
+        // locked track keeps its score).
+        if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end() &&
+            (swapLastEvalPtsMs_ - it->second.ptsMs < 4000.0 || s.id == swapLockedId_)) {
+            t.identityKnown = true;
+            t.identity = it->second.score;
+        }
+        d.tracks.push_back(t);
+    }
+    return d;
+}
+
 void EnhanceGraph::applySwapTarget(BeautyPass& pass)
 {
     pass.setSwapTarget(swapLockedSlot_, swapEngineOn_);

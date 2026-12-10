@@ -1057,6 +1057,28 @@ public:
     double beautySwapRunMs() const { return swapEngine_.lastRunMs(); }
     beauty::FaceSwapEngine::DebugView beautySwapDebug() const { return swapEngine_.debugView(); }
     const beauty::FaceSwapEngine& beautySwapRuntime() const { return swapEngine_; }
+    // Read-only swap diagnostics (tests / footage harness): the tracker's last
+    // collected snapshot with the pose and cached identity the gate uses (the
+    // gate itself refreshes every 250-500 ms of media time), the gate's lock and
+    // the engine state after the last frame. engineRan: the engine was invoked
+    // for the last frame (its aligned / face-ready / locked id are stale otherwise).
+    struct SwapDebugTrack {
+        uint32_t id = 0;
+        float cx = 0, cy = 0, hw = 0, hh = 0, score = 0, presence = 0, yaw = 0, pitch = 0, identity = -1.0f;
+        bool identityKnown = false, mesh = false;
+        float meshScore = 0;
+    };
+    struct SwapDebug {
+        std::vector<SwapDebugTrack> tracks;
+        uint32_t lockedId = 0;
+        float lockedIdentity = -1.0f;
+        uint32_t engineLockedId = 0;
+        bool engineRan = false, aligned = false, faceReady = false;
+        uint64_t networkRuns = 0, identityRuns = 0;
+        float visibility = -1.0f;
+        bool packOk = false, engineReady = false;
+    };
+    SwapDebug swapDebug() const;
     bool beautyDetectorReady() const { return faceTracker_&&faceTracker_->ready(); }
     uint32_t beautyFaceCount() const { return faceTracker_?faceTracker_->faceCount():0; }
     uint64_t beautyDetections() const { return faceTracker_?faceTracker_->detections():0; }
