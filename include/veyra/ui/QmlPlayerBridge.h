@@ -443,18 +443,19 @@ class QmlPlayerBridge : public QObject {
     Q_PROPERTY(QString beautyStatus READ beautyStatus NOTIFY mediaStateChanged)
     // Targeted face-swap packs (donor faces) in the face-swap folder ([{id,label}]).
     Q_PROPERTY(QVariantList faceSwapPacks READ faceSwapPacks NOTIFY beautyChanged)
-    // Target profiles (who is replaced): the user's and the built-in ones ([{id,label}]).
+    // Target profiles (who is replaced): the built-in ones first (display name
+    // from the file name), then the user's ([{id,label}]).
     Q_PROPERTY(QVariantList faceSwapTargets READ faceSwapTargets NOTIFY beautyChanged)
-    // The native face builder (buildFaceSwapFace / buildFaceSwapTarget): the
-    // status line, whether a build runs, its progress 0..1 and the per-photo
-    // results ([{name, result, label, stored}]).
-    Q_PROPERTY(QString faceSwapEnrollStatus READ faceSwapEnrollStatus NOTIFY beautyChanged)
+    // The native face builder (buildFaceSwapFace / buildFaceSwapTarget): whether
+    // a build runs, its progress 0..1 and the per-photo results
+    // ([{name, result, label, stored}]).
     Q_PROPERTY(bool faceSwapBuilding READ faceSwapBuilding NOTIFY beautyChanged)
     Q_PROPERTY(double faceSwapBuildProgress READ faceSwapBuildProgress NOTIFY beautyChanged)
     Q_PROPERTY(QVariantList faceSwapBuildResults READ faceSwapBuildResults NOTIFY beautyChanged)
-    Q_PROPERTY(QString faceSwapTargetDir READ faceSwapTargetDir WRITE setFaceSwapTargetDir NOTIFY beautyChanged)
-    Q_PROPERTY(QString faceSwapSourceDir READ faceSwapSourceDir WRITE setFaceSwapSourceDir NOTIFY beautyChanged)
-    Q_PROPERTY(QString faceSwapPackName READ faceSwapPackName WRITE setFaceSwapPackName NOTIFY beautyChanged)
+    // The swap's status line (FaceSwapStatus.h): {state, text, action, progress,
+    // licence} plus matchApplies (the identity-match slider acts: the target is
+    // the donor pack's own data), modelsInstalled and modelBytes (still missing).
+    Q_PROPERTY(QVariantMap faceSwapStatus READ faceSwapStatus NOTIFY faceSwapStatusChanged)
     Q_PROPERTY(bool beautyAnyEnabled READ beautyAnyEnabled NOTIFY beautyChanged)
     Q_PROPERTY(bool videoDenoiseEnabled READ videoDenoiseEnabled WRITE setVideoDenoiseEnabled NOTIFY videoDenoiseChanged)
     Q_PROPERTY(QVariantMap videoDenoiseParams READ videoDenoiseParams NOTIFY videoDenoiseChanged)
@@ -1303,24 +1304,31 @@ public:
     Q_INVOKABLE bool setFaceSwapPack(const QString& name);
     QVariantList faceSwapTargets() const;
     Q_INVOKABLE bool setFaceSwapTarget(const QString& name);
-    QString faceSwapEnrollStatus() const;
     bool faceSwapBuilding() const;
     double faceSwapBuildProgress() const;
     QVariantList faceSwapBuildResults() const;
-    QString faceSwapTargetDir() const;
-    void setFaceSwapTargetDir(const QString& dir);
-    QString faceSwapSourceDir() const;
-    void setFaceSwapSourceDir(const QString& dir);
-    QString faceSwapPackName() const;
-    void setFaceSwapPackName(const QString& packName);
+    QVariantMap faceSwapStatus() const;
+    // File dialogs for the builder: several images, or one folder ("" / [] when cancelled).
+    Q_INVOKABLE QStringList pickFaceSwapPhotos(const QString& title);
     Q_INVOKABLE QString pickFaceSwapFolder(const QString& title);
+    // A free name for a new face (`target` false) or target from the photos'
+    // folder (a folder) or first file name: sanitised to [A-Za-z0-9_-], made
+    // unique with -2, -3, ...
+    Q_INVOKABLE QString suggestFaceSwapName(const QVariant& photos, bool target) const;
     // Native face builder on a worker thread. `photos`: a folder path, an image
-    // path or a list of image paths / URLs. The face becomes the pack `name`
-    // (then selected), the target the profile `name` (then selected); an
-    // existing one is replaced only with `replace`.
+    // path or a list of image paths / URLs (the first 256 by name are used). The
+    // face becomes the pack `name` (then selected), the target the profile
+    // `name` (then selected). Without `replace` an existing name is never
+    // replaced: the build takes the next free name (-2, -3, ...).
     Q_INVOKABLE bool buildFaceSwapFace(const QVariant& photos, const QString& name, bool replace = false);
     Q_INVOKABLE bool buildFaceSwapTarget(const QVariant& photos, const QString& name, bool replace = false);
     Q_INVOKABLE void cancelFaceSwapBuild();
+    // One-click model fetch (FaceSwapModelAssets.h) into the user data models
+    // folder: only the files no locator finds; started by the user only.
+    Q_INVOKABLE void downloadFaceSwapModels();
+    Q_INVOKABLE void cancelFaceSwapModelDownload();
+    // The model guide (publishers, sizes, licences) shipped beside the program.
+    Q_INVOKABLE bool openFaceSwapModelGuide();
     bool beautyAnyEnabled() const;
     // List group switch: every layer off, and on again the layers that were on.
     Q_INVOKABLE bool setAllBeautyEnabled(bool enabled);
@@ -1917,6 +1925,8 @@ signals:
     void videoDenoiseChanged();
     void antiAliasChanged();
     void beautyChanged();
+    // faceSwapStatus: the snapshot's swap state, a build, the selection or the model download changed.
+    void faceSwapStatusChanged();
     void colourParamsChanged();
     void protectionChanged();
     void nrStabilizerChanged();
@@ -1945,6 +1955,8 @@ private:
     void emitParameterChanged(void (QmlPlayerBridge::*group)(), bool wasValid);
     // buildFaceSwapFace / buildFaceSwapTarget: decode and build on the worker.
     bool startFaceSwapBuild(const QVariant& photos, const QString& name, bool replace, bool target);
+    // The finished build's sentence (status line) until the next action.
+    void setFaceSwapBuildResult(const QString& text, bool failed);
     void logShortcuts();
     // The recording settings both recorders follow, and the replay buffer
     // armed (or not) with them; its state for the interface.

@@ -20,7 +20,7 @@ namespace veyra::beauty {
 // caller's), the recognizer through ONNX Runtime on the CPU. Never call it on
 // the playback thread: it waits for its GPU work.
 //
-// Per photo: the largest face; the alignment of scripts/face-swap/enroll.py
+// Per photo: the largest face; the pack alignment (the one older packs used)
 // (a square of kFaceSwapCropScale x the box's long side around the box centre,
 // the eye line level; the FFHQ-aligned crop; the yaw / pitch proxies of the
 // box and the five points); the recognizer on the ArcFace 112 crop.

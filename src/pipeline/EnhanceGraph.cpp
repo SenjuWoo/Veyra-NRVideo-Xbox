@@ -196,7 +196,6 @@ EnhanceGraph::EnhanceGraph(gfx::D3D12DeviceContext& context, gfx::CommandSlotRin
 
 EnhanceGraph::~EnhanceGraph()
 {
-    flushSwapLooks(true);
     shutdown();
 }
 
@@ -699,8 +698,8 @@ bool EnhanceGraph::createBeauty(uint32_t parameter,uint32_t width,uint32_t heigh
 
 
 namespace {
-// Pose proxies for the swap gate from one slot's mesh outlines (the same
-// definition enroll.py uses with detector landmarks): yaw from the eye-line
+// Pose proxies (swap diagnostics) from one slot's mesh outlines (the same
+// definition the face builder uses with detector landmarks): yaw from the eye-line
 // midpoint against the contour box, pitch from the lips against the eye line,
 // both normalized by the contour size. (0, 0) without a usable mesh.
 std::pair<float, float> swapPoseFromShapes(const std::vector<std::array<float, 2>>& shapes, size_t slot) {
@@ -721,26 +720,6 @@ std::pair<float, float> swapPoseFromShapes(const std::vector<std::array<float, 2
     const float eyeX = (left.first + right.first) * 0.5f, eyeY = (left.second + right.second) * 0.5f;
     return {(eyeX - (minX + maxX) * 0.5f) / width, (lips.second - eyeY) / height};
 }
-
-float swapHalfToFloat(uint16_t h) {
-    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1fu;
-    const uint32_t frac = h & 0x3ffu;
-    uint32_t bits = sign;
-    if (exp == 0) {
-        if (frac == 0) return std::bit_cast<float>(bits);
-        float value = float(frac) / 1024.0f * 6.103515625e-5f;   // 2^-24 subnormal step
-        return sign ? -value : value;
-    }
-    if (exp == 31) {
-        bits |= 0x7f800000u | (frac << 13);
-        return std::bit_cast<float>(bits);
-    }
-    bits |= (exp + 112u) << 23 | (frac << 13);
-    return std::bit_cast<float>(bits);
-}
-
-uint32_t swapAlignUp(uint32_t value, uint32_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 
 // The swap network to use: VEYRA_SWAP_MODEL (a model label, file stem or family,
 // e.g. "hyperswap_1a_256", "inswapper"), else the pack's own choice, else the
@@ -789,10 +768,6 @@ bool EnhanceGraph::ensureSwapPack()
         for (const auto& warning : choice.warnings) log::warn("beauty-swap", "pack '" + name + "': " + warning);
         swapProfile_ = std::move(choice.profile);
         swapProfileFromPack_ = choice.fromPack;
-        swapIdentityRef_.clear();
-        for (const auto& entry : pack.entries)
-            if (entry.hasEmbedding) swapIdentityRef_.push_back(entry.embedding);
-        if (swapIdentityRef_.empty() && swapProfile_) swapIdentityRef_ = swapProfile_->positive;
         if (swapProfile_)
             log::info("beauty-swap", std::format("pack '{}': target profile from {}: {} positive, {} look-alike; strong {:.3f} accept {:.3f} "
                                                  "reject {:.3f} margin {:.3f} alike {:.3f}",
@@ -804,418 +779,18 @@ bool EnhanceGraph::ensureSwapPack()
             if (beautyNotice_.empty()) beautyNotice_ = L"定点换脸：没有目标脸资料，换脸不会锁定";
         }
     }
-    const bool identityMode = !swapIdentityRef_.empty() && swapScorer_.ensure();
-    if (!swapIdentityRef_.empty() && !identityMode)
-        log::warn("beauty-swap", "CPU identity scoring unavailable (" + swapScorer_.error() + "); only the GPU recognizer can lock the target");
-    flushSwapLooks(true);
     swapPack_ = std::move(pack);
     swapPackOk_ = true;
-    // Looks learned for this pack in earlier sessions (VEYRA_FACE_SWAP_LEARN=0
-    // turns learning and loading off).
-    {
-        char learnEnv[8] = {};
-        swapLearnEnabled_ = !(GetEnvironmentVariableA("VEYRA_FACE_SWAP_LEARN", learnEnv, sizeof(learnEnv)) && std::string(learnEnv) == "0");
-        swapLooksFile_ = swapLearnEnabled_ ? directory / "learned-looks.bin" : std::filesystem::path();
-        std::string looksError;
-        if (!swapLearnEnabled_) swapLooks_.clear();
-        else if (!swapLooks_.load(swapLooksFile_, looksError)) log::warn("beauty-swap", "learned looks ignored: " + looksError);
-        else if (swapLooks_.size()) log::info("beauty-swap", std::format("pack '{}': {} learned look(s) loaded", name, swapLooks_.size()));
-    }
     // The engine loads the network and the source identity on its worker; the
     // swap starts on the first frame after that finishes.
     if (swapEngineCreated_) swapEngine_.configure(std::format("{}#{}", name, generation), swapPack_, swapModelPreference(swapPack_));
-    swapGate_.reset();
     swapTargetProfile_ = nullptr;   // the target decision restarts on the new profile (updateSwapTarget)
-    swapIdentityCache_.clear();
     swapLockedSlot_ = -1; swapLockedId_ = 0; swapEngineLockedId_ = 0; swapLockedIdentity_ = -1;
-    swapLastEvalPtsMs_ = -1e9;
-    swapPrevLocked_ = {}; swapSceneChange_ = false; swapSceneChangeLeft_ = 0;
     log::info("beauty-swap", "pack '" + name + "' ready: " + std::to_string(swapPack_.entries.size()) + " entries, " +
                               std::to_string(swapPack_.size) + "x" + std::to_string(swapPack_.size) +
-                              ", identity=" + (!swapProfile_ ? "no target" : identityMode ? "arcface" : "gpu only") +
+                              ", identity=" + (!swapProfile_ ? "no target" : "gpu") +
                               ", engine=" + (swapEngineCreated_ ? "loading" : "unavailable"));
     return true;
-}
-
-void EnhanceGraph::flushSwapLooks(bool force)
-{
-    if (!swapLooks_.dirty() || swapLooksFile_.empty()) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (!force && now - swapLooksSaved_ < std::chrono::seconds(10)) return;
-    swapLooksSaved_ = now;
-    std::string error;
-    if (!swapLooks_.save(swapLooksFile_, error)) log::warn("beauty-swap", "learned looks not saved: " + error);
-}
-
-void EnhanceGraph::applySwapIdentity(uint32_t trackId, const std::array<float, 512>& raw, double ptsMs)
-{
-    beauty::FaceSwapEmbedding e{};
-    if (!beauty::faceSwapNormalize(raw, e)) return;
-    ++swapIdentityResults_;
-    const auto* settings = swapSettings();
-    const float threshold = settings ? settings->swapMatch : 0.45f;
-    const auto packScore = [&](const beauty::FaceSwapEmbedding& v) {
-        float best = -1.0f;
-        for (const auto& reference : swapIdentityRef_) best = std::max(best, beauty::faceSwapCosine(v, reference));
-        return best;
-    };
-    // Learned looks count from their own (tighter) floor; the pack keeps the
-    // user's threshold.
-    const float learnedFloor = std::max(threshold, beauty::FaceSwapLooks::kMatchFloor);
-    const auto referenceScore = [&](const beauty::FaceSwapEmbedding& v) {
-        const float learned = swapLooks_.best(v);
-        return std::max(packScore(v), learned >= learnedFloor ? learned : -1.0f);
-    };
-    const float pack = packScore(e);
-    const float learned = swapLooks_.best(e);
-    const bool locked = trackId != 0 && trackId == swapLockedId_;
-    // A backwards seek restarts the lock age instead of turning the guard off.
-    if (locked && swapLockedSinceId_ == trackId && ptsMs < swapLockedSincePts_) swapLockedSincePts_ = ptsMs;
-    const double lockedFor = locked && swapLockedSinceId_ == trackId ? ptsMs - swapLockedSincePts_ : -1.0;
-    // The paste mask's visible share belongs to the face the engine swaps.
-    float visibility = locked && swapEngineLockedId_ == trackId ? swapEngine_.faceVisibility() : -1.0f;
-    // A pose far from every enrolled one (a profile, looking up or down) gives
-    // the recognizer little to go on: its result is weighed like a half-covered
-    // face, so it neither unlocks the target nor is learned as a new look.
-    if (locked && swapPrevLocked_.id == trackId && !swapPack_.entries.empty()) {
-        float poseDistance = 0.0f;
-        beauty::pickFaceSwapEntry(swapPack_, swapPrevLocked_.yaw, swapPrevLocked_.pitch, poseDistance);
-        if (poseDistance > 0.25f) visibility = visibility < 0.0f ? 0.5f : std::min(visibility, 0.5f);
-    }
-    // Bounded history: long footage meets many NPC track ids. Entries not scored
-    // for 30 s of media time go (the locked track is rescored every 250 ms).
-    if (swapIdentityCache_.size() >= 32 && !swapIdentityCache_.count(trackId)) {
-        for (auto it = swapIdentityCache_.begin(); it != swapIdentityCache_.end();)
-            it = it->first != swapLockedId_ && std::fabs(ptsMs - it->second.ptsMs) > 30000.0 ? swapIdentityCache_.erase(it) : std::next(it);
-        while (swapIdentityCache_.size() >= 64) {
-            auto oldest = swapIdentityCache_.end();
-            for (auto it = swapIdentityCache_.begin(); it != swapIdentityCache_.end(); ++it)
-                if (it->first != swapLockedId_ && (oldest == swapIdentityCache_.end() || it->second.ptsMs < oldest->second.ptsMs)) oldest = it;
-            if (oldest == swapIdentityCache_.end()) break;
-            swapIdentityCache_.erase(oldest);
-        }
-    }
-    auto& entry = swapIdentityCache_[trackId];
-    const float before = entry.score;
-    const auto step = beauty::faceSwapIdentityStep(entry.evidence, e, referenceScore, pack, learned, threshold, visibility, lockedFor, ptsMs,
-                                                   swapSceneChangeLeft_ > 0, swapOtherFaces_);
-    if (locked && swapSceneChangeLeft_ > 0) --swapSceneChangeLeft_;
-    entry.ptsMs = ptsMs;
-    if (locked && !step.handoff) {
-        // Sticky while locked: a look change, a mask or bad light never
-        // unlocks the target; only a handoff does.
-        entry.score = std::max(before, entry.evidence.effective);
-    } else {
-        entry.score = entry.evidence.effective;
-    }
-    if (step.handoff) {
-        ++swapHandoffs_;
-        log::info("beauty-swap", std::format("locked track {} now shows someone else (score {:.3f}, chain {:.3f}, visible {:.2f}): unlocking",
-                                             trackId, entry.evidence.frame, step.chain, visibility));
-    }
-    if (step.learn && swapLearnEnabled_ && swapLooks_.learn(e, pack)) {
-        log::info("beauty-swap", std::format("learned a new look of the target: #{} (pack {:.3f}, chain {:.3f}, visible {:.2f})", swapLooks_.size(),
-                                             pack, step.chain, visibility));
-        flushSwapLooks(false);
-    }
-    static int scoredLogs = 0;
-    if (scoredLogs < 24) {
-        ++scoredLogs;
-        log::info("beauty-swap", std::format("identity scored: track={} frame={:.3f} template={:.3f} pack={:.3f} learned={:.3f} gate={:.3f}{}",
-                                             trackId, entry.evidence.frame, entry.evidence.aggregate, pack, learned, entry.score,
-                                             locked ? " (locked)" : ""));
-    }
-}
-
-void EnhanceGraph::updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs, uint32_t slot)
-{
-    if (!swapPackOk_ || !faceTracker_ || !source) return;
-    const auto* settings = swapSettings();
-    if (!settings) { swapLockedSlot_ = -1; return; }
-    // Recognizer on the GPU (network queue, 2 KB readback a frame or more
-    // later) once the engine has it; the CPU scorer until then or without it.
-    const bool gpuIdentity = swapEngineCreated_ && swapEngine_.identityReady();
-    if (swapEngineCreated_) {
-        std::vector<beauty::FaceSwapEngine::IdentityResult> results;
-        if (swapEngine_.takeIdentity(results))
-            for (const auto& r : results) applySwapIdentity(r.trackId, r.embedding, ptsMs);
-    }
-    flushSwapLooks(false);   // a look learned inside the 10 s throttle is written once it passes
-    const bool evalDue = ptsMs - swapLastEvalPtsMs_ >= (gpuIdentity ? 250.0 : 500.0);
-    std::vector<beauty::FaceSwapTrack> tracks;
-    if (evalDue) {
-        swapLastEvalPtsMs_ = ptsMs;
-        // Score the identity ROIs queued at the previous evaluation (copied at
-        // least 500 ms of media time ago; a stale score only delays a lock).
-        for (auto& roi : swapRois_) {
-            if (!roi.pending || !roi.readback) continue;
-            roi.pending = false;
-            void* mapped = nullptr;
-            D3D12_RANGE range{0, SIZE_T(roi.rowPitch) * roi.height};
-            if (FAILED(roi.readback->Map(0, &range, &mapped)) || !mapped) continue;
-            const auto* base = static_cast<const uint8_t*>(mapped);
-            const auto sample = [&](float x, float y, float rgb[3]) {
-                const float fx = std::clamp(x, 0.0f, float(roi.width - 1)), fy = std::clamp(y, 0.0f, float(roi.height - 1));
-                const int x0 = int(fx), y0 = int(fy);
-                const int x1 = std::min(x0 + 1, int(roi.width - 1)), y1 = std::min(y0 + 1, int(roi.height - 1));
-                const float tx = fx - float(x0), ty = fy - float(y0);
-                const auto px = [&](int xx, int yy, int channel) {
-                    const uint8_t* at = base + yy * roi.rowPitch + xx * roi.bytesPerPixel + channel * (roi.bytesPerPixel / 4);
-                    if (roi.bytesPerPixel == 16) {
-                        float v;
-                        std::memcpy(&v, at, 4);
-                        return v;
-                    }
-                    uint16_t hv;
-                    std::memcpy(&hv, at, 2);
-                    return swapHalfToFloat(hv);
-                };
-                for (int c = 0; c < 3; ++c) {
-                    const float top = px(x0, y0, c) * (1 - tx) + px(x1, y0, c) * tx;
-                    const float bottom = px(x0, y1, c) * (1 - tx) + px(x1, y1, c) * tx;
-                    rgb[c] = top * (1 - ty) + bottom * ty;
-                }
-            };
-            const float white = roi.hdr ? 80.0f / 203.0f : 1.0f;
-            std::array<uint8_t, 112 * 112 * 3> rgb{};
-            for (uint32_t vy = 0; vy < 112; ++vy) {
-                for (uint32_t vx = 0; vx < 112; ++vx) {
-                    const float px = roi.invM[0] * (float(vx) + 0.5f) + roi.invM[1] * (float(vy) + 0.5f) + roi.invM[4];
-                    const float py = roi.invM[2] * (float(vx) + 0.5f) + roi.invM[3] * (float(vy) + 0.5f) + roi.invM[5];
-                    float lin[3];
-                    sample(px - float(roi.left), py - float(roi.top), lin);
-                    for (int c = 0; c < 3; ++c) {
-                        const float disp = std::clamp(lin[c] * white, 0.0f, 1.0f);
-                        const float srgb = disp <= 0.0031308f ? disp * 12.92f : 1.055f * std::pow(disp, 1.0f / 2.4f) - 0.055f;
-                        rgb[(vy * 112 + vx) * 3 + c] = uint8_t(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
-                    }
-                }
-            }
-            D3D12_RANGE none{0, 0};
-            roi.readback->Unmap(0, &none);
-            std::array<float, 512> embedding{};
-            if (swapScorer_.embed(rgb.data(), embedding)) {
-                applySwapIdentity(roi.trackId, embedding, ptsMs);
-            } else {
-                static bool embedFailureLogged = false;
-                if (!embedFailureLogged) {
-                    embedFailureLogged = true;
-                    log::warn("beauty-swap", "identity embedding failed: " + swapScorer_.error());
-                }
-            }
-        }
-        const auto& snaps = faceTracker_->tracks();
-        tracks.reserve(snaps.size());
-        for (size_t i = 0; i < snaps.size(); ++i) {
-            const auto& s = snaps[i];
-            beauty::FaceSwapTrack track;
-            track.id = s.id; track.cx = s.cx; track.cy = s.cy; track.hw = s.hw; track.hh = s.hh;
-            track.score = s.score; track.presence = s.presence;
-            const auto pose = swapPoseFromShapes(faceTracker_->shapesSnapshot(), i);
-            track.yaw = pose.first; track.pitch = pose.second;
-            if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end()) {
-                // Scores expire after 4 s of media time so a better pose gets
-                // rescored (the locked track keeps its last score regardless).
-                if (ptsMs - it->second.ptsMs < 4000.0 || s.id == swapLockedId_) {
-                    track.identityKnown = true;
-                    track.identity = it->second.score;
-                }
-            }
-            tracks.push_back(track);
-        }
-        // Only an identity reference can name the target: without one (no target
-        // profile, no pack embeddings) or without a recognizer nothing locks.
-        const bool identityMode = !swapIdentityRef_.empty() && (swapScorer_.ready() || gpuIdentity);
-        swapGate_.configure(settings->swapMatch, true);
-        const uint32_t lockedBefore = swapLockedId_;
-        if (!identityMode) swapGate_.reset();
-        const auto decision = identityMode ? swapGate_.update(tracks, beautyMinConfidence()) : beauty::FaceSwapDecision{};
-        if (decision.slot >= 0 && lockedBefore == 0) {
-            log::info("beauty-swap", "target locked: id=" + std::to_string(decision.id) +
-                " identity=" + std::to_string(decision.identity));
-        }
-        if (decision.slot >= 0 && size_t(decision.slot) < tracks.size()) {
-            const auto& now = tracks[size_t(decision.slot)];
-            const auto& prev = swapPrevLocked_;
-            if (prev.id == now.id && prev.hw > 0.0f) {
-                const float ratio = now.hw / prev.hw;
-                if (std::fabs(now.cx - prev.cx) > prev.hw || std::fabs(now.cy - prev.cy) > prev.hh || ratio < 0.7f || ratio > 1.4f)
-                    swapSceneChange_ = true;
-            }
-            // A new lock is not a scene change by itself: the tracker restarts
-            // the same face under a new id (turns, blur), and judging its first
-            // results as after a cut unlocked it on a single bad score.
-            swapOtherFaces_ = false;
-            for (const auto& t : tracks)
-                if (t.id != now.id && t.presence >= 0.5f) swapOtherFaces_ = true;
-            for (const auto& t : tracks)
-                if (t.id != now.id && std::fabs(t.cx - now.cx) < 1.5f * (t.hw + now.hw) && std::fabs(t.cy - now.cy) < 1.5f * (t.hh + now.hh))
-                    swapSceneChange_ = true;
-            swapPrevLocked_ = now;
-            // The evidence window covers the next results (a handoff needs 2-3).
-            if (swapSceneChange_) { swapSceneChangeLeft_ = 4; swapSceneChange_ = false; }
-        } else {
-            swapPrevLocked_ = {};
-            swapOtherFaces_ = false;
-        }
-        if (decision.slot >= 0) {
-            swapLockedId_ = decision.id;
-            swapLockedIdentity_ = decision.identity;
-            if (swapLockedSinceId_ != decision.id) { swapLockedSinceId_ = decision.id; swapLockedSincePts_ = ptsMs; }
-        } else if (!swapGate_.locked()) {
-            swapLockedId_ = 0;
-            swapLockedIdentity_ = -1.0f;
-            swapLockedSinceId_ = 0;
-        }
-        swapBestIdentity_ = -1.0f;
-        for (const auto& t : tracks)
-            if (t.identityKnown) swapBestIdentity_ = std::max(swapBestIdentity_, t.identity);
-        if (identityMode && decision.slot < 0) {
-            // Live-tuning diagnostics: why the gate stays closed (score vs
-            // threshold, pose of the largest eligible track). Throttled to
-            // meaningful changes plus a slow heartbeat.
-            static float lastDiagScore = -2.0f;
-            static int diagEvals = 0;
-            if (std::fabs(swapBestIdentity_ - lastDiagScore) >= 0.02f || ++diagEvals >= 20) {
-                diagEvals = 0;
-                lastDiagScore = swapBestIdentity_;
-                float bestYaw = 0.0f, bestPitch = 0.0f, bestPresence = 0.0f;
-                float bestArea = -1.0f;
-                for (const auto& t : tracks) {
-                    const float area = t.hw * t.hh;
-                    if (area > bestArea) { bestArea = area; bestYaw = t.yaw; bestPitch = t.pitch; bestPresence = t.presence; }
-                }
-                log::info("beauty-swap", "gate open: tracks=" + std::to_string(tracks.size()) +
-                    " bestIdentity=" + std::to_string(swapBestIdentity_) +
-                    " threshold=" + std::to_string(settings->swapMatch) +
-                    " yaw=" + std::to_string(bestYaw) + " pitch=" + std::to_string(bestPitch) +
-                    " presence=" + std::to_string(bestPresence));
-            }
-        }
-        if (identityMode) {
-            // Queue identity crops. GPU recognizer: the locked track every
-            // evaluation (look changes, handoff guard), others when unscored
-            // or older than a second, up to the batch. CPU scorer: tracks
-            // without a score, at most two in flight, largest first.
-            std::vector<int> order;
-            for (int i = 0; i < int(tracks.size()); ++i) {
-                const auto& t = tracks[size_t(i)];
-                if (t.presence < 0.5f || std::fabs(t.yaw) > 0.85f || std::fabs(t.pitch) > 0.85f) continue;
-                if (gpuIdentity) {
-                    const auto it = swapIdentityCache_.find(t.id);
-                    const bool stale = it == swapIdentityCache_.end() || ptsMs - it->second.ptsMs >= 1000.0;
-                    if (t.id != swapLockedId_ && t.identityKnown && !stale) continue;
-                } else {
-                    if (t.identityKnown) continue;
-                    bool pending = false;
-                    for (const auto& roi : swapRois_) if (roi.pending && roi.trackId == t.id) pending = true;
-                    if (pending) continue;
-                }
-                order.push_back(i);
-            }
-            std::sort(order.begin(), order.end(), [&](int a, int b) {
-                const auto& ta = tracks[size_t(a)];
-                const auto& tb = tracks[size_t(b)];
-                if ((ta.id == swapLockedId_) != (tb.id == swapLockedId_)) return ta.id == swapLockedId_;
-                if (ta.identityKnown != tb.identityKnown) return !ta.identityKnown;
-                return ta.hw * ta.hh > tb.hw * tb.hh;
-            });
-            // Template alignment: similarity fit live5 -> ArcFace 112 template,
-            // inverted for sampling (crop px -> frame px).
-            const auto cropTransform = [&](int index, std::array<float, 6>& invM, std::array<float, 6>& fwd) {
-                const auto& lmAll = faceTracker_->landmarksSnapshot();
-                if (lmAll.size() < (size_t(index) + 1) * 468) return false;
-                const std::vector<std::array<float, 2>> lmFace(lmAll.begin() + size_t(index) * 468,
-                                                               lmAll.begin() + (size_t(index) + 1) * 468);
-                std::array<std::array<float, 2>, 5> live5{};
-                if (!beauty::faceSwapLiveFive(lmFace, float(srcW), float(srcH), live5)) return false;
-                const auto tpl = beauty::faceSwapTemplate(112.0f);
-                const std::vector<std::array<float, 2>> dst5(tpl.begin(), tpl.end());
-                const std::vector<std::array<float, 2>> live5v(live5.begin(), live5.end());
-                if (!beauty::faceSwapFitSimilarity(live5v, dst5, fwd)) return false;
-                const float det = fwd[0] * fwd[3] - fwd[1] * fwd[2];
-                if (std::fabs(det) < 1e-12f) return false;
-                const float i00 = fwd[3] / det, i01 = -fwd[1] / det, i10 = -fwd[2] / det, i11 = fwd[0] / det;
-                invM = {i00, i01, i10, i11, -(i00 * fwd[4] + i01 * fwd[5]), -(i10 * fwd[4] + i11 * fwd[5])};
-                return true;
-            };
-            if (gpuIdentity) {
-                if (!swapEngine_.identityBusy()) {
-                    std::vector<beauty::FaceSwapEngine::IdentityCrop> crops;
-                    for (const int index : order) {
-                        if (crops.size() >= beauty::FaceSwapEngine::kIdentityBatch) break;
-                        beauty::FaceSwapEngine::IdentityCrop crop;
-                        std::array<float, 6> fwd{};
-                        if (!cropTransform(index, crop.invM, fwd)) continue;
-                        crop.trackId = snaps[size_t(index)].id;
-                        crops.push_back(crop);
-                    }
-                    if (!crops.empty())
-                        swapEngine_.recordIdentity(list, tracker_, source, srcW, srcH, desc_.hdrWorking() ? 80.0f / 203.0f : 1.0f,
-                                                   slot, crops);
-                }
-            } else {
-            const uint32_t bpp = source->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 16 : 8;
-            int queued = 0;
-            for (const int index : order) {
-                if (queued >= 2) break;
-                auto& roi = swapRois_[size_t(swapRoiNext_)];
-                swapRoiNext_ ^= 1;
-                if (roi.pending) continue;
-                const auto& s = snaps[size_t(index)];
-                std::array<float, 6> invM{}, fwd{};
-                if (!cropTransform(index, invM, fwd)) continue;
-                float sidePx = std::max(2.0f * s.hw * float(srcW), 2.0f * s.hh * float(srcH)) * beauty::kFaceSwapCropScale;
-                sidePx = std::min(sidePx * 1.25f, 640.0f);
-                const float centreX = s.cx * float(srcW), centreY = s.cy * float(srcH);
-                const int32_t left = std::clamp(int32_t(std::lround(centreX - sidePx * 0.5f)), 0, int32_t(srcW) - 1);
-                const int32_t top = std::clamp(int32_t(std::lround(centreY - sidePx * 0.5f)), 0, int32_t(srcH) - 1);
-                const uint32_t width = std::min(uint32_t(sidePx), srcW - uint32_t(left));
-                const uint32_t height = std::min(uint32_t(sidePx), srcH - uint32_t(top));
-                if (!width || !height) continue;
-                const uint32_t rowPitch = swapAlignUp(width * bpp, 256);
-                if (!roi.readback) {
-                    D3D12_HEAP_PROPERTIES hp{};
-                    hp.Type = D3D12_HEAP_TYPE_READBACK;
-                    D3D12_RESOURCE_DESC bd{};
-                    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    bd.Width = UINT64(640) * swapAlignUp(640 * 16, 256);
-                    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
-                    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                    if (FAILED(context_.device()->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&roi.readback)))) continue;
-                }
-                D3D12_TEXTURE_COPY_LOCATION dst{};
-                dst.pResource = roi.readback.Get();
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                dst.PlacedFootprint.Offset = 0;
-                dst.PlacedFootprint.Footprint = {source->GetDesc().Format, width, height, 1, rowPitch};
-                D3D12_TEXTURE_COPY_LOCATION src{};
-                src.pResource = source;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                src.SubresourceIndex = 0;
-                D3D12_BOX box{uint32_t(left), uint32_t(top), 0, uint32_t(left) + width, uint32_t(top) + height, 1};
-                tracker_.transition(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-                tracker_.transition(list, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                roi.left = uint32_t(left); roi.top = uint32_t(top); roi.width = width; roi.height = height;
-                roi.rowPitch = rowPitch; roi.bytesPerPixel = bpp; roi.trackId = s.id;
-                roi.invM = invM;
-                roi.hdr = desc_.hdrWorking();
-                roi.pending = true;
-                ++queued;
-            }
-            }
-        }
-    }
-    // The locked track's slot in the last collected snapshot: only scopes the
-    // restore/smoothing masks ("only the target"); the engine finds the face by
-    // id on the GPU in the frame itself.
-    swapLockedSlot_ = -1;
-    if (swapLockedId_ && faceTracker_) {
-        const auto& snaps = faceTracker_->tracks();
-        for (size_t i = 0; i < snaps.size(); ++i)
-            if (snaps[i].id == swapLockedId_) { swapLockedSlot_ = int(i); break; }
-    }
 }
 
 void EnhanceGraph::updateSwapTarget(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs,
@@ -1497,16 +1072,36 @@ EnhanceGraph::SwapDebug EnhanceGraph::swapDebug() const
             // Target decision: the track's last positive score and its evidence.
             t.identityKnown = swapTarget_.lastScore(s.id, t.identity);
             t.evidence = swapTarget_.evidence(s.id);
-        } else if (const auto it = swapIdentityCache_.find(s.id); it != swapIdentityCache_.end() &&
-            (swapLastEvalPtsMs_ - it->second.ptsMs < 4000.0 || s.id == swapLockedId_)) {
-            // Same expiry as the gate's last evaluation (4 s of media time; the
-            // locked track keeps its score).
-            t.identityKnown = true;
-            t.identity = it->second.score;
         }
         d.tracks.push_back(t);
     }
     return d;
+}
+
+EnhanceGraph::BeautySwapStatus EnhanceGraph::beautySwapStatus() const
+{
+    using State = engine::BeautySwapState;
+    BeautySwapStatus s;
+    if (!beautyNodesActive_ || !swapAnyActive()) return s;
+    if (!swapPackOk_) { s.state = State::NoPack; return s; }
+    s.matchApplies = swapProfileFromPack_;
+    if (!swapProfile_) { s.state = State::NoTarget; return s; }
+    s.guardOff = swapTargetActive_ && !swapLookGuard_.enabled();
+    if (swapLockedId_ != 0) {
+        s.score = swapLockedIdentity_;
+        // Drawn: the engine blended this frame and the newest swap state of
+        // this lock (head-turn and side-view fade, alignment) leaves it visible.
+        bool hidden = !swapEngineOn_;
+        beauty::FaceSwapEngine::SwapState gpu;
+        if (!hidden && swapEngineCreated_ && swapEngine_.swapState(gpu) && gpu.tag >= swapLockTag_)
+            hidden = !gpu.valid || gpu.fade <= 0.02f;
+        s.state = hidden ? State::Hidden : State::Locked;
+        return s;
+    }
+    const uint32_t faces = swapTargetActive_ ? swapTargetDecision_.faces : beautyFaceCount();
+    s.state = faces ? State::Searching : State::NoFaces;
+    s.score = swapTargetActive_ && faces ? swapTargetDecision_.bestScore : -1.0f;
+    return s;
 }
 
 void EnhanceGraph::applySwapTarget(BeautyPass& pass)
@@ -5773,10 +5368,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 faceTracker_->setSwapReadback(true);
                 if (!ensureSwapPack()) faceTracker_->setSwapReadback(false);
                 else {
-                    // A target profile and the GPU recognizer: the target decision;
-                    // otherwise the legacy gate.
+                    // A target profile and the GPU recognizer: the target decision.
+                    // Until both are there (the engine still loading, no target)
+                    // nobody is locked.
                     if (swapTargetUsable()) updateSwapTarget(list, faces, srcW_, srcH_, ptsMs, slot, frameFaces.reset);
-                    else { swapTargetActive_ = false; updateSwapGate(list, faces, srcW_, srcH_, ptsMs, slot); }
+                    else {
+                        swapTargetActive_ = false;
+                        swapLockedSlot_ = -1; swapLockedId_ = 0; swapLockedIdentity_ = -1.0f; swapBestIdentity_ = -1.0f;
+                    }
                     // Swap engine: align/pack/light on this list; the network
                     // starts on its own queue after this list is submitted
                     // (realtime: used from the frame it finishes; offline and
@@ -5794,6 +5393,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                         // same-frame evaluation like an export.
                         sf.async = desc_.realtimePreview && !desc_.stillImage && !pausedResidualRefresh;
                         sf.tag = sourceFrameId;   // returned with the swap state of this frame (swapDebug)
+                        if (swapLockedId_ != swapEngineLockedId_) swapLockTag_ = sourceFrameId;
                         swapEngineLockedId_ = swapLockedId_;
                         if (swapEngine_.recordPre(list, tracker_, sf)) {
                             if (!submitGraph(slot)) return false;
@@ -5805,7 +5405,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                         swapEngine_.recordPost(list);
                         swapEngineOn_ = swapEngine_.alignedThisFrame() && swapEngine_.faceReady();
                     }
-                    // Identity crops recorded by the gate and not yet submitted
+                    // Identity crops recorded for the target and not yet submitted
                     // with a swap launch: submit them now so the recognizer can
                     // start (it never makes the frame wait).
                     if (swapEngineCreated_ && swapEngine_.identityRecorded()) {
@@ -8345,15 +7945,13 @@ void EnhanceGraph::shutdown()
     beautyOutputs_={};
     if(faceTracker_)faceTracker_->shutdown();
     faceTracker_.reset();beautyOriginal_.Reset();beautyFacesFallback_.Reset();beautyShapesFallback_.Reset();beautyOriginalSource_=nullptr;
-    swapPack_={};swapScorer_.shutdown();swapEngine_.shutdown();swapEngineCreated_=false;swapEngineOn_=false;
+    swapPack_={};swapEngine_.shutdown();swapEngineCreated_=false;swapEngineOn_=false;
     swapPackLoaded_.clear();swapPackOk_=false;
-    flushSwapLooks(true);swapLooks_.clear();swapLooksFile_.clear();swapHandoffs_=0;swapIdentityResults_=0;swapLockedSinceId_=0;
-    swapLastEvalPtsMs_=-1e9;swapLockedSlot_=-1;swapLockedId_=0;swapEngineLockedId_=0;swapLockedIdentity_=-1;
-    swapIdentityCache_.clear();swapGate_.reset();
-    swapProfile_.reset();swapIdentityRef_.clear();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
+    swapIdentityResults_=0;
+    swapLockedSlot_=-1;swapLockedId_=0;swapEngineLockedId_=0;swapLockedIdentity_=-1;
+    swapProfile_.reset();swapTarget_.setProfile(nullptr);swapTargetProfile_=nullptr;swapTargetDecision_={};swapObservations_.clear();
     swapTargetLastFrame_=UINT64_MAX;swapTargetProbes_=0;swapTargetLockLostPts_=-1e300;swapIdRequest_={};swapSnapAge_=-1;swapTargetActive_=false;
     swapLookGuard_={};swapLookSnapRecord_=0;
-    for(auto& roi:swapRois_){roi.readback.Reset();roi.pending=false;}swapRoiNext_=0;
     beautyNodesActive_=beautyOriginalValid_=beautyDetectFailureLogged_=false;beautyNotice_.clear();
     sourcePostOutput_=nullptr;
     preSrColorOutput_=nullptr;preSrColorExecutionLogged_=false;

@@ -84,6 +84,7 @@
 #include "veyra/source/CaptureFrameRate.h"
 #include "veyra/source/MagewellCapture.h"
 #include "CapturePreferenceStore.h"
+#include "TranslationAssets.h"
 #if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_XBOX)
 // SDL3-static's system libraries (see CMakeLists: kept off the link line).
 #pragma comment(lib, "winmm.lib")
@@ -263,23 +264,40 @@ struct QmlPlayerBridge::Impl {
     // Once-per-session hint that the source looks like an undeclared HLG feed.
     // Same pattern as tearingNoticeSession above.
     uint64_t iptvHlgHintSession = 0;
-    QString faceSwapEnrollStatus;
-    QString faceSwapTargetDir;
-    QString faceSwapSourceDir;
-    QString faceSwapPackName = QStringLiteral("lucia-custom");
     // The native face builder's worker (buildFaceSwapFace / buildFaceSwapTarget):
-    // one build at a time; cancelled and joined when the bridge goes.
+    // one build at a time; cancelled and joined when the bridge goes. `result`:
+    // the finished build's sentence for the status line, kept until the next
+    // action (a selection, another build, a model download).
     struct FaceSwapBuild {
         std::thread worker;
         std::shared_ptr<std::atomic<bool>> cancel;
         bool running = false;
+        bool target = false;
         double progress = 0.0;
+        int done = 0, total = 0;
         QVariantList results;
+        QString result;
+        bool resultFailed = false;
         ~FaceSwapBuild() {
             if (cancel) cancel->store(true);
             if (worker.joinable()) worker.join();
         }
     } faceSwapBuild;
+    // The face swap's model fetch (FaceSwapModelAssets.h): the files the
+    // download covers (fixed while it runs) and the installer, a QObject child
+    // of the bridge. modelsMissingBytes is refreshed at most every few seconds
+    // (file checks), and right after a download.
+    std::vector<ModelAsset> faceSwapModelQueue;
+    ModelAssets* faceSwapModelInstaller = nullptr;
+    QString faceSwapModelError;
+    bool faceSwapModelCancelled = false;
+    qint64 faceSwapModelsMissingBytes = -1;
+    bool faceSwapRecognizerPresent = false;   // the builder can run
+    QElapsedTimer faceSwapModelsChecked;
+    // Whether the selected face (pack) carries its own target data, per pack,
+    // target and builder generation (the status line's "who to replace").
+    QString faceSwapOwnTargetKey;
+    bool faceSwapOwnTarget = false;
 
     // The chain the UI edits, kept in step with the facade's pending settings.
     engine::EffectChain chain;
@@ -1358,5 +1376,12 @@ unsigned normalizeFgMultiplier(unsigned value, engine::FrameGenerationBackend ba
 QString fgEffectId(engine::FrameGenerationBackend backend);
 int xessCeiling(const engine::PlayerSnapshot& snapshot);
 void ensureGdiplus();
+// Face builder input (bridge/Enhancement.cpp): the image files named by a
+// folder, a file or a list of files / URLs, in name order for a folder.
+QStringList faceSwapPhotoFiles(const QVariant& photos);
+// The first free name from `wanted` (bridge/FaceSwap.cpp): a face (pack folder)
+// or a target profile (user or built-in) of that name is never replaced; the
+// name gets -2, -3, ... instead. `wanted` must already be a valid name.
+QString faceSwapUniqueName(const QString& wanted, bool target);
 
 } // namespace veyra::ui

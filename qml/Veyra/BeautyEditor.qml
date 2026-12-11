@@ -31,6 +31,49 @@ ColumnLayout {
         {id: "natural", label: qsTr("自然磨皮")}, {id: "light", label: qsTr("轻度磨皮")},
         {id: "restore", label: qsTr("人脸原画保护")}, {id: "restoreNatural", label: qsTr("原画保护 + 自然磨皮")}
     ]
+    // The swap's lists and status line (bridge faceSwapStatus: {state, text,
+    // action, progress, licence, matchApplies, canBuild}).
+    readonly property var swapTargets: veyra.faceSwapTargets ?? []
+    readonly property var swapFaces: veyra.faceSwapPacks ?? []
+    readonly property var swapStatus: veyra.faceSwapStatus ?? ({})
+    // A new face or target waiting for its name: "face" / "target" and the photos.
+    property string pendingKind: ""
+    property var pendingPhotos: []
+    property string pendingName: ""
+
+    function optionLabel(options, id) {
+        const key = id ?? ""
+        for (const o of options)
+            if (o.id === key) return o.label
+        return key.length > 0 ? key : qsTr("无")
+    }
+    function offerName(kind, photos) {
+        if (!photos || photos.length === 0) return
+        pendingKind = kind
+        pendingPhotos = photos
+        pendingName = veyra.suggestFaceSwapName(photos, kind === "target")
+    }
+    function pickFacePhotos() {
+        offerName("face", veyra.pickFaceSwapPhotos(qsTr("选择要换上的脸的照片")))
+    }
+    function pickTargetPhotos(folder) {
+        if (folder) {
+            const dir = veyra.pickFaceSwapFolder(qsTr("选择目标人物的照片文件夹"))
+            if (dir) offerName("target", [dir])
+        } else {
+            offerName("target", veyra.pickFaceSwapPhotos(qsTr("选择目标人物的照片")))
+        }
+    }
+    function clearPending() {
+        pendingKind = ""
+        pendingPhotos = []
+        pendingName = ""
+    }
+    function startBuild() {
+        const started = pendingKind === "target" ? veyra.buildFaceSwapTarget(pendingPhotos, pendingName)
+                                                 : veyra.buildFaceSwapFace(pendingPhotos, pendingName)
+        if (started) clearPending()
+    }
 
     // A 0..1 value shown and typed as a percentage.
     component PercentRow: VRow {
@@ -159,17 +202,182 @@ ColumnLayout {
         // --- 定点换脸 ------------------------------------------------------
         VRow {
             label: qsTr("目标换脸")
-            hint: qsTr("仅替换资源包里登记的目标脸（按身份识别锁定），其他人不换；有 GAN 模型时用生成换脸，否则用形变换脸")
+            hint: qsTr("只替换选定的目标人物，画面中的其他人保持不变")
             VSwitch {
                 objectName: editor.namePrefix + "-swap"
                 checked: editor.swapOn
                 onToggled: checked => editor.edited("swap", checked ? 1 : 0)
             }
         }
+        // 1. Who is replaced: the built-in targets first, then the user's.
+        VRow {
+            objectName: editor.namePrefix + "-swapReplaceRow"
+            label: qsTr("替换")
+            hint: qsTr("画面中要被替换的人")
+            visible: editor.swapOn
+            VSelect {
+                objectName: editor.namePrefix + "-swapTarget"
+                title: qsTr("要替换的人")
+                options: editor.swapTargets
+                value: editor.optionLabel(editor.swapTargets, editor.detection.swapTarget)
+                onPicked: id => veyra.setFaceSwapTarget(id)
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            visible: editor.swapOn
+            Item { Layout.fillWidth: true }
+            VButton {
+                id: newTargetButton
+                objectName: editor.namePrefix + "-swapNewTarget"
+                text: qsTr("用照片新建目标…")
+                ghost: true
+                enabled: editor.swapStatus.canBuild === true
+                onClicked: newTargetMenu.open()
+            }
+        }
+        VMenu {
+            id: newTargetMenu
+            objectName: editor.namePrefix + "-swapNewTargetMenu"
+            anchorItem: newTargetButton
+            placement: "down"
+            title: qsTr("用照片新建目标")
+            items: [{label: qsTr("选择照片…")}, {label: qsTr("选择文件夹…")}]
+            onPicked: index => editor.pickTargetPhotos(index === 1)
+        }
+        // 2. The face put on.
+        VRow {
+            objectName: editor.namePrefix + "-swapWithRow"
+            label: qsTr("换成")
+            hint: qsTr("换上去的脸")
+            visible: editor.swapOn
+            VSelect {
+                objectName: editor.namePrefix + "-swapFace"
+                title: qsTr("换上去的脸")
+                options: editor.swapFaces
+                value: editor.optionLabel(editor.swapFaces, editor.detection.swapPack)
+                onPicked: id => veyra.setFaceSwapPack(id)
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            visible: editor.swapOn
+            Item { Layout.fillWidth: true }
+            VButton {
+                objectName: editor.namePrefix + "-swapAddFace"
+                text: qsTr("从照片添加人脸…")
+                primary: true
+                enabled: editor.swapStatus.canBuild === true
+                onClicked: editor.pickFacePhotos()
+            }
+        }
+        // The new face's or target's name, prefilled from the photos.
+        ColumnLayout {
+            objectName: editor.namePrefix + "-swapNameRow"
+            Layout.fillWidth: true
+            visible: editor.swapOn && editor.pendingKind.length > 0
+            spacing: 4
+            Text {
+                Layout.fillWidth: true
+                text: editor.pendingKind === "target" ? qsTr("新目标的名称（字母、数字、- 和 _）") : qsTr("新人脸的名称（字母、数字、- 和 _）")
+                color: Theme.t2; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Basic.TextField {
+                    id: swapNameField
+                    objectName: editor.namePrefix + "-swapName"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 80
+                    text: editor.pendingName
+                    onTextEdited: editor.pendingName = text
+                    validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9_-]{0,64}/ }
+                    color: Theme.t1
+                    font.family: Theme.fontUi; font.pixelSize: 12
+                    background: Rectangle { color: Theme.tint(0.05); radius: 8; border.color: Theme.stroke }
+                }
+                VButton {
+                    objectName: editor.namePrefix + "-swapBuild"
+                    text: qsTr("开始准备")
+                    primary: true
+                    enabled: editor.pendingName.length > 0 && editor.swapStatus.canBuild === true
+                    onClicked: editor.startBuild()
+                }
+                VButton {
+                    objectName: editor.namePrefix + "-swapNameCancel"
+                    text: qsTr("取消")
+                    ghost: true
+                    onClicked: editor.clearPending()
+                }
+            }
+        }
+        // 3. One sentence: what the swap is doing, with the action that fixes it.
+        ColumnLayout {
+            objectName: editor.namePrefix + "-swapStatusBlock"
+            Layout.fillWidth: true
+            visible: editor.swapOn
+            spacing: 4
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    objectName: editor.namePrefix + "-swapStatus"
+                    Layout.fillWidth: true
+                    text: editor.swapStatus.text ?? ""
+                    color: editor.swapStatus.state === "downloadFailed" || editor.swapStatus.state === "buildFailed" ? Theme.err
+                         : editor.swapStatus.state === "locked" ? Theme.t1 : Theme.t2
+                    font.family: Theme.fontUi; font.pixelSize: 12; wrapMode: Text.WordWrap
+                }
+                VButton {
+                    objectName: editor.namePrefix + "-swapStatusAction"
+                    visible: (editor.swapStatus.action ?? "").length > 0
+                    primary: editor.swapStatus.action === "download" || editor.swapStatus.action === "retry"
+                    ghost: !primary
+                    text: editor.swapStatus.action === "download" ? qsTr("下载")
+                        : editor.swapStatus.action === "retry" ? qsTr("重试") : qsTr("取消")
+                    onClicked: {
+                        const action = editor.swapStatus.action
+                        if (action === "download" || action === "retry") veyra.downloadFaceSwapModels()
+                        else if (action === "cancelDownload") veyra.cancelFaceSwapModelDownload()
+                        else if (action === "cancelBuild") veyra.cancelFaceSwapBuild()
+                    }
+                }
+            }
+            Rectangle {
+                objectName: editor.namePrefix + "-swapProgress"
+                Layout.fillWidth: true
+                visible: Number(editor.swapStatus.progress ?? -1) >= 0
+                implicitHeight: 4
+                radius: 2
+                color: Theme.tint(0.08)
+                Rectangle {
+                    width: parent.width * Math.max(0, Math.min(1, Number(editor.swapStatus.progress ?? 0)))
+                    height: parent.height
+                    radius: 2
+                    color: Theme.accent
+                }
+            }
+            Text {
+                objectName: editor.namePrefix + "-swapLicence"
+                Layout.fillWidth: true
+                visible: editor.swapStatus.licence === true
+                textFormat: Text.StyledText
+                text: qsTr("模型由各自的发布者按其研究 / 非商业许可提供。") + " <a href=\"guide\">" + qsTr("详情") + "</a>"
+                linkColor: Theme.accent
+                color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
+                onLinkActivated: veyra.openFaceSwapModelGuide()
+                HoverHandler { cursorShape: parent.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor }
+            }
+        }
+        // 4. Sliders.
         PercentRow { key: "swapStrength"; label: qsTr("换脸强度"); defaultValue: 1; visible: editor.swapOn }
         PercentRow {
-            key: "swapMatch"; label: qsTr("身份匹配"); from: 0.05; to: 0.95; defaultValue: 0.45; visible: editor.swapOn
-            hint: qsTr("与登记目标脸的相似度低于它不换脸；误锁时调高")
+            // Acts only when the target reference is the face's own data (older
+            // faces without a target profile): a target profile is calibrated.
+            key: "swapMatch"; label: qsTr("身份匹配"); from: 0.05; to: 0.95; defaultValue: 0.45
+            visible: editor.swapOn && editor.swapStatus.matchApplies === true
+            hint: qsTr("与目标的相似度低于它不换脸；误锁时调高")
         }
         PercentRow {
             key: "swapMaxPose"; label: qsTr("姿态容忍"); from: 0.05; to: 1.5; defaultValue: 0.6; visible: editor.swapOn
@@ -237,101 +445,6 @@ ColumnLayout {
                 current: String(editor.detection.quality ?? 1)
                 onPicked: id => editor.detectionEdited("quality", Number(id))
             }
-        }
-        VRow {
-            label: qsTr("换脸资源包")
-            hint: qsTr("应用数据目录 face-swap 文件夹下的资源包，可用下方的照片生成")
-            VSelect {
-                objectName: editor.namePrefix + "-swapPack"
-                options: (veyra.faceSwapPacks ?? [])
-                value: (editor.detection.swapPack && editor.detection.swapPack.length > 0) ? editor.detection.swapPack : qsTr("无")
-                onPicked: id => veyra.setFaceSwapPack(id)
-            }
-        }
-        VRow {
-            label: qsTr("目标脸资料")
-            hint: qsTr("要替换的人：内置资料或用目标脸图片生成的资料")
-            VSelect {
-                objectName: editor.namePrefix + "-swapTarget"
-                options: (veyra.faceSwapTargets ?? [])
-                value: (editor.detection.swapTarget && editor.detection.swapTarget.length > 0) ? editor.detection.swapTarget : qsTr("无")
-                onPicked: id => veyra.setFaceSwapTarget(id)
-            }
-        }
-        VRow {
-            label: qsTr("目标脸图片")
-            hint: qsTr("Lucia 等目标角色的照片文件夹（可多张角度）")
-            VButton {
-                objectName: editor.namePrefix + "-swapTargetPick"
-                text: (veyra.faceSwapTargetDir ?? "").length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
-                ghost: true
-                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择目标脸图片文件夹")); if (p) veyra.faceSwapTargetDir = p; }
-            }
-        }
-        Text {
-            visible: (veyra.faceSwapTargetDir ?? "").length > 0
-            Layout.fillWidth: true
-            text: veyra.faceSwapTargetDir ?? ""
-            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11
-            elide: Text.ElideMiddle
-        }
-        VRow {
-            label: qsTr("换脸源图片")
-            hint: qsTr("要换上的脸的照片文件夹，正脸清晰为佳")
-            VButton {
-                objectName: editor.namePrefix + "-swapSourcePick"
-                text: (veyra.faceSwapSourceDir ?? "").length > 0 ? qsTr("更换文件夹") : qsTr("选择文件夹")
-                ghost: true
-                onClicked: { const p = veyra.pickFaceSwapFolder(qsTr("选择换脸源图片文件夹")); if (p) veyra.faceSwapSourceDir = p; }
-            }
-        }
-        Text {
-            visible: (veyra.faceSwapSourceDir ?? "").length > 0
-            Layout.fillWidth: true
-            text: veyra.faceSwapSourceDir ?? ""
-            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11
-            elide: Text.ElideMiddle
-        }
-        VRow {
-            label: qsTr("新资源包名称")
-            Basic.TextField {
-                id: swapPackNameField
-                objectName: editor.namePrefix + "-swapPackName"
-                implicitWidth: 150
-                text: "lucia-custom"
-                Component.onCompleted: text = veyra.faceSwapPackName ?? "lucia-custom"
-                onTextEdited: veyra.faceSwapPackName = text
-                color: Theme.t1
-                font.family: Theme.fontUi; font.pixelSize: 12
-                background: Rectangle { color: Theme.tint(0.05); radius: 8; border.color: Theme.stroke }
-            }
-            VButton {
-                objectName: editor.namePrefix + "-swapEnroll"
-                text: qsTr("生成资源包")
-                property bool ready: (veyra.faceSwapSourceDir ?? "").length > 0 && !(veyra.faceSwapBuilding ?? false)
-                enabled: ready
-                onClicked: if (ready) veyra.buildFaceSwapFace(veyra.faceSwapSourceDir, swapPackNameField.text)
-            }
-            VButton {
-                objectName: editor.namePrefix + "-swapBuildTarget"
-                text: qsTr("生成目标脸资料")
-                ghost: true
-                property bool ready: (veyra.faceSwapTargetDir ?? "").length > 0 && !(veyra.faceSwapBuilding ?? false)
-                enabled: ready
-                onClicked: if (ready) veyra.buildFaceSwapTarget(veyra.faceSwapTargetDir, swapPackNameField.text)
-            }
-        }
-        Text {
-            visible: (veyra.faceSwapEnrollStatus ?? "").length > 0
-            Layout.fillWidth: true
-            text: veyra.faceSwapEnrollStatus ?? ""
-            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
-        }
-        Text {
-            visible: (veyra.faceSwapBuildResults ?? []).length > 0
-            Layout.fillWidth: true
-            text: (veyra.faceSwapBuildResults ?? []).map(r => r.name + " · " + r.label).join("\n")
-            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11; wrapMode: Text.WordWrap
         }
         VRow {
             label: qsTr("最多人脸")

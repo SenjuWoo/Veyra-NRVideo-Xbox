@@ -18,7 +18,6 @@ target_sources(veyra_pipeline PRIVATE
   src/beauty/FaceSwapGate.cpp
   src/beauty/FaceSwapTarget.cpp
   src/beauty/FaceSwapLooks.cpp
-  src/beauty/FaceSwapScorer.cpp
   src/beauty/FaceSwapEngine.cpp
   src/beauty/FaceBuilder.cpp
   src/beauty/OrtRuntime.cpp
@@ -63,8 +62,8 @@ if(EXISTS "${VEYRA_ORT_DML_ROOT}/ort/build/native/include/dml_provider_factory.h
   target_include_directories(veyra_beauty_gpu_tests PRIVATE "${VEYRA_ORT_DML_ROOT}/ort/build/native/include" "${VEYRA_ORT_DML_ROOT}/dml/include")
 endif()
 
-# Targeted face swap: pack loading (v5 / v6 / v8), the identity gate, pose
-# picking, the crop affine, the target decision and its session learning, the
+# Targeted face swap: pack loading (v5 / v6 / v8), pose picking, the crop
+# affine, the target decision and its session learning, the
 # face builder's pure steps and the settings round-trip (pure CPU, no GPU needed).
 add_executable(veyra_face_swap_tests tests/beauty/FaceSwapTests.cpp)
 target_compile_features(veyra_face_swap_tests PRIVATE cxx_std_20)
@@ -72,3 +71,7 @@ target_compile_options(veyra_face_swap_tests PRIVATE /utf-8)
 target_compile_definitions(veyra_face_swap_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(veyra_face_swap_tests PRIVATE veyra_pipeline)
 veyra_apply_warnings(veyra_face_swap_tests)
+# CPU only, so CTest runs it; VEYRA_SWAP_TEST_DIR adds the existing-pack case.
+# The GPU cases (veyra_beauty_gpu_tests --case ...) stay manual.
+add_test(NAME veyra_face_swap_tests COMMAND veyra_face_swap_tests)
+set_tests_properties(veyra_face_swap_tests PROPERTIES TIMEOUT 300)

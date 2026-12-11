@@ -55,6 +55,9 @@ foreach ($qml in $changedQml) { Copy-Item -LiteralPath $qml.FullName -Destinatio
 Copy-Item -Path (Join-Path $root 'presets/*.vpreset') -Destination (Join-Path $payload 'presets')
 # The built-in face-swap target profile; the player builds faces natively.
 Copy-Item -LiteralPath (Join-Path $root 'assets/face-swap/targets/lucia.vprof') -Destination (Join-Path $versionRoot 'face-swap/targets')
+# The face-swap model list the status line's "details" link opens (app/licenses).
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $versionRoot 'licenses')
+Copy-Item -LiteralPath (Join-Path $root 'licenses/face-swap-models.md') -Destination (Join-Path $versionRoot 'licenses')
 # The fork's player expects its own Beauty shader set (shared Beauty.hlsli header);
 # the donor's copies mismatch it, and BeautySwap.dxil does not exist upstream at all.
 Copy-Item -Path (Join-Path $build 'shaders/Beauty*.dxil') -Destination (Join-Path $versionRoot 'shaders')

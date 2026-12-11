@@ -61,8 +61,17 @@ std::filesystem::path findFaceSwapModelFile(const wchar_t* file);
 // for the priority order) when its file exists, else the first present model.
 const SwapModelContract* pickFaceSwapModel(std::string_view preferred, std::filesystem::path& fileOut,
                                            const std::vector<const SwapModelContract*>& exclude = {});
-// ArcFace recognition model (w600k_r50 preferred, w600k_mbf accepted).
+// ArcFace recognition model (w600k_r50 preferred under either published name,
+// w600k_mbf accepted); faceRecognitionModelNames() is the order tried.
 std::filesystem::path findFaceRecognitionModel();
+const std::vector<const wchar_t*>& faceRecognitionModelNames();
+// Occlusion (XSeg) and face-parser (BiSeNet) models, newest first.
+const std::vector<const wchar_t*>& faceOccluderModelNames();
+const std::vector<const wchar_t*>& faceParserModelNames();
+// Where the one-click model download puts the files: VEYRA_FACE_SWAP_MODELS
+// when set (tests), else the user data models folder. Both are searched first
+// by faceSwapModelFolders().
+std::filesystem::path faceSwapModelDownloadFolder();
 // SimSwap's embedding converter (arcface_converter_simswap / crossface_simswap).
 std::filesystem::path findSimSwapConverterModel();
 // YuNet face detector (the beauty node's model).

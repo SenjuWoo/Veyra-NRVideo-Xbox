@@ -1,5 +1,5 @@
-// Targeted face swap, pure CPU pieces: pack loading, identity gate, pose
-// picking, the crop affine, and the beauty settings v35 round-trip.
+// Targeted face swap, pure CPU pieces: pack loading, pose picking, the crop
+// affine, the target decision and the beauty settings round-trip.
 #include "veyra/beauty/FaceBuilder.h"
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapLooks.h"
@@ -238,129 +238,6 @@ static void testPackV8() {
     fs::remove_all(root, ec);
 }
 
-static FaceSwapTrack track(uint32_t id, float identity = -1.0f, float area = 0.01f) {
-    FaceSwapTrack t;
-    t.id = id;
-    t.cx = 0.5f; t.cy = 0.5f;
-    t.hw = std::sqrt(area) / 2.0f; t.hh = t.hw;
-    t.score = 0.9f;
-    t.presence = 1.0f;
-    t.identity = identity;
-    t.identityKnown = identity >= 0.0f;
-    return t;
-}
-
-static void testGate() {
-    FaceSwapGate gate;
-    gate.configure(0.5f, true);
-    const std::vector<FaceSwapTrack> lucia{track(7, 0.8f)};
-    CHECK(gate.update(lucia, 0.6f).slot == -1);            // first hit only counts
-    const auto locked = gate.update(lucia, 0.6f);
-    CHECK(locked.slot == 0 && locked.id == 7);             // second consecutive hit locks
-    CHECK(gate.update({track(7, 0.45f)}, 0.6f).slot == 0); // hysteresis dip (0.5 - 0.12) keeps the lock
-    CHECK(gate.update({track(7, 0.2f)}, 0.6f).slot == -1); // contradiction drops it this evaluation
-    CHECK(gate.update({track(7, 0.2f)}, 0.6f).slot == -1);
-    CHECK(gate.update({track(7, 0.2f)}, 0.6f).slot == -1); // third miss unlocks
-    CHECK(!gate.locked());
-    // A different face never locks in embedding mode, however large.
-    FaceSwapGate other;
-    other.configure(0.5f, true);
-    for (int i = 0; i < 4; ++i) CHECK(other.update({track(9, 0.1f, 0.2f)}, 0.6f).slot == -1);
-    // Delayed identity (the ROI scores a few evaluations late) still locks:
-    // unknown evaluations while searching must not reset the hit count.
-    FaceSwapGate delayed;
-    delayed.configure(0.5f, true);
-    CHECK(delayed.update({track(4)}, 0.6f).slot == -1);
-    CHECK(delayed.update({track(4)}, 0.6f).slot == -1);
-    CHECK(delayed.update({track(4)}, 0.6f).slot == -1);
-    CHECK(delayed.update({track(4, 0.9f)}, 0.6f).slot == -1);
-    CHECK(delayed.update({track(4, 0.9f)}, 0.6f).slot == 0);
-    // Low presence never locks.
-    FaceSwapGate faint;
-    faint.configure(0.5f, true);
-    auto ghost = track(3, 0.9f);
-    ghost.presence = 0.2f;
-    for (int i = 0; i < 3; ++i) CHECK(faint.update({ghost}, 0.6f).slot == -1);
-    // One frame where the locked face dips below eligibility keeps the lock.
-    FaceSwapGate dip;
-    dip.configure(0.5f, true);
-    dip.update({track(7, 0.9f)}, 0.6f);
-    CHECK(dip.update({track(7, 0.9f)}, 0.6f).slot == 0);
-    auto dipped = track(7, 0.9f);
-    dipped.presence = 0.3f;
-    CHECK(dip.update({dipped}, 0.6f).slot == -1);
-    CHECK(dip.update({track(7)}, 0.6f).slot == 0 && dip.locked());
-    // The tracker loses the target and restarts it with a new id at the same
-    // spot: the new track inherits the lock at once, without an identity.
-    FaceSwapGate lost;
-    lost.configure(0.5f, true);
-    lost.update({track(7, 0.9f)}, 0.6f);
-    CHECK(lost.update({track(7, 0.9f)}, 0.6f).slot == 0);
-    for (int i = 0; i < 3; ++i) lost.update({}, 0.6f);
-    CHECK(!lost.locked());
-    auto far = track(9); far.cx = 0.1f;
-    auto far2 = track(10); far2.cx = 0.9f;
-    CHECK(lost.update({far, far2}, 0.6f).slot == -1);                   // two faces, neither at the spot: no
-    CHECK(lost.update({far, track(8, 0.1f)}, 0.6f).slot == -1);         // same spot but someone else: no
-    const auto inherited = lost.update({far, track(8)}, 0.6f);
-    CHECK(inherited.slot == 1 && inherited.id == 8u);
-    // The only face in the picture inherits a lost lock anywhere, for ~15 s,
-    // whatever its (unsteady) recognition score.
-    FaceSwapGate sole;
-    sole.configure(0.5f, true);
-    sole.update({track(7, 0.9f)}, 0.6f);
-    CHECK(sole.update({track(7, 0.9f)}, 0.6f).slot == 0);
-    for (int i = 0; i < 3; ++i) sole.update({}, 0.6f);
-    for (int i = 0; i < 300; ++i) sole.update({}, 0.6f);
-    auto alone = track(11, 0.05f); alone.cx = 0.2f;
-    const auto back = sole.update({alone}, 0.6f);
-    CHECK(back.slot == 0 && back.id == 11u && sole.locked());
-    FaceSwapGate stale;
-    stale.configure(0.5f, true);
-    stale.update({track(7, 0.9f)}, 0.6f);
-    stale.update({track(7, 0.9f)}, 0.6f);
-    for (int i = 0; i < 1000; ++i) stale.update({}, 0.6f);
-    CHECK(stale.update({alone}, 0.6f).slot == -1);                      // long gone: a new face needs a match
-    // A lock dropped for showing someone else is not inherited.
-    FaceSwapGate shown;
-    shown.configure(0.5f, true);
-    shown.update({track(7, 0.9f)}, 0.6f);
-    shown.update({track(7, 0.9f)}, 0.6f);
-    for (int i = 0; i < 3; ++i) shown.update({track(7, 0.1f)}, 0.6f);
-    CHECK(!shown.locked());
-    CHECK(shown.update({track(8)}, 0.6f).slot == -1);
-}
-
-static void testNoHandoffAlone() {
-    // Nobody else in the picture: a run of non-matching results never hands off.
-    const float threshold = 0.5f;
-    const auto pack = [&](const FaceSwapEmbedding& e) { return e[0]; };
-    FaceSwapIdentityTrack t;
-    auto e = FaceSwapEmbedding{}; e[0] = 1.0f;
-    for (int i = 0; i < 6; ++i) faceSwapIdentityStep(t, e, pack, 1.0f, -1.0f, threshold, 1.0f, 1000.0 + i * 250.0, i * 250.0, false, false);
-    bool handed = false;
-    for (int i = 0; i < 12; ++i) {
-        auto other = FaceSwapEmbedding{}; other[1 + (i % 3)] = 1.0f;
-        handed = handed || faceSwapIdentityStep(t, other, pack, 0.0f, -1.0f, threshold, 1.0f, 3000.0 + i * 250.0, 3000.0 + i * 250.0, true, false).handoff;
-    }
-    CHECK(!handed);
-    bool handedWithOthers = false;
-    for (int i = 0; i < 12; ++i) {
-        auto other = FaceSwapEmbedding{}; other[1 + (i % 3)] = 1.0f;
-        handedWithOthers = handedWithOthers || faceSwapIdentityStep(t, other, pack, 0.0f, -1.0f, threshold, 1.0f, 6000.0 + i * 250.0, 6000.0 + i * 250.0, true, true).handoff;
-    }
-    CHECK(handedWithOthers);
-}
-
-static void testGateFallback() {
-    FaceSwapGate gate;
-    gate.configure(0.5f, false);
-    const std::vector<FaceSwapTrack> two{track(1, -1, 0.01f), track(2, -1, 0.09f)};
-    CHECK(gate.update(two, 0.6f).slot == -1);
-    const auto decision = gate.update(two, 0.6f);
-    CHECK(decision.slot == 1 && decision.id == 2);   // the largest face
-}
-
 static void testPosePick() {
     FaceSwapPack pack;
     pack.entries.resize(3);
@@ -550,45 +427,6 @@ static void testSettingsRoundTrip() {
     CHECK(!outOfRange.validate().empty());
 }
 
-// Synthetic identities: unit vectors along mixed axes; `mix` of 0 is the
-// person, rising mix moves toward another identity (a look change or a
-// different face).
-static FaceSwapEmbedding identity(int axis, int other = -1, float mix = 0.0f) {
-    FaceSwapEmbedding raw{};
-    raw[size_t(axis)] = 1.0f - mix;
-    if (other >= 0) raw[size_t(other)] = mix;
-    FaceSwapEmbedding n{};
-    faceSwapNormalize(raw, n);
-    return n;
-}
-
-static void testLooks() {
-    FaceSwapLooks looks;
-    CHECK(looks.best(identity(0)) == -1.0f);
-    CHECK(looks.learn(identity(0, 1, 0.5f), 0.4f));          // novel vs the pack (0.4): learned
-    CHECK(!looks.learn(identity(0, 1, 0.52f), 0.4f));        // the same look again: not novel
-    CHECK(!looks.learn(identity(2), 0.8f));                  // already close to a pack reference
-    CHECK(looks.size() == 1);
-    for (int i = 0; i < int(FaceSwapLooks::kMaxLooks) + 4; ++i) looks.learn(identity(10 + i), 0.0f);
-    CHECK(looks.size() == FaceSwapLooks::kMaxLooks);         // bounded, oldest replaced
-    CHECK(looks.best(identity(0, 1, 0.5f)) < 0.5f);          // the first look was the oldest
-    CHECK(near(looks.best(identity(10 + int(FaceSwapLooks::kMaxLooks) + 3)), 1.0f));
-    const auto dir = fs::temp_directory_path() / "veyra-face-swap-looks-test";
-    fs::create_directories(dir);
-    const auto file = dir / "learned-looks.bin";
-    std::string error;
-    CHECK(looks.save(file, error) && !looks.dirty());
-    FaceSwapLooks loaded;
-    CHECK(loaded.load(file, error) && loaded.size() == looks.size());
-    CHECK(near(loaded.best(identity(10 + int(FaceSwapLooks::kMaxLooks) + 3)), 1.0f));
-    writeBytes(file, {'b', 'a', 'd'});
-    CHECK(!loaded.load(file, error) && loaded.size() == 0);   // a damaged file is ignored, not trusted
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    CHECK(loaded.load(dir / "missing.bin", error));            // nothing learned yet is fine
-}
-
-
 // Head-shape transfer: outline profiles of synthetic faces (ellipses in the
 // template) and the donor / target ratios.
 static void testShape() {
@@ -652,89 +490,6 @@ static void testShape() {
     CHECK(ref.samples == FaceSwapShapeReference::kMaxSamples);
     ref.clear();
     CHECK(!ref.ready());
-}
-
-static void testIdentityStep() {
-    // References: the pack knows person 0 (one look).
-    const auto pack = [](const FaceSwapEmbedding& e) { return e[0] > 0 ? e[0] : 0.0f; };
-    const float threshold = 0.23f;
-    FaceSwapIdentityTrack t;
-    // Not locked: plain scoring and aggregation.
-    auto s = faceSwapIdentityStep(t, identity(0, 1, 0.55f), pack, pack(identity(0, 1, 0.55f)), -1.0f, threshold, -1.0f, -1.0, 0.0);
-    CHECK(!s.handoff && !s.learn && t.frame > 0.6f);
-    s = faceSwapIdentityStep(t, identity(0, 1, 0.6f), pack, pack(identity(0, 1, 0.6f)), -1.0f, threshold, -1.0f, -1.0, 250.0);
-    CHECK(t.aggregate > 0.0f && t.effective >= t.frame);
-    // Locked, the look drifts (glasses / new hair): same person, visible face,
-    // well past the learn delay -> learned once it is novel.
-    FaceSwapIdentityTrack lk;
-    for (int i = 0; i < 4; ++i) {
-        const float mix = 0.3f + 0.08f * float(i);
-        faceSwapIdentityStep(lk, identity(0, 3, mix), pack, pack(identity(0, 3, mix)), -1.0f, threshold, 0.9f, 2000.0 + 250.0 * i, 250.0 * i);
-    }
-    s = faceSwapIdentityStep(lk, identity(0, 3, 0.62f), pack, pack(identity(0, 3, 0.62f)), -1.0f, threshold, 0.9f, 3500.0, 1250.0);
-    CHECK(!s.handoff && s.learn);
-    // ... but not under a mask (low visibility) or right after the lock.
-    FaceSwapIdentityTrack masked = lk;
-    s = faceSwapIdentityStep(masked, identity(0, 3, 0.64f), pack, pack(identity(0, 3, 0.64f)), -1.0f, threshold, 0.3f, 3750.0, 1500.0);
-    CHECK(!s.learn && !s.handoff);
-    FaceSwapIdentityTrack early = lk;
-    s = faceSwapIdentityStep(early, identity(0, 3, 0.64f), pack, pack(identity(0, 3, 0.64f)), -1.0f, threshold, 0.9f, 400.0, 1500.0);
-    CHECK(!s.learn);
-    // A full mask: every score near zero, the face mostly hidden -> the lock stays.
-    FaceSwapIdentityTrack covered = lk;
-    for (int i = 0; i < 6; ++i) {
-        s = faceSwapIdentityStep(covered, identity(0, 5, 0.97f), pack, pack(identity(0, 5, 0.97f)), -1.0f, threshold, 0.2f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
-        CHECK(!s.handoff);
-    }
-    // The tracker hands the id to someone else (an NPC walks through): the
-    // embedding jumps and matches nothing. Visible share unknown (no occlusion
-    // models): it takes a third result, since an unseen mask looks the same.
-    FaceSwapIdentityTrack handed = lk;
-    s = faceSwapIdentityStep(handed, identity(7), pack, 0.0f, -1.0f, threshold, -1.0f, 4000.0, 2000.0);
-    CHECK(!s.handoff);
-    s = faceSwapIdentityStep(handed, identity(7, 8, 0.1f), pack, 0.0f, -1.0f, threshold, -1.0f, 4250.0, 2250.0);
-    CHECK(!s.handoff);
-    s = faceSwapIdentityStep(handed, identity(7, 8, 0.12f), pack, 0.0f, -1.0f, threshold, -1.0f, 4500.0, 2500.0);
-    CHECK(s.handoff);    // the break, confirmed twice by results matching nothing
-    CHECK(handed.bestPack <= 0.01f && handed.effective < threshold);   // the old face's evidence is dropped
-    // Same NPC seen uncovered (visible share known): the same two results.
-    FaceSwapIdentityTrack handed2 = lk;
-    s = faceSwapIdentityStep(handed2, identity(7), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0, 2000.0);
-    CHECK(!s.handoff);
-    s = faceSwapIdentityStep(handed2, identity(7, 8, 0.1f), pack, 0.0f, -1.0f, threshold, 0.9f, 4250.0, 2250.0);
-    CHECK(s.handoff);
-    // A mask the occluder only half sees (visible 0.64, measured on a drawn
-    // eye-hole mask); the first result still carries the unmasked visibility.
-    FaceSwapIdentityTrack halfSeen = lk;
-    s = faceSwapIdentityStep(halfSeen, identity(9, 0, 0.14f), pack, 0.14f, -1.0f, threshold, 0.95f, 4000.0, 2000.0);
-    CHECK(!s.handoff);
-    for (int i = 1; i < 6; ++i) {
-        s = faceSwapIdentityStep(halfSeen, identity(9, 0, 0.14f), pack, 0.14f, -1.0f, threshold, 0.64f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
-        CHECK(!s.handoff);
-    }
-    // The target puts on a mask in shot: the embedding jumps too, but the
-    // face is covered -> no handoff however long it lasts.
-    FaceSwapIdentityTrack maskOn = lk;
-    for (int i = 0; i < 6; ++i) {
-        s = faceSwapIdentityStep(maskOn, identity(9, 0, 0.05f), pack, pack(identity(9, 0, 0.05f)), -1.0f, threshold, 0.25f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i);
-        CHECK(!s.handoff && !s.learn);
-    }
-    // Followed continuously (no scene change): results matching nothing unlock
-    // only after a sustained run, not after the 2-3 a cut needs.
-    FaceSwapIdentityTrack profile = lk;
-    int lowHandoff = -1;
-    for (int i = 0; i < 20 && lowHandoff < 0; ++i)
-        if (faceSwapIdentityStep(profile, identity(5), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i, false).handoff)
-            lowHandoff = i;
-    CHECK(lowHandoff == 5);    // the jump away opened a break streak: 6 confirmations (~1.5 s)
-    // Unstable embeddings matching nothing without a scene change: only a
-    // sustained run unlocks (6 confirmed breaks), not the 2 a cut needs.
-    FaceSwapIdentityTrack steady = lk;
-    int firstHandoff = -1;
-    for (int i = 0; i < 12 && firstHandoff < 0; ++i)
-        if (faceSwapIdentityStep(steady, identity(i % 2 ? 5 : 6), pack, 0.0f, -1.0f, threshold, 0.9f, 4000.0 + 250.0 * i, 2000.0 + 250.0 * i, false).handoff)
-            firstHandoff = i;
-    CHECK(firstHandoff >= 5);
 }
 
 // Feature layout: a synthetic class map (rectangles for brows, eyes, nose,
@@ -1629,14 +1384,9 @@ static void testFaceBuilderSteps() {
 int main() {
     testFaceBuilderSteps();
     testPackLoad();
-    testGate();
-    testNoHandoffAlone();
-    testGateFallback();
     testPosePick();
     testAffine();
     testSettingsRoundTrip();
-    testLooks();
-    testIdentityStep();
     testShape();
     testLayout();
     testTarget();

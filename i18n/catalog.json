@@ -505,34 +505,6 @@
    "tr": " · geri yükle"
   },
   {
-   "zh": " · 换脸已锁定目标脸（相似度 %1%）",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": " · 換臉已鎖定目標臉（相似度 %1%）",
-   "en": " · Face swap locked onto the target face (similarity %1%)",
-   "ja": " · 顔スワップが対象の顔にロックしました（類似度 %1%）",
-   "ko": " · 얼굴 스왑이 대상 얼굴을 잠갔습니다 (유사도 %1%)",
-   "es": " · El cambio de cara se fijó en el rostro objetivo (similitud %1%)",
-   "fr": " · L'échange de visage s'est verrouillé sur le visage cible (similarité %1%)",
-   "de": " · Gesichtstausch auf das Zielgesicht gesperrt (Ähnlichkeit %1%)",
-   "pt-BR": " · A troca de rosto travou no rosto-alvo (similaridade %1%)",
-   "ru": " · Замена лица зафиксировалась на целевом лице (сходство %1%)",
-   "tr": " · Yüz takası hedef yüze kilitlendi (benzerlik %1%)"
-  },
-  {
-   "zh": " · 换脸身份仅 %1%，未锁定",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": " · 換臉身份僅 %1%，未鎖定",
-   "en": " · Swap identity only %1%, not locked",
-   "ja": " · 顔スワップの一致度は %1% のみで、ロックされていません",
-   "ko": " · 스왑 신원 일치도가 %1%에 불과해 잠기지 않았습니다",
-   "es": " · Identidad del cambio solo %1%, sin fijar",
-   "fr": " · Identité d'échange à %1% seulement, non verrouillée",
-   "de": " · Tausch-Identität nur %1%, nicht gesperrt",
-   "pt-BR": " · Identidade da troca apenas %1%, não travada",
-   "ru": " · Совпадение идентичности %1%, фиксация не выполнена",
-   "tr": " · Takas kimliği yalnızca %1%, kilitlenmedi"
-  },
-  {
    "zh": " · 旁路",
    "src": "qml/ColourPanel.qml",
    "zh-TW": " · 旁路",
@@ -615,6 +587,20 @@
    "pt-BR": " · Clique para abrir o diagnóstico de desempenho",
    "ru": " · Нажмите для диагностики производительности",
    "tr": " · Performans tanılamasını açmak için tıklayın"
+  },
+  {
+   "zh": " · 画面闪烁，正在重新确认",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": " · 畫面閃爍，正在重新確認",
+   "en": " · scene flicker, re-checking",
+   "ja": " · 画面がちらついているため再確認中",
+   "ko": " · 화면 깜박임, 다시 확인 중",
+   "es": " · parpadeo en la escena, volviendo a comprobar",
+   "fr": " · scintillement de la scène, nouvelle vérification",
+   "de": " · Bildflackern, wird erneut geprüft",
+   "pt-BR": " · cena piscando, verificando de novo",
+   "ru": " · мерцание сцены, повторная проверка",
+   "tr": " · sahne titriyor, yeniden kontrol ediliyor"
   },
   {
    "zh": " · 直播软件请求 %1 帧/秒",
@@ -4899,20 +4885,6 @@
    "pt-BR": "Limitado = 16–235, Total = 0–255. Se a imagem parece lavada escolha limitada; se as sombras esmagam para preto e destaques sopram para fora escolha Full",
    "ru": "Ограниченный = 16-235, полный = 0-255. Если изображение выглядит вымытым, выберите Limited; если тени раздавливаются до черного цвета, а выделения выдуваются, выберите Full",
    "tr": "Sınırlı = 16–235, Tam = 0–255. Görüntü soluk görünüyorsa Sınırlı'yı seçin; gölgeler siyaha gömülüp parlak alanlar patlıyorsa Tam'ı seçin"
-  },
-  {
-   "zh": "Lucia 等目标角色的照片文件夹（可多张角度）",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "Lucia 等目標角色的照片資料夾（可多張角度）",
-   "en": "Folder of photos of the target character (Lucia, etc.); multiple angles welcome",
-   "ja": "Lucia などの対象キャラクターの写真フォルダ（複数の角度でOK）",
-   "ko": "Lucia 등 대상 캐릭터 사진 폴더(여러 각도 가능)",
-   "es": "Carpeta de fotos del personaje objetivo (Lucia, etc.); varios ángulos",
-   "fr": "Dossier de photos du personnage cible (Lucia, etc.) ; plusieurs angles bienvenus",
-   "de": "Ordner mit Fotos der Zielperson (Lucia usw.), mehrere Winkel möglich",
-   "pt-BR": "Pasta de fotos do personagem-alvo (Lucia etc.); vários ângulos, sem problema",
-   "ru": "Папка с фото целевого персонажа (Lucia и др.); можно несколько ракурсов",
-   "tr": "Hedef karakterin (Lucia vb.) fotoğraf klasörü; birden çok açı olabilir"
   },
   {
    "zh": "MJPEG 采集的输入色彩跟随码流，可在下方单独调整色彩范围。",
@@ -9367,6 +9339,20 @@
    "tr": ". Donanımsal çözme, özellikle 4K'da bellek ayıramamış olabilir. Oynatıcıyı yeniden başlatın; tekrarlarsa Ayarlar → Oynatma bölümünden Yazılımla çözme'yi seçin"
   },
   {
+   "zh": "。请换用更清晰、正面、人脸更大的照片",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "。請換用更清晰、正面、人臉更大的照片",
+   "en": ". Use a sharper, front-facing photo with a larger face",
+   "ja": "。よりくっきりした、正面向きで顔が大きく写った写真を使ってください",
+   "ko": ". 더 선명하고 정면을 향하며 얼굴이 크게 나온 사진을 사용하세요",
+   "es": ". Usa una foto más nítida, de frente y con la cara más grande",
+   "fr": ". Utilisez une photo plus nette, de face, avec un visage plus grand",
+   "de": ". Verwenden Sie ein schärferes Foto von vorn mit einem größeren Gesicht",
+   "pt-BR": ". Use uma foto mais nítida, de frente e com o rosto maior",
+   "ru": ". Используйте более чёткое фото анфас с более крупным лицом",
+   "tr": ". Daha net, önden çekilmiş ve yüzün daha büyük göründüğü bir fotoğraf kullanın"
+  },
+  {
    "zh": "。请检查 Windows 代理、Clash TUN 模式或加速器分流设置（建议暂时关闭 TUN 虚拟网卡或为 Xbox/本机直连放行）。",
    "src": "include/veyra/xbox/ErrorDiagnostics.h",
    "zh-TW": "。請檢查 Windows 代理、Clash TUN 模式或加速器分流設定（建議暫時關閉 TUN 虛擬網卡或為 Xbox/本機直連放行）。",
@@ -9743,20 +9729,6 @@
    "pt-BR": "O lote anterior ainda está em execução ou a ser limpo",
    "ru": "Предыдущая партия все еще работает или очищается.",
    "tr": "Önceki toplu iş hâlâ çalışıyor ya da temizleniyor"
-  },
-  {
-   "zh": "上一次生成还在进行中",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "上一次生成還在進行中",
-   "en": "Previous generation still in progress",
-   "ja": "前回の生成がまだ進行中です",
-   "ko": "이전 생성이 아직 진행 중입니다",
-   "es": "La generación anterior aún está en curso",
-   "fr": "La génération précédente est toujours en cours",
-   "de": "Die vorherige Erstellung läuft noch",
-   "pt-BR": "A geração anterior ainda está em andamento",
-   "ru": "Предыдущая генерация ещё выполняется",
-   "tr": "Önceki oluşturma hâlâ sürüyor"
   },
   {
    "zh": "上一步",
@@ -10347,6 +10319,20 @@
    "tr": "Aşağı taşı"
   },
   {
+   "zh": "下载",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "下載",
+   "en": "Download",
+   "ja": "ダウンロード",
+   "ko": "다운로드",
+   "es": "Descargar",
+   "fr": "Télécharger",
+   "de": "Herunterladen",
+   "pt-BR": "Baixar",
+   "ru": "Скачать",
+   "tr": "İndir"
+  },
+  {
    "zh": "下载 %1 MB/s",
    "src": "src/ui/bridge/Playback.cpp",
    "zh-TW": "下載 %1 MB/s",
@@ -10641,6 +10627,21 @@
    "tr": "Aynı kişi değil"
   },
   {
+   "zh": "不是同一个人",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "不是同一個人",
+   "en": "a different person",
+   "ja": "別人",
+   "ko": "다른 사람",
+   "es": "otra persona",
+   "fr": "une autre personne",
+   "de": "eine andere Person",
+   "pt-BR": "outra pessoa",
+   "ru": "другой человек",
+   "tr": "farklı kişi"
+  },
+  {
    "zh": "不是有效的 .cube（尺寸/行数/数值校验失败）",
    "src": "src/engine/ColorLut.cpp",
    "zh-TW": "不是有效的 .cube（尺寸/行數/數值校驗失敗）",
@@ -10851,18 +10852,18 @@
    "tr": "Sunucuyla bağlantı kesildi."
   },
   {
-   "zh": "与登记目标脸的相似度低于它不换脸；误锁时调高",
+   "zh": "与目标的相似度低于它不换脸；误锁时调高",
    "src": "qml/BeautyEditor.qml",
-   "zh-TW": "與登記目標臉的相似度低於它不換臉；誤鎖時調高",
-   "en": "Similarity to the enrolled target face below this will not swap; raise it if the wrong face locks",
-   "ja": "登録済みの対象顔との類似度がこれを下回るとスワップしません。誤ってロックした場合は上げてください",
-   "ko": "등록된 대상 얼굴과의 유사도가 이보다 낮으면 스왑하지 않습니다. 잘못 잠기면 올리세요",
-   "es": "La similitud con el rostro objetivo registrado por debajo de este valor no intercambiará; súbelo si se fija el rostro equivocado",
-   "fr": "En dessous de cette similarité avec le visage cible enregistré, pas d'échange ; augmentez en cas de verrouillage erroné",
-   "de": "Unterhalb dieser Ähnlichkeit zum eingetragenen Zielgesicht wird nicht getauscht; bei falscher Sperrung erhöhen",
-   "pt-BR": "Abaixo desta similaridade com o rosto-alvo registrado, não há troca; aumente se travar no rosto errado",
-   "ru": "При сходстве с зарегистрированным целевым лицом ниже этого значения замена не выполняется; повысьте при ошибочной фиксации",
-   "tr": "Kayıtlı hedef yüze benzerlik bunun altındaysa takas yapılmaz; yanlış kilitleme olursa artırın"
+   "zh-TW": "與目標的相似度低於它不換臉；誤鎖時調高",
+   "en": "No swap below this similarity to the target; raise it if the wrong face is locked",
+   "ja": "対象との類似度がこれ未満なら入れ替えません。別の顔をロックする場合は上げてください",
+   "ko": "대상과의 유사도가 이 값보다 낮으면 바꾸지 않습니다. 다른 얼굴이 잠기면 높이세요",
+   "es": "Sin cambio por debajo de esta similitud con el objetivo; súbela si se fija la cara equivocada",
+   "fr": "Pas d’échange sous cette similarité avec la cible ; augmentez-la si un mauvais visage est verrouillé",
+   "de": "Unter dieser Ähnlichkeit zum Ziel wird nicht getauscht; erhöhen, wenn das falsche Gesicht erfasst wird",
+   "pt-BR": "Sem troca abaixo desta semelhança com o alvo; aumente se o rosto errado for travado",
+   "ru": "Ниже этого сходства с целью замена не выполняется; повысьте, если захвачено не то лицо",
+   "tr": "Hedefe benzerlik bunun altındaysa takas yapılmaz; yanlış yüz kilitlenirse artırın"
   },
   {
    "zh": "与鼠标驱动的档位填同一个值。想调快慢，请调灵敏度。",
@@ -12755,6 +12756,35 @@
    "tr": "Yüz çok küçük"
   },
   {
+   "zh": "人脸太小",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "人臉太小",
+   "en": "face too small",
+   "ja": "顔が小さすぎる",
+   "ko": "얼굴이 너무 작음",
+   "es": "cara demasiado pequeña",
+   "fr": "visage trop petit",
+   "de": "Gesicht zu klein",
+   "pt-BR": "rosto muito pequeno",
+   "ru": "лицо слишком маленькое",
+   "tr": "yüz çok küçük"
+  },
+  {
+   "zh": "人脸已就绪。%2 张照片中用了 %1 张",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "人臉已就緒。%2 張照片中用了 %1 張",
+   "en": "Face ready. %1 of %2 photos used",
+   "ja": "顔の準備ができました。%2 枚中 %1 枚の写真を使用",
+   "ko": "얼굴 준비 완료. 사진 %2장 중 %1장 사용",
+   "es": "Cara lista. Se usaron %1 de %2 fotos",
+   "fr": "Visage prêt. %1 photos sur %2 utilisées",
+   "de": "Gesicht bereit. %1 von %2 Fotos verwendet",
+   "pt-BR": "Rosto pronto. %1 de %2 fotos usadas",
+   "ru": "Лицо готово. Использовано фото: %1 из %2",
+   "tr": "Yüz hazır. %2 fotoğraftan %1 tanesi kullanıldı"
+  },
+  {
    "zh": "人脸置信度",
    "src": "qml/BeautyEditor.qml",
    "zh-TW": "人臉置信度",
@@ -12809,6 +12839,21 @@
    "pt-BR": "Rosto difícil de reconhecer",
    "ru": "Лицо плохо распознаётся",
    "tr": "Yüz zor tanınıyor"
+  },
+  {
+   "zh": "人脸难以辨认",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "人臉難以辨認",
+   "en": "face hard to recognize",
+   "ja": "顔を識別しにくい",
+   "ko": "얼굴을 알아보기 어려움",
+   "es": "cara difícil de reconocer",
+   "fr": "visage difficile à reconnaître",
+   "de": "Gesicht schwer erkennbar",
+   "pt-BR": "rosto difícil de reconhecer",
+   "ru": "лицо плохо распознаётся",
+   "tr": "yüz zor tanınıyor"
   },
   {
    "zh": "仅为当前软件路径配置窗口和全屏 G-SYNC，可恢复原设置；显示器和驱动的 G-SYNC 总开关仍需开启。",
@@ -12979,20 +13024,6 @@
    "tr": "Yalnızca bağlantıyı kes (konsol açık kalsın)"
   },
   {
-   "zh": "仅替换资源包里登记的目标脸（按身份识别锁定），其他人不换；有 GAN 模型时用生成换脸，否则用形变换脸",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "僅替換資源包裡登記的目標臉（按身份識別鎖定），其他人不換；有 GAN 模型時用生成換臉，否則用形變換臉",
-   "en": "Only replaces the target face enrolled in the pack (locked by identity recognition); other people are never swapped. Uses a GAN model when present, otherwise landmark warp.",
-   "ja": "パックに登録された対象の顔だけを置換します（本人確認でロック）。他の人はスワップしません。GAN モデルがある場合は生成スワップ、ない場合はランドマークワープを使います。",
-   "ko": "팩에 등록된 대상 얼굴만 교체합니다(신원 인식으로 잠금). 다른 사람은 교체하지 않습니다. GAN 모델이 있으면 생성 스왑을, 없으면 랜드마크 워프를 사용합니다.",
-   "es": "Solo reemplaza el rostro objetivo registrado en el paquete (fijado por reconocimiento de identidad); nunca intercambia a otras personas. Usa un modelo GAN si está presente; si no, deformación por puntos de referencia.",
-   "fr": "Ne remplace que le visage cible enregistré dans le pack (verrouillé par reconnaissance d'identité) ; les autres personnes ne sont jamais échangées. Utilise un modèle GAN s'il est présent, sinon une déformation par points de repère.",
-   "de": "Ersetzt nur das im Paket eingetragene Zielgesicht (per Identitätserkennung gesperrt); andere Personen werden nie getauscht. Mit GAN-Modell generativer Tausch, sonst Landmarken-Verzerrung.",
-   "pt-BR": "Substitui apenas o rosto-alvo registrado no pacote (travado por reconhecimento de identidade); outras pessoas nunca são trocadas. Usa um modelo GAN quando presente; caso contrário, deformação por pontos de referência.",
-   "ru": "Заменяется только целевое лицо из пакета (фиксация по распознаванию идентичности); другие люди никогда не меняются. При наличии GAN-модели — генеративная замена, иначе деформация по точкам.",
-   "tr": "Yalnızca pakette kayıtlı hedef yüz değiştirilir (kimlik tanımayla kilitlenir); başka kişiler asla değiştirilmez. GAN modeli varsa üretici takas, yoksa işaret noktası deforme etme kullanılır."
-  },
-  {
    "zh": "仅本次运行有效",
    "src": "qml/LiveTranslationDialog.qml",
    "zh-TW": "僅本次執行有效",
@@ -13159,6 +13190,20 @@
    "pt-BR": "Remover da playlist; manter arquivo",
    "ru": "Убрать из плейлиста; файл оставить",
    "tr": "Oynatma listesinden kaldır; dosya kalsın"
+  },
+  {
+   "zh": "从照片添加人脸…",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "從照片新增人臉…",
+   "en": "Add face from photo…",
+   "ja": "写真から顔を追加…",
+   "ko": "사진으로 얼굴 추가…",
+   "es": "Añadir cara desde foto…",
+   "fr": "Ajouter un visage depuis une photo…",
+   "de": "Gesicht aus Foto hinzufügen…",
+   "pt-BR": "Adicionar rosto de foto…",
+   "ru": "Добавить лицо из фото…",
+   "tr": "Fotoğraftan yüz ekle…"
   },
   {
    "zh": "从这张采集卡列出的分辨率里选你要用的那一档。帧率列表会随这项选择更新。",
@@ -13859,6 +13904,21 @@
    "pt-BR": "Rosto virado demais",
    "ru": "Лицо слишком повёрнуто",
    "tr": "Yüz çok fazla dönük"
+  },
+  {
+   "zh": "侧脸角度太大",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "側臉角度太大",
+   "en": "face turned too far",
+   "ja": "顔の向きが横すぎる",
+   "ko": "얼굴이 너무 옆으로 돌아감",
+   "es": "cara demasiado girada",
+   "fr": "visage trop tourné",
+   "de": "Gesicht zu stark gedreht",
+   "pt-BR": "rosto virado demais",
+   "ru": "лицо слишком повёрнуто",
+   "tr": "yüz çok fazla dönük"
   },
   {
    "zh": "保存",
@@ -19714,6 +19774,20 @@
    "tr": "Yalnızca taramalı olarak işaretlenmiş videoyu işler; donanımsal çözmede GPU kullanır. Yazılımla çözme uyumlu bir filtre kullanır. Bir sonraki video açılışında uygulanır."
   },
   {
+   "zh": "只替换选定的目标人物，画面中的其他人保持不变",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "只替換選定的目標人物，畫面中的其他人保持不變",
+   "en": "Replaces only the chosen target; everyone else in the picture stays unchanged",
+   "ja": "選んだ対象の人物だけを入れ替え、画面内のほかの人はそのままです",
+   "ko": "선택한 대상만 바꾸고 화면의 다른 사람은 그대로 둡니다",
+   "es": "Solo reemplaza al objetivo elegido; el resto de personas de la imagen no cambia",
+   "fr": "Remplace uniquement la cible choisie ; les autres personnes de l’image restent inchangées",
+   "de": "Ersetzt nur das gewählte Ziel; alle anderen im Bild bleiben unverändert",
+   "pt-BR": "Substitui apenas o alvo escolhido; as demais pessoas na imagem continuam iguais",
+   "ru": "Заменяется только выбранная цель; остальные люди в кадре не меняются",
+   "tr": "Yalnızca seçilen hedef değiştirilir; görüntüdeki diğer herkes aynı kalır"
+  },
+  {
    "zh": "只有节点模式使用编辑连接",
    "src": "src/engine/EffectChain.cpp",
    "zh-TW": "只有節點模式使用編輯連接",
@@ -20496,6 +20570,20 @@
    "pt-BR": "O nome aparece nos menus predefinidos do modo Mínimo e na página Exportar",
    "ru": "Имя появляется в предустановленных меню Минимального режима и на странице Экспорт",
    "tr": "Ad, Minimal modun ve Dışa Aktar sayfasının ön ayar menülerinde görünür"
+  },
+  {
+   "zh": "名称只能包含字母、数字、下划线和连字符",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "名稱只能包含字母、數字、底線和連字號",
+   "en": "Names may contain only letters A–Z, digits, underscores and hyphens",
+   "ja": "名前に使えるのは英字、数字、アンダースコア、ハイフンだけです",
+   "ko": "이름에는 영문자, 숫자, 밑줄, 하이픈만 쓸 수 있습니다",
+   "es": "El nombre solo puede contener letras A–Z, números, guiones bajos y guiones",
+   "fr": "Le nom ne peut contenir que des lettres A–Z, des chiffres, des traits de soulignement et des tirets",
+   "de": "Der Name darf nur Buchstaben A–Z, Ziffern, Unterstriche und Bindestriche enthalten",
+   "pt-BR": "O nome só pode conter letras A–Z, números, sublinhados e hifens",
+   "ru": "Имя может содержать только латинские буквы, цифры, подчёркивания и дефисы",
+   "tr": "Ad yalnızca A–Z harfleri, rakam, alt çizgi ve kısa çizgi içerebilir"
   },
   {
    "zh": "名称无效或重复",
@@ -23268,6 +23356,21 @@
    "pt-BR": "Muito desfocada",
    "ru": "Слишком размыто",
    "tr": "Çok bulanık"
+  },
+  {
+   "zh": "太模糊",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "太模糊",
+   "en": "too blurred",
+   "ja": "ぼやけすぎ",
+   "ko": "너무 흐림",
+   "es": "demasiado borrosa",
+   "fr": "trop floue",
+   "de": "zu unscharf",
+   "pt-BR": "muito desfocada",
+   "ru": "слишком размыто",
+   "tr": "çok bulanık"
   },
   {
    "zh": "失败 · 点击重试",
@@ -26994,6 +27097,20 @@
    "tr": "İptal edildi."
   },
   {
+   "zh": "已取消准备",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "已取消準備",
+   "en": "Preparation cancelled",
+   "ja": "準備をキャンセルしました",
+   "ko": "준비를 취소했습니다",
+   "es": "Preparación cancelada",
+   "fr": "Préparation annulée",
+   "de": "Vorbereitung abgebrochen",
+   "pt-BR": "Preparação cancelada",
+   "ru": "Подготовка отменена",
+   "tr": "Hazırlık iptal edildi"
+  },
+  {
    "zh": "已取消启动默认预设",
    "src": "qml/ManagePresetsDialog.qml",
    "zh-TW": "已取消啟動預設預設",
@@ -27062,20 +27179,6 @@
    "pt-BR": "Pesquisa cancelada",
    "ru": "Поиск отменён",
    "tr": "Arama iptal edildi"
-  },
-  {
-   "zh": "已取消生成",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "已取消生成",
-   "en": "Build cancelled",
-   "ja": "作成を取り消しました",
-   "ko": "생성을 취소했습니다",
-   "es": "Generación cancelada",
-   "fr": "Création annulée",
-   "de": "Erstellung abgebrochen",
-   "pt-BR": "Geração cancelada",
-   "ru": "Создание отменено",
-   "tr": "Oluşturma iptal edildi"
   },
   {
    "zh": "已取消登录。",
@@ -27806,6 +27909,20 @@
    "tr": "Sabit jiroskop kalibrasyonu başladı. Kumandayı masaya düz koyup 1 saniye kıpırdatmayın."
   },
   {
+   "zh": "已找到%1，脸已转开",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "已找到%1，臉已轉開",
+   "en": "%1 found, face turned away",
+   "ja": "%1 が見つかりましたが、顔が横を向いています",
+   "ko": "%1 찾음, 얼굴이 돌아가 있음",
+   "es": "Encontrado: %1, cara girada",
+   "fr": "Trouvé : %1, visage détourné",
+   "de": "Gefunden: %1, Gesicht abgewandt",
+   "pt-BR": "Encontrado: %1, rosto virado",
+   "ru": "Найдено: %1, лицо отвёрнуто",
+   "tr": "%1 bulundu, yüz başka yöne dönük"
+  },
+  {
    "zh": "已按片源自动选档：%1",
    "src": "src/ui/bridge/Enhancement.cpp",
    "zh-TW": "已按片源自動選檔：%1",
@@ -27972,20 +28089,6 @@
    "pt-BR": "Um lote de imagens já está sendo processado",
    "ru": "Часть изображений уже обрабатывается",
    "tr": "Zaten bir görüntü grubu işleniyor"
-  },
-  {
-   "zh": "已有同名资源，请换一个名称",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "已有同名資源，請換一個名稱",
-   "en": "That name is already in use; choose another",
-   "ja": "同じ名前のものがあります。別の名前にしてください",
-   "ko": "같은 이름이 이미 있습니다. 다른 이름을 사용하세요",
-   "es": "Ese nombre ya existe; elige otro",
-   "fr": "Ce nom existe déjà ; choisissez-en un autre",
-   "de": "Dieser Name ist bereits vergeben; bitte einen anderen wählen",
-   "pt-BR": "Esse nome já existe; escolha outro",
-   "ru": "Такое имя уже есть; выберите другое",
-   "tr": "Bu ad zaten var; başka bir ad seçin"
   },
   {
    "zh": "已有同名预设，换一个名称才能保存",
@@ -29108,20 +29211,6 @@
    "tr": "Öneriyi uygula"
   },
   {
-   "zh": "应用数据目录 face-swap 文件夹下的资源包，可用下方的照片生成",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "應用資料目錄 face-swap 資料夾下的資源包，可用下方的照片生成",
-   "en": "Pack in the face-swap folder under the app data directory; build one from photos below",
-   "ja": "アプリデータの face-swap フォルダにあるパック。下の写真から作成できます",
-   "ko": "앱 데이터의 face-swap 폴더에 있는 팩. 아래 사진으로 만들 수 있습니다",
-   "es": "Paquete de la carpeta face-swap de los datos de la aplicación; créalo con las fotos de abajo",
-   "fr": "Pack du dossier face-swap des données d’application ; créez-le à partir des photos ci-dessous",
-   "de": "Paket im face-swap-Ordner unter dem App-Datenverzeichnis; unten aus Fotos erstellen",
-   "pt-BR": "Pacote da pasta face-swap nos dados do aplicativo; crie-o com as fotos abaixo",
-   "ru": "Пакет из папки face-swap в каталоге данных приложения; создаётся из фото ниже",
-   "tr": "Uygulama veri dizinindeki face-swap klasöründeki paket; aşağıdaki fotoğraflardan oluşturulabilir"
-  },
-  {
    "zh": "应用裁剪",
    "src": "qml/ScreenCropEditor.qml",
    "zh-TW": "套用裁剪",
@@ -29596,6 +29685,20 @@
    "pt-BR": "Estimado a partir do que foi escrito uma vez que a escrita começa",
    "ru": "Оценивается из того, что было написано, как только началось письмо",
    "tr": "Yazma başladıktan sonra yazılandan tahmin edilir"
+  },
+  {
+   "zh": "开始准备",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "開始準備",
+   "en": "Prepare",
+   "ja": "準備開始",
+   "ko": "준비 시작",
+   "es": "Preparar",
+   "fr": "Préparer",
+   "de": "Vorbereiten",
+   "pt-BR": "Preparar",
+   "ru": "Подготовить",
+   "tr": "Hazırla"
   },
   {
    "zh": "开始后键鼠交给主机；Ctrl+Alt+Shift+Z 释放，+Q 断开，+S 统计",
@@ -33981,6 +34084,20 @@
    "tr": "Seçilen mikrofon bulunamadı; yeniden takın ya da başka birini seçin"
   },
   {
+   "zh": "找不到模型说明文件",
+   "src": "src/ui/bridge/FaceSwap.cpp",
+   "zh-TW": "找不到模型說明檔案",
+   "en": "The model guide file was not found",
+   "ja": "モデルの説明ファイルが見つかりません",
+   "ko": "모델 안내 파일을 찾을 수 없습니다",
+   "es": "No se encontró el archivo de guía de modelos",
+   "fr": "Fichier du guide des modèles introuvable",
+   "de": "Die Modellanleitung wurde nicht gefunden",
+   "pt-BR": "Arquivo do guia de modelos não encontrado",
+   "ru": "Файл описания моделей не найден",
+   "tr": "Model kılavuzu dosyası bulunamadı"
+  },
+  {
    "zh": "找不到美乐威运行库 LibMWCapture.dll（应在软件的 runtime\\magewell 文件夹里，或装美乐威驱动/SDK）",
    "src": "src/ui/bridge/Capture.cpp",
    "zh-TW": "找不到美樂威執行庫 LibMWCapture.dll（應在軟體的 runtime\\magewell 資料夾裡，或裝美樂威驅動/SDK）",
@@ -34807,6 +34924,34 @@
    "tr": "Başka kart"
   },
   {
+   "zh": "换上去的脸",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "換上去的臉",
+   "en": "Face to put on",
+   "ja": "入れる顔",
+   "ko": "넣을 얼굴",
+   "es": "Cara que se pondrá",
+   "fr": "Visage à appliquer",
+   "de": "Einzusetzendes Gesicht",
+   "pt-BR": "Rosto a colocar",
+   "ru": "Лицо для замены",
+   "tr": "Takılacak yüz"
+  },
+  {
+   "zh": "换成",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "換成",
+   "en": "With",
+   "ja": "入れる顔",
+   "ko": "넣을 얼굴",
+   "es": "Por",
+   "fr": "Par",
+   "de": "Durch",
+   "pt-BR": "Por",
+   "ru": "На",
+   "tr": "Şununla"
+  },
+  {
    "zh": "换脸 %1%",
    "src": "src/ui/bridge/Enhancement.cpp",
    "zh-TW": "換臉 %1%",
@@ -34835,46 +34980,60 @@
    "tr": "Takas şiddeti"
   },
   {
-   "zh": "换脸源图片",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "換臉源圖片",
-   "en": "Swap source images",
-   "ja": "スワップ元画像",
-   "ko": "스왑 소스 이미지",
-   "es": "Imágenes fuente del cambio",
-   "fr": "Images source de l'échange",
-   "de": "Tausch-Quellbilder",
-   "pt-BR": "Imagens fonte da troca",
-   "ru": "Исходные изображения замены",
-   "tr": "Takas kaynak görselleri"
+   "zh": "换脸模型下载失败：%1",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "換臉模型下載失敗：%1",
+   "en": "Face swap model download failed: %1",
+   "ja": "顔スワップモデルのダウンロードに失敗しました：%1",
+   "ko": "얼굴 스왑 모델 다운로드 실패: %1",
+   "es": "Error al descargar los modelos de cambio de cara: %1",
+   "fr": "Échec du téléchargement des modèles d’échange de visage : %1",
+   "de": "Download der Gesichtstausch-Modelle fehlgeschlagen: %1",
+   "pt-BR": "Falha ao baixar os modelos de troca de rosto: %1",
+   "ru": "Не удалось скачать модели замены лица: %1",
+   "tr": "Yüz takası modelleri indirilemedi: %1"
   },
   {
-   "zh": "换脸资源包",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "換臉資源包",
-   "en": "Face-swap pack",
-   "ja": "顔スワップパック",
-   "ko": "얼굴 스왑 팩",
-   "es": "Paquete de cambio de cara",
-   "fr": "Pack d'échange de visage",
-   "de": "Gesichtstausch-Paket",
-   "pt-BR": "Pacote de troca de rosto",
-   "ru": "Пакет замены лица",
-   "tr": "Yüz takas paketi"
-  },
-  {
-   "zh": "换脸资源包已生成：%1（%2 张照片可用）",
+   "zh": "换脸模型尚未安装",
    "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "換臉資源包已生成：%1（%2 張照片可用）",
-   "en": "Face-swap pack built: %1 (%2 photos usable)",
-   "ja": "顔入れ替えパックを作成しました：%1（使える写真 %2 枚）",
-   "ko": "얼굴 교체 팩을 만들었습니다: %1(사용 가능한 사진 %2장)",
-   "es": "Paquete de cambio de cara creado: %1 (%2 fotos utilizables)",
-   "fr": "Pack d’échange de visage créé : %1 (%2 photos utilisables)",
-   "de": "Gesichtstausch-Paket erstellt: %1 (%2 Fotos verwendbar)",
-   "pt-BR": "Pacote de troca de rosto criado: %1 (%2 fotos utilizáveis)",
-   "ru": "Пакет замены лица создан: %1 (подходящих фото: %2)",
-   "tr": "Yüz değiştirme paketi oluşturuldu: %1 (%2 fotoğraf kullanılabilir)"
+   "zh-TW": "換臉模型尚未安裝",
+   "en": "Face swap models are not installed",
+   "ja": "顔スワップモデルがインストールされていません",
+   "ko": "얼굴 스왑 모델이 설치되지 않았습니다",
+   "es": "Los modelos de cambio de cara no están instalados",
+   "fr": "Les modèles d’échange de visage ne sont pas installés",
+   "de": "Die Gesichtstausch-Modelle sind nicht installiert",
+   "pt-BR": "Os modelos de troca de rosto não estão instalados",
+   "ru": "Модели замены лица не установлены",
+   "tr": "Yüz takası modelleri yüklü değil"
+  },
+  {
+   "zh": "换脸模型尚未安装（%1 MB）",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "換臉模型尚未安裝（%1 MB）",
+   "en": "Face swap models are not installed (%1 MB)",
+   "ja": "顔スワップモデルがインストールされていません（%1 MB）",
+   "ko": "얼굴 스왑 모델이 설치되지 않았습니다(%1 MB)",
+   "es": "Los modelos de cambio de cara no están instalados (%1 MB)",
+   "fr": "Les modèles d’échange de visage ne sont pas installés (%1 Mo)",
+   "de": "Die Gesichtstausch-Modelle sind nicht installiert (%1 MB)",
+   "pt-BR": "Os modelos de troca de rosto não estão instalados (%1 MB)",
+   "ru": "Модели замены лица не установлены (%1 МБ)",
+   "tr": "Yüz takası modelleri yüklü değil (%1 MB)"
+  },
+  {
+   "zh": "换脸模型已就绪",
+   "src": "src/ui/bridge/FaceSwap.cpp",
+   "zh-TW": "換臉模型已就緒",
+   "en": "Face swap models are ready",
+   "ja": "顔スワップモデルの準備ができました",
+   "ko": "얼굴 스왑 모델 준비 완료",
+   "es": "Los modelos de cambio de cara están listos",
+   "fr": "Les modèles d’échange de visage sont prêts",
+   "de": "Die Gesichtstausch-Modelle sind bereit",
+   "pt-BR": "Os modelos de troca de rosto estão prontos",
+   "ru": "Модели замены лица готовы",
+   "tr": "Yüz takası modelleri hazır"
   },
   {
    "zh": "排序",
@@ -36837,6 +36996,20 @@
    "tr": "Otomatik yeniden bağlan"
   },
   {
+   "zh": "新人脸的名称（字母、数字、- 和 _）",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "新人臉的名稱（字母、數字、- 和 _）",
+   "en": "Name of the new face (letters, digits, - and _)",
+   "ja": "新しい顔の名前（英字、数字、- と _）",
+   "ko": "새 얼굴 이름(영문자, 숫자, - 및 _)",
+   "es": "Nombre de la nueva cara (letras, números, - y _)",
+   "fr": "Nom du nouveau visage (lettres, chiffres, - et _)",
+   "de": "Name des neuen Gesichts (Buchstaben, Ziffern, - und _)",
+   "pt-BR": "Nome do novo rosto (letras, números, - e _)",
+   "ru": "Имя нового лица (латинские буквы, цифры, - и _)",
+   "tr": "Yeni yüzün adı (harfler, rakamlar, - ve _)"
+  },
+  {
    "zh": "新建档案",
    "src": "qml/ControllerBindingsPage.qml",
    "zh-TW": "新增檔案",
@@ -36879,6 +37052,20 @@
    "tr": "Ani hareket telafisi"
   },
   {
+   "zh": "新目标的名称（字母、数字、- 和 _）",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "新目標的名稱（字母、數字、- 和 _）",
+   "en": "Name of the new target (letters, digits, - and _)",
+   "ja": "新しい対象の名前（英字、数字、- と _）",
+   "ko": "새 대상 이름(영문자, 숫자, - 및 _)",
+   "es": "Nombre del nuevo objetivo (letras, números, - y _)",
+   "fr": "Nom de la nouvelle cible (lettres, chiffres, - et _)",
+   "de": "Name des neuen Ziels (Buchstaben, Ziffern, - und _)",
+   "pt-BR": "Nome do novo alvo (letras, números, - e _)",
+   "ru": "Имя новой цели (латинские буквы, цифры, - и _)",
+   "tr": "Yeni hedefin adı (harfler, rakamlar, - ve _)"
+  },
+  {
    "zh": "新账号加密存档保存失败，未切换账号。请检查目录权限后重新登录。",
    "src": "src/ui/PsnService.cpp",
    "zh-TW": "新帳號加密存檔儲存失敗，未切換帳號。請檢查資料夾權限後重新登入。",
@@ -36891,20 +37078,6 @@
    "pt-BR": "Falha ao salvar o arquivo criptografado da nova conta; a conta não foi alterada. Verifique as permissões da pasta e faça login novamente.",
    "ru": "Не удалось сохранить зашифрованные данные нового аккаунта; аккаунт не переключён. Проверьте права доступа к папке и войдите снова.",
    "tr": "Yeni hesabın şifreli kayıt dosyası kaydedilemedi; hesap değiştirilmedi. Klasör izinlerini kontrol edip tekrar oturum açın."
-  },
-  {
-   "zh": "新资源包名称",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "新資源包名稱",
-   "en": "New pack name",
-   "ja": "新しいパック名",
-   "ko": "새 팩 이름",
-   "es": "Nombre del paquete nuevo",
-   "fr": "Nom du nouveau pack",
-   "de": "Name des neuen Pakets",
-   "pt-BR": "Nome do novo pacote",
-   "ru": "Имя нового пакета",
-   "tr": "Yeni paket adı"
   },
   {
    "zh": "新预设名称",
@@ -37367,6 +37540,34 @@
    "pt-BR": "Não foi possível gravar na pasta de atualização",
    "ru": "Не удалось записать данные в папку обновления",
    "tr": "Güncelleme klasörüne yazılamıyor"
+  },
+  {
+   "zh": "无法准备人脸：%1",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "無法準備人臉：%1",
+   "en": "Could not prepare the face: %1",
+   "ja": "顔を準備できませんでした：%1",
+   "ko": "얼굴을 준비할 수 없습니다: %1",
+   "es": "No se pudo preparar la cara: %1",
+   "fr": "Impossible de préparer le visage : %1",
+   "de": "Gesicht konnte nicht vorbereitet werden: %1",
+   "pt-BR": "Não foi possível preparar o rosto: %1",
+   "ru": "Не удалось подготовить лицо: %1",
+   "tr": "Yüz hazırlanamadı: %1"
+  },
+  {
+   "zh": "无法准备目标：%1",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "無法準備目標：%1",
+   "en": "Could not prepare the target: %1",
+   "ja": "対象を準備できませんでした：%1",
+   "ko": "대상을 준비할 수 없습니다: %1",
+   "es": "No se pudo preparar el objetivo: %1",
+   "fr": "Impossible de préparer la cible : %1",
+   "de": "Ziel konnte nicht vorbereitet werden: %1",
+   "pt-BR": "Não foi possível preparar o alvo: %1",
+   "ru": "Не удалось подготовить цель: %1",
+   "tr": "Hedef hazırlanamadı: %1"
   },
   {
    "zh": "无法分配媒体上下文",
@@ -38445,6 +38646,21 @@
    "pt-BR": "Não é possível ler a imagem",
    "ru": "Не удаётся прочитать изображение",
    "tr": "Görüntü okunamıyor"
+  },
+  {
+   "zh": "无法读取图片",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "無法讀取圖片",
+   "en": "unreadable image",
+   "ja": "画像を読み込めない",
+   "ko": "이미지를 읽을 수 없음",
+   "es": "imagen ilegible",
+   "fr": "image illisible",
+   "de": "Bild nicht lesbar",
+   "pt-BR": "imagem ilegível",
+   "ru": "изображение не читается",
+   "tr": "görüntü okunamıyor"
   },
   {
    "zh": "无法读取媒体信息",
@@ -40239,20 +40455,6 @@
    "tr": "Diğer Ses Ayarları…"
   },
   {
-   "zh": "更换文件夹",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "更換資料夾",
-   "en": "Change folder",
-   "ja": "フォルダを変更",
-   "ko": "폴더 변경",
-   "es": "Cambiar carpeta",
-   "fr": "Changer de dossier",
-   "de": "Ordner ändern",
-   "pt-BR": "Trocar pasta",
-   "ru": "Сменить папку",
-   "tr": "Klasörü değiştir"
-  },
-  {
    "zh": "更改…",
    "src": "qml/SettingsPage.qml",
    "zh-TW": "更改…",
@@ -40349,6 +40551,20 @@
    "pt-BR": "Atualizar componentes",
    "ru": "Обновление компонентов",
    "tr": "Bileşenleri güncelle"
+  },
+  {
+   "zh": "替换",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "替換",
+   "en": "Replace",
+   "ja": "置き換える人",
+   "ko": "바꿀 사람",
+   "es": "Reemplazar",
+   "fr": "Remplacer",
+   "de": "Ersetzen",
+   "pt-BR": "Substituir",
+   "ru": "Заменить",
+   "tr": "Değiştir"
   },
   {
    "zh": "最后看帧率和耗时",
@@ -43039,6 +43255,20 @@
    "tr": "Model dosyaları kullanımda. Daha sonra tekrar deneyin."
   },
   {
+   "zh": "模型由各自的发布者按其研究 / 非商业许可提供。",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "模型由各自的發布者按其研究 / 非商業授權提供。",
+   "en": "The models come from their publishers under their own research / non-commercial licences.",
+   "ja": "モデルは各公開元から、それぞれの研究用 / 非商用ライセンスで提供されています。",
+   "ko": "모델은 각 배포자가 자체 연구용 / 비상업용 라이선스로 제공합니다.",
+   "es": "Los modelos los proporcionan sus editores bajo sus propias licencias de investigación / no comerciales.",
+   "fr": "Les modèles sont fournis par leurs éditeurs sous leurs propres licences de recherche / non commerciales.",
+   "de": "Die Modelle stammen von ihren Herausgebern unter deren eigenen Forschungs- bzw. nichtkommerziellen Lizenzen.",
+   "pt-BR": "Os modelos são fornecidos por seus publicadores sob as próprias licenças de pesquisa / não comerciais.",
+   "ru": "Модели предоставляются их издателями по собственным исследовательским / некоммерческим лицензиям.",
+   "tr": "Modeller, yayıncıları tarafından kendi araştırma / ticari olmayan lisanslarıyla sunulur."
+  },
+  {
    "zh": "模型解压超时，请重试",
    "src": "src/ui/TranslationAssets.cpp",
    "zh-TW": "模型解壓縮逾時，請重試",
@@ -43389,6 +43619,20 @@
    "tr": "Pozitif: canlı; negatif: ölçülü"
   },
   {
+   "zh": "正在下载换脸模型：%1 / %2 MB",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在下載換臉模型：%1 / %2 MB",
+   "en": "Downloading face swap models: %1 / %2 MB",
+   "ja": "顔スワップモデルをダウンロード中：%1 / %2 MB",
+   "ko": "얼굴 스왑 모델 다운로드 중: %1 / %2 MB",
+   "es": "Descargando modelos de cambio de cara: %1 / %2 MB",
+   "fr": "Téléchargement des modèles d’échange de visage : %1 / %2 Mo",
+   "de": "Gesichtstausch-Modelle werden geladen: %1 / %2 MB",
+   "pt-BR": "Baixando modelos de troca de rosto: %1 / %2 MB",
+   "ru": "Загрузка моделей замены лица: %1 / %2 МБ",
+   "tr": "Yüz takası modelleri indiriliyor: %1 / %2 MB"
+  },
+  {
    "zh": "正在下载更新",
    "src": "qml/UpdateDialog.qml",
    "zh-TW": "正在下載更新",
@@ -43487,6 +43731,20 @@
    "tr": "RX 7000 NR hazırlanıyor. Başlangıç sırasında video NR olmadan devam eder."
   },
   {
+   "zh": "正在准备人脸：第 %1 张，共 %2 张",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在準備人臉：第 %1 張，共 %2 張",
+   "en": "Preparing face: photo %1 of %2",
+   "ja": "顔を準備中：%2 枚中 %1 枚目",
+   "ko": "얼굴 준비 중: 사진 %2장 중 %1번째",
+   "es": "Preparando la cara: foto %1 de %2",
+   "fr": "Préparation du visage : photo %1 sur %2",
+   "de": "Gesicht wird vorbereitet: Foto %1 von %2",
+   "pt-BR": "Preparando o rosto: foto %1 de %2",
+   "ru": "Подготовка лица: фото %1 из %2",
+   "tr": "Yüz hazırlanıyor: fotoğraf %1 / %2"
+  },
+  {
    "zh": "正在准备增强",
    "src": "qml/ProPage.qml",
    "zh-TW": "正在準備增強",
@@ -43527,6 +43785,20 @@
    "pt-BR": "Preparando a tarefa de exportação separada",
    "ru": "Подготовка отдельной экспортной работы",
    "tr": "Ayrı dışa aktarma işi hazırlanıyor"
+  },
+  {
+   "zh": "正在准备目标：第 %1 张，共 %2 张",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在準備目標：第 %1 張，共 %2 張",
+   "en": "Preparing target: photo %1 of %2",
+   "ja": "対象を準備中：%2 枚中 %1 枚目",
+   "ko": "대상 준비 중: 사진 %2장 중 %1번째",
+   "es": "Preparando el objetivo: foto %1 de %2",
+   "fr": "Préparation de la cible : photo %1 sur %2",
+   "de": "Ziel wird vorbereitet: Foto %1 von %2",
+   "pt-BR": "Preparando o alvo: foto %1 de %2",
+   "ru": "Подготовка цели: фото %1 из %2",
+   "tr": "Hedef hazırlanıyor: fotoğraf %1 / %2"
   },
   {
    "zh": "正在分块增强大图，保留完整输出尺寸…",
@@ -43935,6 +44207,34 @@
    "tr": "Orijinal görüntüyle karşılaştırılıyor"
   },
   {
+   "zh": "正在寻找%1",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在尋找%1",
+   "en": "Looking for %1",
+   "ja": "%1 を探しています",
+   "ko": "%1 찾는 중",
+   "es": "Buscando %1",
+   "fr": "Recherche de %1",
+   "de": "Suche nach %1",
+   "pt-BR": "Procurando %1",
+   "ru": "Поиск: %1",
+   "tr": "%1 aranıyor"
+  },
+  {
+   "zh": "正在寻找%1：最佳匹配 %2%",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在尋找%1：最佳匹配 %2%",
+   "en": "Looking for %1: best match %2%",
+   "ja": "%1 を探しています：最良一致 %2%",
+   "ko": "%1 찾는 중: 최고 일치 %2%",
+   "es": "Buscando %1: mejor coincidencia %2%",
+   "fr": "Recherche de %1 : meilleure correspondance %2 %",
+   "de": "Suche nach %1: beste Übereinstimmung %2 %",
+   "pt-BR": "Procurando %1: melhor correspondência %2%",
+   "ru": "Поиск: %1, лучшее совпадение %2%",
+   "tr": "%1 aranıyor: en iyi eşleşme %%2"
+  },
+  {
    "zh": "正在导出：{}张源帧 / {}张编码帧（{}）",
    "src": "src/engine/VideoExportJob.cpp",
    "zh-TW": "正在匯出：{}張源幀 / {}張編碼幀（{}）",
@@ -44243,6 +44543,34 @@
    "tr": "Güncelleniyor"
   },
   {
+   "zh": "正在替换%1",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在替換%1",
+   "en": "Swapping %1",
+   "ja": "%1 を入れ替え中",
+   "ko": "%1 바꾸는 중",
+   "es": "Reemplazando %1",
+   "fr": "Remplacement de %1",
+   "de": "Ersetze %1",
+   "pt-BR": "Substituindo %1",
+   "ru": "Замена: %1",
+   "tr": "%1 değiştiriliyor"
+  },
+  {
+   "zh": "正在替换%1（匹配 %2%）",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "正在替換%1（匹配 %2%）",
+   "en": "Swapping %1 (match %2%)",
+   "ja": "%1 を入れ替え中（一致 %2%）",
+   "ko": "%1 바꾸는 중(일치 %2%)",
+   "es": "Reemplazando %1 (coincidencia %2%)",
+   "fr": "Remplacement de %1 (correspondance %2 %)",
+   "de": "Ersetze %1 (Übereinstimmung %2 %)",
+   "pt-BR": "Substituindo %1 (correspondência %2%)",
+   "ru": "Замена: %1 (совпадение %2%)",
+   "tr": "%1 değiştiriliyor (eşleşme %%2)"
+  },
+  {
    "zh": "正在查看",
    "src": "qml/PlaylistWindow.qml",
    "zh-TW": "正在檢視",
@@ -44339,34 +44667,6 @@
    "pt-BR": "Medindo a resposta da imagem %1% · Esc cancela",
    "ru": "Измерение отклика изображения %1% · Esc отменяет",
    "tr": "Video tepkisi ölçülüyor %1% · Esc iptal eder"
-  },
-  {
-   "zh": "正在生成换脸资源包…",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "正在生成換臉資源包…",
-   "en": "Building face-swap pack…",
-   "ja": "顔スワップパックを生成中…",
-   "ko": "얼굴 스왑 팩 생성 중…",
-   "es": "Creando paquete de cambio de cara…",
-   "fr": "Création du pack d'échange de visage…",
-   "de": "Gesichtstausch-Paket wird erstellt…",
-   "pt-BR": "Criando pacote de troca de rosto…",
-   "ru": "Создание пакета замены лица…",
-   "tr": "Yüz takas paketi oluşturuluyor…"
-  },
-  {
-   "zh": "正在生成目标脸资料…",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "正在生成目標臉資料…",
-   "en": "Building the target profile…",
-   "ja": "ターゲット顔データを作成中…",
-   "ko": "대상 얼굴 자료를 만드는 중…",
-   "es": "Creando el perfil de destino…",
-   "fr": "Création du profil cible…",
-   "de": "Zielprofil wird erstellt…",
-   "pt-BR": "Criando o perfil de destino…",
-   "ru": "Создание профиля цели…",
-   "tr": "Hedef profil oluşturuluyor…"
   },
   {
    "zh": "正在登录 Xbox 串流服务…",
@@ -45531,20 +45831,6 @@
    "tr": "Kullanılabilir ana altyazı yok, bu yüzden otomatik hizalama yapılamaz"
   },
   {
-   "zh": "没有可用的人脸照片",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "沒有可用的人臉照片",
-   "en": "No usable face photos",
-   "ja": "使える顔写真がありません",
-   "ko": "사용할 수 있는 얼굴 사진이 없습니다",
-   "es": "No hay fotos de cara utilizables",
-   "fr": "Aucune photo de visage utilisable",
-   "de": "Keine verwendbaren Gesichtsfotos",
-   "pt-BR": "Nenhuma foto de rosto utilizável",
-   "ru": "Нет подходящих фото лица",
-   "tr": "Kullanılabilir yüz fotoğrafı yok"
-  },
-  {
    "zh": "没有可用的字幕内容",
    "src": "src/engine/Subtitles.cpp",
    "zh-TW": "沒有可用的字幕內容",
@@ -45627,6 +45913,21 @@
    "pt-BR": "Nenhum rosto encontrado",
    "ru": "Лицо не найдено",
    "tr": "Yüz bulunamadı"
+  },
+  {
+   "zh": "没有找到人脸",
+   "ctx": "reason",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "沒有找到人臉",
+   "en": "no face found",
+   "ja": "顔が見つからない",
+   "ko": "얼굴을 찾지 못함",
+   "es": "no se encontró ninguna cara",
+   "fr": "aucun visage trouvé",
+   "de": "kein Gesicht gefunden",
+   "pt-BR": "nenhum rosto encontrado",
+   "ru": "лицо не найдено",
+   "tr": "yüz bulunamadı"
   },
   {
    "zh": "没有收到视频数据。通常是防火墙或端口转发没有放行 UDP 47998–48010。",
@@ -47603,34 +47904,6 @@
    "tr": "Üretilen kareler atlandı ya da atıldı (kare üretimi geride kaldı)"
   },
   {
-   "zh": "生成目标脸资料",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "生成目標臉資料",
-   "en": "Build target profile",
-   "ja": "ターゲット顔データを作成",
-   "ko": "대상 얼굴 자료 만들기",
-   "es": "Crear perfil de destino",
-   "fr": "Créer le profil cible",
-   "de": "Zielprofil erstellen",
-   "pt-BR": "Criar perfil de destino",
-   "ru": "Создать профиль цели",
-   "tr": "Hedef profil oluştur"
-  },
-  {
-   "zh": "生成资源包",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "生成資源包",
-   "en": "Build pack",
-   "ja": "パックを生成",
-   "ko": "팩 생성",
-   "es": "Crear paquete",
-   "fr": "Créer le pack",
-   "de": "Paket erstellen",
-   "pt-BR": "Criar pacote",
-   "ru": "Создать пакет",
-   "tr": "Paket oluştur"
-  },
-  {
    "zh": "生效中",
    "src": "src/ui/bridge/FrameGeneration.cpp",
    "zh-TW": "生效中",
@@ -47797,6 +48070,34 @@
    "pt-BR": "Traduz na placa de vídeo (Vulkan) em menos de um segundo por linha; usa a CPU se não houver placa disponível.",
    "ru": "Переводит на видеокарте (Vulkan) быстрее секунды на строку; без подходящей видеокарты — на ЦП.",
    "tr": "Ekran kartında (Vulkan) satır başına bir saniyeden kısa sürede çevirir; kullanılabilir kart yoksa işlemciye döner."
+  },
+  {
+   "zh": "用照片新建目标",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "用照片新建目標",
+   "en": "New target from photos",
+   "ja": "写真から新しい対象を作成",
+   "ko": "사진으로 새 대상 만들기",
+   "es": "Nuevo objetivo a partir de fotos",
+   "fr": "Nouvelle cible à partir de photos",
+   "de": "Neues Ziel aus Fotos",
+   "pt-BR": "Novo alvo a partir de fotos",
+   "ru": "Новая цель из фото",
+   "tr": "Fotoğraflardan yeni hedef"
+  },
+  {
+   "zh": "用照片新建目标…",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "用照片新建目標…",
+   "en": "New target from photos…",
+   "ja": "写真から新しい対象を作成…",
+   "ko": "사진으로 새 대상 만들기…",
+   "es": "Nuevo objetivo a partir de fotos…",
+   "fr": "Nouvelle cible à partir de photos…",
+   "de": "Neues Ziel aus Fotos…",
+   "pt-BR": "Novo alvo a partir de fotos…",
+   "ru": "Новая цель из фото…",
+   "tr": "Fotoğraflardan yeni hedef…"
   },
   {
    "zh": "用远程游玩控制 PS5",
@@ -48245,6 +48546,34 @@
    "pt-BR": "Imagem interrompida; solicitando um quadro de chaves para recuperar...",
    "ru": "Фотография прервана; запросить ключевой кадр для восстановления...",
    "tr": "Görüntü kesildi; kurtarmak için anahtar kare isteniyor…"
+  },
+  {
+   "zh": "画面中没有人脸",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "畫面中沒有人臉",
+   "en": "No face in the picture",
+   "ja": "画面に顔がありません",
+   "ko": "화면에 얼굴이 없습니다",
+   "es": "No hay ninguna cara en la imagen",
+   "fr": "Aucun visage dans l’image",
+   "de": "Kein Gesicht im Bild",
+   "pt-BR": "Nenhum rosto na imagem",
+   "ru": "В кадре нет лиц",
+   "tr": "Görüntüde yüz yok"
+  },
+  {
+   "zh": "画面中要被替换的人",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "畫面中要被替換的人",
+   "en": "The person in the picture to replace",
+   "ja": "画面内で置き換える人物",
+   "ko": "화면에서 바꿀 사람",
+   "es": "La persona de la imagen que se reemplaza",
+   "fr": "La personne de l’image à remplacer",
+   "de": "Die Person im Bild, die ersetzt wird",
+   "pt-BR": "A pessoa na imagem a substituir",
+   "ru": "Человек в кадре, которого нужно заменить",
+   "tr": "Görüntüde değiştirilecek kişi"
   },
   {
    "zh": "画面偏灰、平淡的老片或转制片：提高对比观感。",
@@ -49213,6 +49542,21 @@
    "tr": "Hedef"
   },
   {
+   "zh": "目标",
+   "ctx": "swap status",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "目標",
+   "en": "target",
+   "ja": "対象",
+   "ko": "대상",
+   "es": "el objetivo",
+   "fr": "la cible",
+   "de": "Ziel",
+   "pt-BR": "o alvo",
+   "ru": "цель",
+   "tr": "hedef"
+  },
+  {
    "zh": "目标尺寸",
    "src": "qml/SrStageEditor.qml",
    "zh-TW": "目標尺寸",
@@ -49239,6 +49583,20 @@
    "pt-BR": "O alvo não é mais válido",
    "ru": "Цель больше недействительна",
    "tr": "Hedef artık geçerli değil"
+  },
+  {
+   "zh": "目标已就绪。%2 张照片中用了 %1 张",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "目標已就緒。%2 張照片中用了 %1 張",
+   "en": "Target ready. %1 of %2 photos used",
+   "ja": "対象の準備ができました。%2 枚中 %1 枚の写真を使用",
+   "ko": "대상 준비 완료. 사진 %2장 중 %1장 사용",
+   "es": "Objetivo listo. Se usaron %1 de %2 fotos",
+   "fr": "Cible prête. %1 photos sur %2 utilisées",
+   "de": "Ziel bereit. %1 von %2 Fotos verwendet",
+   "pt-BR": "Alvo pronto. %1 de %2 fotos usadas",
+   "ru": "Цель готова. Использовано фото: %1 из %2",
+   "tr": "Hedef hazır. %2 fotoğraftan %1 tanesi kullanıldı"
   },
   {
    "zh": "目标换脸",
@@ -49295,48 +49653,6 @@
    "pt-BR": "Taxa de bits alvo: 1–300 Mbps. Taxa de bits média VBR real varia com a complexidade da cena.",
    "ru": "Целевой битрейт: 1-300 Мбит/с. Фактический средний битрейт VBR варьируется в зависимости от сложности сцены.",
    "tr": "Hedef bit hızı: 1–300 Mbps. Gerçek VBR ortalama bit hızı sahne karmaşıklığına göre değişir."
-  },
-  {
-   "zh": "目标脸图片",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "目標臉圖片",
-   "en": "Target face images",
-   "ja": "対象の顔画像",
-   "ko": "대상 얼굴 이미지",
-   "es": "Imágenes del rostro objetivo",
-   "fr": "Images du visage cible",
-   "de": "Zielgesicht-Bilder",
-   "pt-BR": "Imagens do rosto-alvo",
-   "ru": "Изображения целевого лица",
-   "tr": "Hedef yüz görselleri"
-  },
-  {
-   "zh": "目标脸资料",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "目標臉資料",
-   "en": "Target profile",
-   "ja": "ターゲット顔データ",
-   "ko": "대상 얼굴 자료",
-   "es": "Perfil de destino",
-   "fr": "Profil cible",
-   "de": "Zielprofil",
-   "pt-BR": "Perfil de destino",
-   "ru": "Профиль цели",
-   "tr": "Hedef profil"
-  },
-  {
-   "zh": "目标脸资料已生成：%1（%2 张照片可用）",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "目標臉資料已生成：%1（%2 張照片可用）",
-   "en": "Target profile built: %1 (%2 photos usable)",
-   "ja": "ターゲット顔データを作成しました：%1（使える写真 %2 枚）",
-   "ko": "대상 얼굴 자료를 만들었습니다: %1(사용 가능한 사진 %2장)",
-   "es": "Perfil de destino creado: %1 (%2 fotos utilizables)",
-   "fr": "Profil cible créé : %1 (%2 photos utilisables)",
-   "de": "Zielprofil erstellt: %1 (%2 Fotos verwendbar)",
-   "pt-BR": "Perfil de destino criado: %1 (%2 fotos utilizáveis)",
-   "ru": "Профиль цели создан: %1 (подходящих фото: %2)",
-   "tr": "Hedef profil oluşturuldu: %1 (%2 fotoğraf kullanılabilir)"
   },
   {
    "zh": "目标行数",
@@ -56003,32 +56319,18 @@
    "tr": "Kırpma (piksel)"
   },
   {
-   "zh": "要换上的脸的照片文件夹，正脸清晰为佳",
+   "zh": "要替换的人",
    "src": "qml/BeautyEditor.qml",
-   "zh-TW": "要換上的臉的照片資料夾，正臉清晰為佳",
-   "en": "Folder of photos of the face to swap in; a clear frontal shot works best",
-   "ja": "置き換える顔の写真フォルダ。正面で鮮明なものが最適です",
-   "ko": "교체할 얼굴 사진 폴더. 정면의 선명한 사진이 가장 좋습니다",
-   "es": "Carpeta de fotos del rostro a intercambiar; mejor una frontal y nítida",
-   "fr": "Dossier des photos du visage à échanger ; un frontal net est idéal",
-   "de": "Ordner mit Fotos des zu tauschenden Gesichts; am besten eine klare Frontalaufnahme",
-   "pt-BR": "Pasta de fotos do rosto a ser colocado; uma frontal nítida é ideal",
-   "ru": "Папка с фото лица для замены; лучше всего чёткий фронтальный снимок",
-   "tr": "Takas edilecek yüzün fotoğraf klasörü; net bir önden çekim en iyisidir"
-  },
-  {
-   "zh": "要替换的人：内置资料或用目标脸图片生成的资料",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "要替換的人：內建資料或用目標臉圖片產生的資料",
-   "en": "Who is replaced: the built-in profile or one built from target photos",
-   "ja": "入れ替える人物：内蔵データ、またはターゲット顔の画像から作成したデータ",
-   "ko": "교체할 사람: 내장 자료 또는 대상 얼굴 사진으로 만든 자료",
-   "es": "A quién se reemplaza: el perfil integrado o uno creado con fotos del destino",
-   "fr": "Qui est remplacé : le profil intégré ou un profil créé à partir de photos de la cible",
-   "de": "Wer ersetzt wird: das eingebaute Profil oder eines aus Zielfotos",
-   "pt-BR": "Quem é substituído: o perfil embutido ou um criado com fotos do destino",
-   "ru": "Кого заменять: встроенный профиль или созданный по фото цели",
-   "tr": "Kimin değiştirileceği: yerleşik profil ya da hedef fotoğraflarından oluşturulan profil"
+   "zh-TW": "要替換的人",
+   "en": "Person to replace",
+   "ja": "置き換える人物",
+   "ko": "바꿀 사람",
+   "es": "Persona que se reemplaza",
+   "fr": "Personne à remplacer",
+   "de": "Zu ersetzende Person",
+   "pt-BR": "Pessoa a substituir",
+   "ru": "Кого заменить",
+   "tr": "Değiştirilecek kişi"
   },
   {
    "zh": "覆盖",
@@ -57865,6 +58167,20 @@
    "tr": "Bu düğüm türü sınırına ulaştı (devre dışı ve bağlı olmayan düğümler dahil)"
   },
   {
+   "zh": "详情",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "詳情",
+   "en": "details",
+   "ja": "詳細",
+   "ko": "자세히",
+   "es": "detalles",
+   "fr": "détails",
+   "de": "Details",
+   "pt-BR": "detalhes",
+   "ru": "подробнее",
+   "tr": "ayrıntılar"
+  },
+  {
    "zh": "详细信息",
    "src": "qml/SettingsPage.qml",
    "zh-TW": "詳細資訊",
@@ -58901,6 +59217,34 @@
    "tr": "Yerel bir video ve geçerli dışa aktarma ayarları seçin"
   },
   {
+   "zh": "请选择要换上的脸",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "請選擇要換上的臉",
+   "en": "Choose a face to put on",
+   "ja": "入れる顔を選んでください",
+   "ko": "넣을 얼굴을 선택하세요",
+   "es": "Elige una cara para poner",
+   "fr": "Choisissez un visage à appliquer",
+   "de": "Wählen Sie ein Gesicht zum Einsetzen",
+   "pt-BR": "Escolha um rosto para colocar",
+   "ru": "Выберите лицо для замены",
+   "tr": "Takılacak bir yüz seçin"
+  },
+  {
+   "zh": "请选择要替换的人",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "請選擇要替換的人",
+   "en": "Choose who to replace",
+   "ja": "置き換える人物を選んでください",
+   "ko": "바꿀 사람을 선택하세요",
+   "es": "Elige a quién reemplazar",
+   "fr": "Choisissez qui remplacer",
+   "de": "Wählen Sie, wer ersetzt wird",
+   "pt-BR": "Escolha quem substituir",
+   "ru": "Выберите, кого заменить",
+   "tr": "Kimin değiştirileceğini seçin"
+  },
+  {
    "zh": "请选择输入端口完成连接 · Esc 取消",
    "src": "qml/NodePage.qml",
    "zh-TW": "請選擇輸入端口完成連接 · Esc 取消",
@@ -59487,34 +59831,6 @@
    "pt-BR": "recursos insuficientes",
    "ru": "недостаточно ресурсов",
    "tr": "yetersiz kaynak"
-  },
-  {
-   "zh": "资源包名称只能包含字母、数字、下划线和连字符",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "資源包名稱只能包含字母、數字、下劃線和連字符",
-   "en": "Pack name may only contain letters, digits, underscores and hyphens",
-   "ja": "パック名には英字、数字、アンダースコア、ハイフンのみ使用できます",
-   "ko": "팩 이름에는 영문, 숫자, 밑줄, 하이픈만 사용할 수 있습니다",
-   "es": "El nombre del paquete solo puede contener letras, dígitos, guiones bajos y guiones",
-   "fr": "Le nom du pack ne peut contenir que des lettres, chiffres, tirets bas et traits d'union",
-   "de": "Paketname darf nur Buchstaben, Ziffern, Unterstriche und Bindestriche enthalten",
-   "pt-BR": "O nome do pacote só pode conter letras, dígitos, sublinhados e hífens",
-   "ru": "Имя пакета может содержать только буквы, цифры, подчёркивания и дефисы",
-   "tr": "Paket adı yalnızca harf, rakam, alt çizgi ve kısa çizgi içerebilir"
-  },
-  {
-   "zh": "资源包生成失败：%1",
-   "src": "src/ui/bridge/Enhancement.cpp",
-   "zh-TW": "資源包生成失敗：%1",
-   "en": "Pack creation failed: %1",
-   "ja": "パックの生成に失敗しました：%1",
-   "ko": "팩 생성 실패: %1",
-   "es": "Error al crear el paquete: %1",
-   "fr": "Échec de la création du pack : %1",
-   "de": "Paketerstellung fehlgeschlagen: %1",
-   "pt-BR": "Falha ao criar o pacote: %1",
-   "ru": "Не удалось создать пакет: %1",
-   "tr": "Paket oluşturma başarısız: %1"
   },
   {
    "zh": "资源文件",
@@ -61729,6 +62045,20 @@
    "tr": "Bu katmanın tüm ayarları birlikte silinir. Bu işlem geri alınamaz."
   },
   {
+   "zh": "这个名称不能使用，请换一个",
+   "src": "src/ui/bridge/Enhancement.cpp",
+   "zh-TW": "這個名稱不能使用，請換一個",
+   "en": "This name cannot be used; choose another",
+   "ja": "この名前は使えません。別の名前にしてください",
+   "ko": "이 이름은 사용할 수 없습니다. 다른 이름을 고르세요",
+   "es": "Este nombre no se puede usar; elige otro",
+   "fr": "Ce nom ne peut pas être utilisé ; choisissez-en un autre",
+   "de": "Dieser Name kann nicht verwendet werden; wählen Sie einen anderen",
+   "pt-BR": "Este nome não pode ser usado; escolha outro",
+   "ru": "Это имя нельзя использовать, выберите другое",
+   "tr": "Bu ad kullanılamaz; başka bir ad seçin"
+  },
+  {
    "zh": "这个微软账号还没有 Xbox 档案。请先在 xbox.com 用它登录一次，创建档案后再试。",
    "src": "src/xbox/Account.cpp",
    "zh-TW": "這個微軟帳號還沒有 Xbox 檔案。請先在 xbox.com 用它登入一次，建立檔案後再試。",
@@ -62863,20 +63193,6 @@
    "tr": "Ekran görüntüsü klasörü seç"
   },
   {
-   "zh": "选择换脸源图片文件夹",
-   "src": "qml/BeautyEditor.qml",
-   "zh-TW": "選擇換臉源圖片資料夾",
-   "en": "Select swap-source image folder",
-   "ja": "スワップ元画像フォルダを選択",
-   "ko": "스왑 소스 이미지 폴더 선택",
-   "es": "Seleccionar carpeta de imágenes fuente",
-   "fr": "Choisir le dossier d'images source",
-   "de": "Quellbild-Ordner wählen",
-   "pt-BR": "Selecionar pasta de imagens fonte",
-   "ru": "Выберите папку исходных изображений",
-   "tr": "Takas kaynak görsel klasörünü seçin"
-  },
-  {
    "zh": "选择播放设备、强制立体声下混或 HDMI 直通",
    "src": "qml/ProAudioPanel.qml",
    "zh-TW": "選擇播放裝置、強制立體聲下混或 HDMI 直通",
@@ -62891,18 +63207,18 @@
    "tr": "Ses aygıtını seçin, stereo indirgemeyi zorlayın veya HDMI doğrudan geçişini kullanın"
   },
   {
-   "zh": "选择文件夹",
+   "zh": "选择文件夹…",
    "src": "qml/BeautyEditor.qml",
-   "zh-TW": "選擇資料夾",
-   "en": "Select folder",
-   "ja": "フォルダを選択",
-   "ko": "폴더 선택",
-   "es": "Seleccionar carpeta",
-   "fr": "Choisir un dossier",
-   "de": "Ordner wählen",
-   "pt-BR": "Selecionar pasta",
-   "ru": "Выбрать папку",
-   "tr": "Klasör seçin"
+   "zh-TW": "選擇資料夾…",
+   "en": "Choose folder…",
+   "ja": "フォルダーを選択…",
+   "ko": "폴더 선택…",
+   "es": "Elegir carpeta…",
+   "fr": "Choisir un dossier…",
+   "de": "Ordner wählen…",
+   "pt-BR": "Escolher pasta…",
+   "ru": "Выбрать папку…",
+   "tr": "Klasör seç…"
   },
   {
    "zh": "选择方向后回到游戏，镜头刚开始移动时按空格保存。",
@@ -62933,6 +63249,20 @@
    "tr": "Şarkı sözlerinin ekranın hangi kenarına yerleşeceğini seçin: \"Sol/Sağ\" şarkı adı ve sanatçıyı da gösterir; \"Üst/Alt\" yalnızca sade sözleri gösterir."
   },
   {
+   "zh": "选择照片…",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇照片…",
+   "en": "Choose photos…",
+   "ja": "写真を選択…",
+   "ko": "사진 선택…",
+   "es": "Elegir fotos…",
+   "fr": "Choisir des photos…",
+   "de": "Fotos wählen…",
+   "pt-BR": "Escolher fotos…",
+   "ru": "Выбрать фото…",
+   "tr": "Fotoğraf seç…"
+  },
+  {
    "zh": "选择用于采集卡手柄控制的 Xbox 主机",
    "src": "qml/XboxSourceDialog.qml",
    "zh-TW": "選擇用於擷取卡手把控制的 Xbox 主機",
@@ -62961,18 +63291,32 @@
    "tr": "Radyo, podcast ve NPC altyazılarının konumunu seçin; oyunun yerleşik altyazılarıyla çakışmaz ve üst konumda polis panelinden de kaçınır."
   },
   {
-   "zh": "选择目标脸图片文件夹",
+   "zh": "选择目标人物的照片",
    "src": "qml/BeautyEditor.qml",
-   "zh-TW": "選擇目標臉圖片資料夾",
-   "en": "Select target face image folder",
-   "ja": "対象顔の画像フォルダを選択",
-   "ko": "대상 얼굴 이미지 폴더 선택",
-   "es": "Seleccionar carpeta de imágenes del rostro objetivo",
-   "fr": "Choisir le dossier d'images du visage cible",
-   "de": "Zielgesicht-Bilderordner wählen",
-   "pt-BR": "Selecionar pasta de imagens do rosto-alvo",
-   "ru": "Выберите папку изображений целевого лица",
-   "tr": "Hedef yüz görsel klasörünü seçin"
+   "zh-TW": "選擇目標人物的照片",
+   "en": "Choose photos of the target",
+   "ja": "対象人物の写真を選択",
+   "ko": "대상 인물의 사진 선택",
+   "es": "Elige fotos del objetivo",
+   "fr": "Choisissez des photos de la cible",
+   "de": "Fotos des Ziels wählen",
+   "pt-BR": "Escolha fotos do alvo",
+   "ru": "Выберите фото цели",
+   "tr": "Hedefin fotoğraflarını seçin"
+  },
+  {
+   "zh": "选择目标人物的照片文件夹",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇目標人物的照片資料夾",
+   "en": "Choose a folder of photos of the target",
+   "ja": "対象人物の写真フォルダーを選択",
+   "ko": "대상 인물의 사진 폴더 선택",
+   "es": "Elige una carpeta con fotos del objetivo",
+   "fr": "Choisissez un dossier de photos de la cible",
+   "de": "Ordner mit Fotos des Ziels wählen",
+   "pt-BR": "Escolha uma pasta com fotos do alvo",
+   "ru": "Выберите папку с фото цели",
+   "tr": "Hedefin fotoğraflarının olduğu klasörü seçin"
   },
   {
    "zh": "选择要处理的图片",
@@ -62987,6 +63331,20 @@
    "pt-BR": "Escolher imagens para processar",
    "ru": "Выбрать изображения для обработки",
    "tr": "İşlenecek görüntüleri seçin"
+  },
+  {
+   "zh": "选择要换上的脸的照片",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "選擇要換上的臉的照片",
+   "en": "Choose photos of the face to put on",
+   "ja": "入れる顔の写真を選択",
+   "ko": "넣을 얼굴의 사진 선택",
+   "es": "Elige fotos de la cara que se pondrá",
+   "fr": "Choisissez des photos du visage à appliquer",
+   "de": "Fotos des einzusetzenden Gesichts wählen",
+   "pt-BR": "Escolha fotos do rosto a colocar",
+   "ru": "Выберите фото лица для замены",
+   "tr": "Takılacak yüzün fotoğraflarını seçin"
   },
   {
    "zh": "选择设备和格式后连接",
@@ -64653,6 +65011,20 @@
    "pt-BR": "Redefinir ajustes do mouse",
    "ru": "Сбросить настройки мыши",
    "tr": "Fare ayarlarını sıfırla"
+  },
+  {
+   "zh": "重试",
+   "src": "qml/BeautyEditor.qml",
+   "zh-TW": "重試",
+   "en": "Retry",
+   "ja": "再試行",
+   "ko": "다시 시도",
+   "es": "Reintentar",
+   "fr": "Réessayer",
+   "de": "Erneut versuchen",
+   "pt-BR": "Tentar novamente",
+   "ru": "Повторить",
+   "tr": "Yeniden dene"
   },
   {
    "zh": "重连",
@@ -69597,6 +69969,20 @@
    "tr": " (NR'den sonra eklendi "
   },
   {
+   "zh": "（只用了前 %1 张照片）",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "（只用了前 %1 張照片）",
+   "en": " (only the first %1 photos were used)",
+   "ja": "（最初の %1 枚だけを使用）",
+   "ko": " (처음 %1장만 사용)",
+   "es": " (solo se usaron las primeras %1 fotos)",
+   "fr": " (seules les %1 premières photos ont été utilisées)",
+   "de": " (nur die ersten %1 Fotos verwendet)",
+   "pt-BR": " (só as primeiras %1 fotos foram usadas)",
+   "ru": " (использованы только первые %1 фото)",
+   "tr": " (yalnızca ilk %1 fotoğraf kullanıldı)"
+  },
+  {
    "zh": "（处理尺寸 %1 × %2）",
    "src": "qml/SettingsPage.qml",
    "zh-TW": "（處理尺寸 %1 × %2）",
@@ -69749,6 +70135,20 @@
    "pt-BR": " (tempo esgotado). Verifique se o runtime Microsoft Edge WebView2 está instalado.",
    "ru": " (тайм-аут). Убедитесь, что установлена среда выполнения Microsoft Edge WebView2.",
    "tr": " (zaman aşımı). Microsoft Edge WebView2 çalışma zamanının yüklü olduğundan emin olun."
+  },
+  {
+   "zh": "（跳过 %1 张：%2）",
+   "src": "src/ui/FaceSwapStatus.cpp",
+   "zh-TW": "（跳過 %1 張：%2）",
+   "en": " (%1 skipped: %2)",
+   "ja": "（%1 枚スキップ：%2）",
+   "ko": " (%1장 건너뜀: %2)",
+   "es": " (%1 omitidas: %2)",
+   "fr": " (%1 ignorées : %2)",
+   "de": " (%1 übersprungen: %2)",
+   "pt-BR": " (%1 ignoradas: %2)",
+   "ru": " (пропущено %1: %2)",
+   "tr": " (%1 atlandı: %2)"
   },
   {
    "zh": "（默认存 PNG，HDR 自动转 SDR）",

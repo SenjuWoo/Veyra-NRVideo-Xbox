@@ -2,7 +2,7 @@
 
 **Xbox Remote Play on a Windows PC with an NVIDIA RTX GPU, with 1440p streaming, NVIDIA frame generation and AI video enhancement, and a real-time GPU face swap that follows the character through every angle, light and look.**
 
-Veyra Xbox NVIDIA is built on [Veyra](https://github.com/Likely7/Veyra-NRVideo) and installs beside the official package. The current release is **2.3.1**, built on official Veyra 2.2.5.
+Veyra Xbox NVIDIA is built on [Veyra](https://github.com/Likely7/Veyra-NRVideo) and installs beside the official package. The current release is **2.4.0**, built on official Veyra 2.2.5.
 
 > [!WARNING]
 > **Download security alert.** `veyra-nrv[.]com` impersonates Veyra, and users report a trojanized launcher from that site. Download this build only from this repository's [Releases](https://github.com/SenjuWoo/Veyra-Xbox-NVIDIA/releases), and the official Veyra builds only from [Likely7/Veyra-NRVideo Releases](https://github.com/Likely7/Veyra-NRVideo/releases). Compare the file's SHA-256 with `SHA256SUMS.txt` from the same release before running anything. Setup verifies the official package against a pinned hash.
@@ -34,11 +34,10 @@ Veyra Xbox NVIDIA is built on [Veyra](https://github.com/Likely7/Veyra-NRVideo) 
 
 | Feature | What it means while playing |
 | --- | --- |
-| **One character only** | Only the enrolled character is swapped; every other face on screen is left alone. |
+| **One character only** | Only the chosen target is swapped; every other face on screen is left alone. |
 | **Real time on the GPU** | Alignment, the swap network (ONNX Runtime DirectML), relighting and the paste all stay on the GPU. In the live preview the network runs on its own queue and never holds up a frame. |
 | **Every angle and light** | The swap follows head turns, camera moves, scale and roll, and is relit to the scene, so it holds across time of day and lighting changes. |
 | **Hair, glasses, masks, hands** | Occlusion and face-parsing models keep the game's hair, bangs, glasses, eye-hole masks, hats and hands in front of the face. |
-| **New looks stay locked** | Haircut, weight, glasses or makeup changes are learned while the character stays locked, and are remembered next session. |
 | **Head shape** | The replacement face's jaw, chin and cheek outline replaces the character's, scaled to the character's face. A slider sets the strength. |
 | **No wrong-character swaps** | If tracking hands the face to another character, the swap unlocks instead of following the wrong person. |
 
@@ -54,21 +53,19 @@ Start with hardware decoding. If a game renders 30 fps and the stream repeats ea
 
 ## Face swap setup
 
-1. Put the models in `runtime_local/models`. They are not part of the package. You need:
-   - one swapper: `hyperswap_1a_256.onnx`, `inswapper_128.onnx`, `simswap_256.onnx` or `uniface_256.onnx`;
-   - the recognizer `face_recognition_w600k_r50.onnx`;
-   - optionally the occlusion models `xseg_3.onnx` and `bisenet_resnet_34.onnx`. They keep hair, glasses, masks and hands in front of the face and measure the head shape.
-2. In the Beauty layer, build a pack. Give it a target folder with screenshots of the character to replace, a source folder with photos of the replacement face, and a pack name.
-3. Pick the pack (this turns the swap on). If the character does not lock, adjust **Identity match**; the status line shows the live identity score.
+1. In the Beauty layer, turn on **Targeted face swap**. The models are not part of the package: the status line offers a one-click **Download** (about 742 MB) from their publisher. Each file is checked by size and SHA-256. The models come under their publishers' own research / non-commercial licences; the **details** link opens [the model list](licenses/face-swap-models.md). Models you already have in `runtime_local/models` are used instead.
+2. **Replace**: pick who to replace. Built-in targets come first; **New target from photos…** builds one from photos or a folder of screenshots.
+3. **With**: pick the face to put on, or **Add face from photo…**. One clear photo is enough. A new face never replaces an existing one; it gets the next free name.
+4. The status line tells you what the swap is doing: which photos were used and why the others were skipped, whether the target is in the picture, the best match while searching, and the match while swapping.
 
 | Setting | What it does |
 | --- | --- |
 | **Swap strength** | Blend of the swapped face. |
-| **Identity match** | Similarity needed to lock onto the character. Raise it if the wrong face locks. |
+| **Identity match** | Shown only for older faces that carry their own target data: the similarity needed to lock. Raise it if the wrong face locks. |
 | **Pose tolerance** | How far the face can turn before the swap fades out. |
 | **Head shape** | 0 is off and 100% is the replacement face's measured outline. The default is 115%, up to 200%. Lower it if a face looks too warped; raise it if the character's jaw still shows through. |
 
-Learned looks are saved with the pack as `learned-looks.bin`. Delete the file to forget them, or set `VEYRA_FACE_SWAP_LEARN=0` to turn learning off. `VEYRA_FACE_SWAP_SHAPE` (0 to 2) overrides the head-shape slider on every layer. Exports and stills render the swap in the same frame.
+`VEYRA_FACE_SWAP_SHAPE` (0 to 2) overrides the head-shape slider on every layer. Exports and stills render the swap in the same frame.
 
 ## More
 

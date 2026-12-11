@@ -365,7 +365,9 @@ public:
         if (detectorModel.empty()) detectorModel = findFaceDetectorModel();
         auto meshModel = modelIn(options_.modelFolder, {L"face_landmark.tflite"});
         if (meshModel.empty()) meshModel = locateFaceMeshModel();
-        auto recognizerModel = modelIn(options_.modelFolder, {L"face_recognition_w600k_r50.onnx", L"w600k_r50.onnx", L"face_recognition_w600k_mbf.onnx", L"w600k_mbf.onnx"});
+        std::filesystem::path recognizerModel;
+        for (const auto* name : faceRecognitionModelNames())
+            if (recognizerModel.empty()) recognizerModel = modelIn(options_.modelFolder, {name});
         if (recognizerModel.empty()) recognizerModel = findFaceRecognitionModel();
         return recognizer_.init(recognizerModel, error) && gpu_.init(options_.device, detectorModel, meshModel, error);
     }
@@ -425,7 +427,7 @@ private:
         const FaceBox& f = *std::max_element(faces.begin(), faces.end(), [](const FaceBox& x, const FaceBox& y) { return x.w * x.h < y.w * y.h; });
         std::array<std::array<float, 2>, 5> points{};
         for (size_t i = 0; i < 5; ++i) points[i] = {f.landmarks[i * 2], f.landmarks[i * 2 + 1]};
-        // Pose proxies (enroll.py pose_proxies) and the turn measure.
+        // Pose proxies (the older packs' definition) and the turn measure.
         const double eyeMidX = (points[0][0] + points[1][0]) * 0.5, eyeMidY = (points[0][1] + points[1][1]) * 0.5;
         const double mouthMidY = (points[3][1] + points[4][1]) * 0.5;
         r.yaw = f.w > 0 ? float((eyeMidX - (f.x + f.w * 0.5)) / (0.85 * f.w)) : 0.0f;
@@ -452,7 +454,7 @@ private:
         else r.result = FacePhotoResult::Accepted;
         a.candidate = r.result == FacePhotoResult::Accepted;
         if (!a.candidate) return true;
-        // Pack crops (enroll.py align_crop / landmarks_uv / ffhq_crop).
+        // Pack crops (aligned crop, landmark UV, FFHQ crop).
         const double centreX = f.x + f.w * 0.5, centreY = f.y + f.h * 0.5;
         const double side = std::max(f.w, f.h) * double(kFaceSwapCropScale);
         const double roll = std::atan2(double(points[1][1]) - points[0][1], double(points[1][0]) - points[0][0]);

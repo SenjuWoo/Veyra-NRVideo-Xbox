@@ -12,7 +12,7 @@ namespace veyra::beauty {
 // colour-matched to. Pixels are raw RGBA8 (sRGB), size x size, row-major top-down.
 struct FaceSwapEntry {
     std::string name;                       // pose label (front, left45, ...)
-    float yaw = 0.0f;                       // pose proxies of the crop (see FaceSwapGate.h)
+    float yaw = 0.0f;                       // pose proxies of the crop (FaceBuilder.cpp)
     float pitch = 0.0f;
     std::vector<uint8_t> targetRgba;        // v5 / v6 only (empty in v8)
     std::vector<uint8_t> sourceRgba;
@@ -56,7 +56,7 @@ struct FaceSwapEntry {
 // crop, both plain file names inside the pack folder. The source embedding (the
 // donor's identity, the same vector in every entry) is re-normalized on load.
 //
-// Versions 5 and 6 (scripts/face-swap/enroll.py) also carry a default match
+// Versions 5 and 6 (the former enrollment script) also carry a default match
 // value after the size and, per entry, the target crop and the target
 // embedding (who to swap) before the source data; they keep loading as before.
 struct FaceSwapPack {

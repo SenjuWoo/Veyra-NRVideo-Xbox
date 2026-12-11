@@ -1037,17 +1037,10 @@ std::string swapTestPack() {
     const char* v = std::getenv("VEYRA_TEST_SWAP_PACK");
     return v && *v ? std::string(v) : std::string("lucia-default");
 }
-// Looks the gate learned in an earlier case (or run) must not decide this one.
-void forgetLearnedLooks() {
-    const char* dir = std::getenv("VEYRA_FACE_SWAP_DIR");
-    std::error_code ec;
-    if (dir && *dir) fs::remove(fs::path(dir) / swapTestPack() / "learned-looks.bin", ec);
-}
 bool swapInputs(const char* name) {
     if (!swapTestDir().empty() && fs::is_directory(swapTestDir() / "lucia")) {
         // Test packs never touch the user's own runtime_local/face-swap.
         if (!std::getenv("VEYRA_FACE_SWAP_DIR")) _wputenv_s(L"VEYRA_FACE_SWAP_DIR", (swapTestDir() / "face-swap").wstring().c_str());
-        forgetLearnedLooks();
         return true;
     }
     std::printf("NOT RUN %s: VEYRA_SWAP_TEST_DIR (lucia/, negative/, face-swap/) not set\n", name);
@@ -1553,9 +1546,6 @@ sink::RgbaImage occlusionVariant(const sink::RgbaImage& base, const FivePoints& 
     return img;
 }
 
-std::string what0(const char* tag, const char* kind, bool fresh) {
-    return std::string("swap-occlusion: ") + tag + " " + kind + (fresh ? " (fresh lock)" : " (lock carried)");
-}
 int swapOcclusionCase() {
     if (!swapInputs("swap-occlusion")) return finish(*std::make_unique<Gpu>(), "swap-occlusion");
     auto gpu = std::make_unique<Gpu>();
@@ -1584,17 +1574,13 @@ int swapOcclusionCase() {
         std::vector<uint8_t> cover, face;
         const sink::RgbaImage variant = occlusionVariant(base, points, kind, cover, face);
         AVFrame* frame = rgbaFrame(variant);
-        size_t learnedCarried = 0;
         for (const bool fresh : {false, true}) {
             bool rendered = frame != nullptr;
             if (fresh) {
                 rendered = rendered && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
                            renderUntilSwapped(*gpu, frame, out, 20, 240, true) >= 0;
             } else {
-                // Back on the plain face, locked, then the change while tracked
-                // (what the gate learns here is what the fresh lock below may use:
-                // a look seen in play, then a cut).
-                forgetLearnedLooks();
+                // Back on the plain face, locked, then the change while tracked.
                 rendered = rendered && gpu->start(swapSettingsFor(true), base.width, base.height, false, false) &&
                            renderUntilSwapped(*gpu, baseFrame, out, 20, 400, true) > 0;
                 for (int i = 0; rendered && i < 90; ++i) rendered = gpu->render(frame, false, out);
@@ -1615,13 +1601,10 @@ int swapOcclusionCase() {
             coverDiff = coverN ? coverDiff / double(coverN) : 0.0;
             faceDiff = faceN ? faceDiff / double(faceN) : 0.0;
             const float score = gpu->graph->beautySwapScore();
-            const size_t learned = gpu->graph->beautySwapLearnedLooks();
-            if (!fresh) learnedCarried = learned;
-            std::printf("METRIC case=swap-occlusion base=%s baseScore=%.3f kind=%s lock=%s applied=%d score=%.3f drop=%.3f coverDiff=%.1f (n=%zu) faceDiff=%.1f (n=%zu) learned=%zu gpuIdentity=%d handoffs=%u results=%llu\n",
+            std::printf("METRIC case=swap-occlusion base=%s baseScore=%.3f kind=%s lock=%s applied=%d score=%.3f drop=%.3f coverDiff=%.1f (n=%zu) faceDiff=%.1f (n=%zu) gpuIdentity=%d results=%llu\n",
                         b.tag, baseScore, kind, fresh ? "fresh" : "carried", applied ? 1 : 0, score, fresh ? baseScore - score : 0.0f, coverDiff, coverN,
-                        faceDiff, faceN, learned, gpu->graph->beautySwapIdentityGpu() ? 1 : 0, gpu->graph->beautySwapHandoffs(),
+                        faceDiff, faceN, gpu->graph->beautySwapIdentityGpu() ? 1 : 0,
                         static_cast<unsigned long long>(gpu->graph->beautySwapIdentityResults()));
-            check(gpu->graph->beautySwapHandoffs() == 0, what0(b.tag, kind, fresh) + ": no handoff unlock on the target");
             save(std::string("swap-occlusion-") + b.tag + "-" + kind + (fresh ? "-fresh" : "-carried"), o8);
             const std::string what = std::string("swap-occlusion: ") + b.tag + " " + kind + (fresh ? " (fresh lock)" : " (lock carried)");
             // What the product guarantees under an occluder: wherever the swap is
@@ -1634,10 +1617,9 @@ int swapOcclusionCase() {
             // release the lock and the plain face takes it again.
             // The low base sits near the threshold: its fresh locks are reported,
             // not required. Glasses, bangs and weight leave the face mostly
-            // visible: the carried lock holds, and a look the gate learned during
-            // the carried run must make the fresh lock.
+            // visible: the carried lock holds.
             const bool masked = std::string(kind) == "mask";
-            const bool lockRequired = !masked && (!fresh || b.strict || learnedCarried > 0);
+            const bool lockRequired = !masked && (!fresh || b.strict);
             if (lockRequired) { check(applied, what + ": swap applied"); failures += !applied; }
             if (applied) {
                 if (coverN) check(coverDiff < 12.0, what + ": the occluder keeps the game's pixels");

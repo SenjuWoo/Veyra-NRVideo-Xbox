@@ -585,7 +585,7 @@ bool loadMaskModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* qu
 #endif
 } // namespace
 
-// Recognizer for the gate on DirectML (prepared on the load worker, run on the
+// Target recognizer on DirectML (prepared on the load worker, run on the
 // network queue). Batch pinned to kIdentityBatch when the model's batch is
 // symbolic, else 1.
 struct FaceSwapEngine::IdentityModel {
@@ -611,9 +611,9 @@ struct FaceSwapEngine::IdentityModel {
 
 namespace {
 #if VEYRA_BEAUTY_HAS_ORT
-// `probes`: 112 x 112 NCHW crops in the gate's normalisation. The DirectML
+// `probes`: 112 x 112 NCHW crops in the recognizer's normalisation. The DirectML
 // embeddings must match the CPU ones (cosine >= 0.999 per crop); a mismatch
-// retries without graph fusion, then leaves the gate on its CPU scorer.
+// retries without graph fusion, then gives up (no identity scores).
 bool loadIdentityModel(IDMLDevice* dml, ID3D12Device* device, ID3D12CommandQueue* queue, const std::filesystem::path& path,
                        const std::vector<std::vector<float>>& probes, bool selfCheck, FaceSwapEngine::IdentityModel& model, std::string& notes) {
     const auto& rt = ort::runtime();
@@ -982,10 +982,10 @@ bool FaceSwapEngine::createResources(ID3D12Device* device, ID3D12CommandQueue* q
         masksEnabled_ = false;
         maskPrep_ = {}; maskResolve_ = {};
     }
-    // Identity crops for the gate's recognizer (network queue): t0 source | u0
-    // tensor, u1 row descriptions, bilinear s1; without it the gate keeps its CPU scorer.
+    // Identity crops for the target recognizer (network queue): t0 source | u0
+    // tensor, u1 row descriptions, bilinear s1; without it there are no identity scores.
     if (!netQueue_ || !embed_.loadShader("BeautySwapEmbed.dxil", cs) || !embed_.create(device, cs, 3, 1, 2, 12, 0, true)) {
-        if (netQueue_) log::warn("beauty-swap", "identity crop shader failed to load; the gate scores on the CPU");
+        if (netQueue_) log::warn("beauty-swap", "identity crop shader failed to load; no identity scores");
         embed_ = {};
     }
     // Track requests (rows picked and aligned on the GPU): select t0 faces, t1
@@ -1357,8 +1357,8 @@ void FaceSwapEngine::configure(const std::string& key, const FaceSwapPack& pack,
         // Occluder + face parser (FaceFusion's masker models) on the network queue.
         if (contract && prepared->session && prepared->dmlDevice && masksEnabled_) {
             std::filesystem::path occPath, parserPath;
-            for (const wchar_t* f : {L"xseg_3.onnx", L"xseg_2.onnx", L"xseg_1.onnx"}) if (occPath.empty()) occPath = findFaceSwapModelFile(f);
-            for (const wchar_t* f : {L"bisenet_resnet_34.onnx", L"bisenet_resnet_18.onnx"}) if (parserPath.empty()) parserPath = findFaceSwapModelFile(f);
+            for (const wchar_t* f : faceOccluderModelNames()) if (occPath.empty()) occPath = findFaceSwapModelFile(f);
+            for (const wchar_t* f : faceParserModelNames()) if (parserPath.empty()) parserPath = findFaceSwapModelFile(f);
             const auto maskStart = Clock::now();
             auto masks = std::make_shared<MaskModels>();
             // Probes in the swap template at 256: the frontal donor crop and the
@@ -2034,7 +2034,7 @@ void FaceSwapEngine::launchLoop() {
 #endif
 }
 
-// ---- gate identity on the network queue ---------------------------------------
+// ---- identity on the network queue ---------------------------------------
 
 bool FaceSwapEngine::identityReady() const {
     return current_ && current_->identityReady && netQueue_ && idDoneFence_ && launchFence_;
@@ -2042,41 +2042,6 @@ bool FaceSwapEngine::identityReady() const {
 
 bool FaceSwapEngine::identityTracksReady() const {
     return identityReady() && current_->tracksReady;
-}
-
-bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,
-                                    uint32_t width, uint32_t height, float workingToWhite, uint32_t slot,
-                                    const std::vector<IdentityCrop>& crops) {
-    if (!identityReady() || identityBusy() || !list || !source || crops.empty() || !width || !height) return false;
-    auto& inst = *current_;
-    const uint32_t set = slot % sets_;
-    if (idSources_[set] != source) {
-        // This set's previous frame is fenced by the ring before the slot is reused.
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = source->GetDesc().Format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        stager_.stageSrv(source, &srv, inst.embed.heap.Get(), set * 3);
-        idSources_[set] = source;
-    }
-    tracker.transition(list, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    const uint32_t rows = std::min<uint32_t>(uint32_t(crops.size()), inst.identity->batch);
-    idTracks_.assign(rows, 0);
-    for (uint32_t r = 0; r < rows; ++r) {
-        uint32_t c[12]{};
-        for (int i = 0; i < 6; ++i) c[i] = bits(crops[r].invM[size_t(i)]);
-        c[6] = width; c[7] = height; c[8] = bits(workingToWhite); c[9] = r * 3u * 112u * 112u * 4u;
-        inst.embed.bind(list, reinterpret_cast<const float*>(c), gpuAt(inst.embed, set * 3), gpuAt(inst.embed, set * 3 + 1));
-        list->Dispatch(14, 14, 1);
-        idTracks_[r] = crops[r].trackId;
-    }
-    uavBarrier(list, {inst.idIn.buffer.Get()});
-    idInstance_ = current_;
-    idSelfDescribing_ = false;
-    idRecorded_ = true;
-    idRecordedFrame_ = frame_;
-    return true;
 }
 
 bool FaceSwapEngine::recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source,

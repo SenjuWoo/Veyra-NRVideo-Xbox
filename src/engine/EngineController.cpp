@@ -7015,6 +7015,11 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     snapshot_.beautyActive=graph->beautyNodesActive();snapshot_.beautyFaces=graph->beautyFaceCount();
                     snapshot_.beautyNotice=graph->beautyNotice();
                     snapshot_.beautySwapLocked=graph->beautySwapLocked();snapshot_.beautySwapScore=graph->beautySwapScore();
+                    {
+                        const auto swap=graph->beautySwapStatus();
+                        snapshot_.beautySwapState=uint8_t(swap.state);snapshot_.beautySwapStatusScore=swap.score;
+                        snapshot_.beautySwapGuardOff=swap.guardOff;snapshot_.beautySwapMatchApplies=swap.matchApplies;
+                    }
                     snapshot_.videoHdrStatus=graph->videoHdrActive()?L"预览：SDR 转 HDR 已运行":
                         !options.settings.videoHdr.enabled?L"RTX Video HDR 已关闭":
                         gd.hdrInput?L"原生 HDR 输入，无需 SDR 转 HDR":

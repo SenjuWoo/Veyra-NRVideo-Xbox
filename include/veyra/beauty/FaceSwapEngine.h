@@ -136,22 +136,17 @@ public:
     // lock exists): the paste may blend.
     bool faceReady() const { return faceReady_; }
 
-    // Identity scoring for the gate (ArcFace on DirectML, the recognizer the
-    // pack's embeddings were made with). recordIdentity cuts up to
+    // Identity scoring for the target decision (ArcFace on DirectML, the
+    // recognizer the profiles were made with). recordIdentity cuts up to
     // kIdentityBatch 112 x 112 crops from the source on the graph list;
     // runIdentity (after that list is submitted) queues the recognizer on the
     // network queue; takeIdentity returns the embeddings of a finished
     // request a frame or more later (2 KB readback per crop, no CPU wait).
     static constexpr uint32_t kIdentityBatch = 4;
-    struct IdentityCrop {
-        uint32_t trackId = 0;
-        std::array<float, 6> invM{};   // crop pixel centre -> source pixel (pixel i at coordinate i)
-    };
     struct IdentityResult {
         uint32_t trackId = 0;
         std::array<float, 512> embedding{};   // raw recognizer output (not normalized)
-        // Track requests only (zero for IdentityCrop requests): measured on the
-        // GPU in the frame the crop was cut from.
+        // Measured on the GPU in the frame the crop was cut from.
         float eyeRatio = 0.0f;    // eye distance / track box width
         float facePx = 0.0f;      // track box width, source pixels
         float sharpness = 0.0f;   // Laplacian variance of the crop's centre x 1000 (BeautySwapSharp.hlsl)
@@ -161,9 +156,6 @@ public:
     // The track request below can run (its select and sharpness passes loaded too).
     bool identityTracksReady() const;
     bool identityBusy() const { return idInflight_ || (idRecorded_ && idRecordedFrame_ == frame_); }   // one request at a time
-    // Legacy gate: crops aligned on the CPU (FaceSwapGate path).
-    bool recordIdentity(ID3D12GraphicsCommandList* list, pipeline::StateTracker& tracker, ID3D12Resource* source, uint32_t width,
-                        uint32_t height, float workingToWhite, uint32_t slot, const std::vector<IdentityCrop>& crops);
     // Track request: the GPU picks the rows from this frame's tracker output
     // (`faces` / `keypoints`, FaceTracker buffers, non-pixel SRV) - first every
     // track whose id is above `knownMaxId` (faces the caller has not heard of,

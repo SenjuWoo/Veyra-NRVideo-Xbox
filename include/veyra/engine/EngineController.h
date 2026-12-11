@@ -142,6 +142,14 @@ struct PlayerSnapshot {
     std::wstring beautyNotice;
     bool beautySwapLocked=false;    // targeted swap: the enrolled target face is locked
     float beautySwapScore=-1.0f;    // its last identity cosine (-1 when not scored)
+    // The swap's state for the status line (EnhanceGraph::beautySwapStatus): an
+    // engine::BeautySwapState value, its score (the lock's, else the best match
+    // on screen; -1 none), the appearance guard switched itself off, and the
+    // identity-match slider acts (target from the donor pack's own data).
+    uint8_t beautySwapState=0;
+    float beautySwapStatusScore=-1.0f;
+    bool beautySwapGuardOff=false;
+    bool beautySwapMatchApplies=false;
     sink::CaptureAudioState captureAudio;
     unsigned audioInputChannels=0,audioOutputChannels=0;
     std::vector<media::AudioTrack> audioTracks;

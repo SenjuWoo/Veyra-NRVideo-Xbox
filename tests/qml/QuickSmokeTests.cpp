@@ -14,6 +14,13 @@
 #include <QWindow>
 #include <QScreen>
 #include <QPixmap>
+#include <QFile>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTranslator>
+#include "FaceSwapStatus.h"
 
 // Quick Test's keyClick targets its QQuickView host. Multi-window ownership
 // tests need events delivered to the actual focused QML Window instead.
@@ -38,11 +45,119 @@ public:
     }
 };
 
+// The face swap's status line words states through the bridge's own code
+// (src/ui/FaceSwapStatus.cpp): a test fills the snapshot's numbers and the
+// bridge's state, and hands the result to the stub's faceSwapStatus.
+class FaceSwapWording : public QObject {
+    Q_OBJECT
+public:
+    using QObject::QObject;
+    Q_INVOKABLE QVariantMap status(const QVariantMap& m) const {
+        veyra::ui::FaceSwapStatusInput in;
+        in.missingBytes = qint64(m.value(QStringLiteral("missingBytes")).toDouble());
+        in.downloading = m.value(QStringLiteral("downloading")).toBool();
+        in.received = qint64(m.value(QStringLiteral("received")).toDouble());
+        in.total = qint64(m.value(QStringLiteral("total")).toDouble());
+        in.downloadError = m.value(QStringLiteral("downloadError")).toString();
+        in.building = m.value(QStringLiteral("building")).toBool();
+        in.buildTarget = m.value(QStringLiteral("buildTarget")).toBool();
+        in.buildDone = m.value(QStringLiteral("buildDone")).toInt();
+        in.buildTotal = m.value(QStringLiteral("buildTotal")).toInt();
+        in.buildResult = m.value(QStringLiteral("buildResult")).toString();
+        in.buildFailed = m.value(QStringLiteral("buildFailed")).toBool();
+        in.faceChosen = m.value(QStringLiteral("faceChosen"), true).toBool();
+        in.targetChosen = m.value(QStringLiteral("targetChosen"), true).toBool();
+        in.graphActive = m.value(QStringLiteral("graphActive"), true).toBool();
+        in.graphState = m.value(QStringLiteral("graphState")).toInt();
+        in.score = m.value(QStringLiteral("score"), -1.0).toFloat();
+        in.guardOff = m.value(QStringLiteral("guardOff")).toBool();
+        in.targetName = m.value(QStringLiteral("targetName")).toString();
+        QVariantMap out = veyra::ui::faceSwapStatus(in);
+        out.insert(QStringLiteral("matchApplies"), m.value(QStringLiteral("matchApplies")).toBool());
+        out.insert(QStringLiteral("canBuild"), m.value(QStringLiteral("canBuild"), true).toBool());
+        return out;
+    }
+    Q_INVOKABLE QString buildSentence(const QVariantMap& m) const {
+        veyra::ui::FaceSwapBuildSummary s;
+        s.target = m.value(QStringLiteral("target")).toBool();
+        s.ok = m.value(QStringLiteral("ok")).toBool();
+        s.cancelled = m.value(QStringLiteral("cancelled")).toBool();
+        s.used = m.value(QStringLiteral("used")).toInt();
+        s.total = m.value(QStringLiteral("total")).toInt();
+        s.capped = m.value(QStringLiteral("capped")).toInt();
+        s.skipped = m.value(QStringLiteral("skipped")).toInt();
+        s.topReason = m.value(QStringLiteral("topReason")).toString();
+        s.error = m.value(QStringLiteral("error")).toString();
+        return veyra::ui::faceSwapBuildSentence(s);
+    }
+};
+
+// The interface catalog (i18n/catalog.json) as a translator, for screenshots
+// in other languages: the same keys as the product's (source text, or source
+// U+0004 disambiguation).
+class CatalogLanguage : public QTranslator {
+public:
+    bool load(const QString& catalog, const QString& language) {
+        QFile file(catalog);
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        exact_.clear();
+        for (const auto& value : QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("entries")).toArray()) {
+            const QJsonObject e = value.toObject();
+            const QString text = e.value(language).toString();
+            if (text.isEmpty()) continue;
+            QString key = e.value(QStringLiteral("zh")).toString();
+            if (e.contains(QStringLiteral("ctx"))) key += QChar(0x4) + e.value(QStringLiteral("ctx")).toString();
+            exact_.insert(key, text);
+        }
+        return !exact_.isEmpty();
+    }
+    bool isEmpty() const override { return exact_.isEmpty(); }
+    QString translate(const char*, const char* source, const char* disambiguation, int) const override {
+        QString key = QString::fromUtf8(source);
+        if (disambiguation && *disambiguation) {
+            const auto it = exact_.constFind(key + QChar(0x4) + QString::fromUtf8(disambiguation));
+            if (it != exact_.cend()) return *it;
+        }
+        return exact_.value(key);
+    }
+private:
+    QHash<QString, QString> exact_;
+};
+
+class TestLanguage : public QObject {
+    Q_OBJECT
+public:
+    TestLanguage(QQmlEngine* engine) : QObject(engine), engine_(engine) {}
+    // "" goes back to the source text (Chinese).
+    Q_INVOKABLE bool set(const QString& language) {
+        QCoreApplication::removeTranslator(&translator_);
+        bool ok = true;
+        if (!language.isEmpty()) {
+            ok = translator_.load(QStringLiteral(VEYRA_I18N_CATALOG), language);
+            if (ok) QCoreApplication::installTranslator(&translator_);
+        }
+        engine_->retranslate();
+        return ok;
+    }
+    // A screenshot run's index file (UTF-8).
+    Q_INVOKABLE bool writeText(const QString& path, const QString& text) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(text.toUtf8()) >= 0;
+    }
+private:
+    QQmlEngine* engine_;
+    CatalogLanguage translator_;
+};
+
 class Setup : public QObject {
     Q_OBJECT
 public slots:
     void qmlEngineAvailable(QQmlEngine* engine) {
         engine->rootContext()->setContextProperty(QStringLiteral("testWindowKeys"), new ActiveWindowKeys(engine));
+        engine->rootContext()->setContextProperty(QStringLiteral("faceSwapWording"), new FaceSwapWording(engine));
+        engine->rootContext()->setContextProperty(QStringLiteral("testLanguage"), new TestLanguage(engine));
+        // Face swap editor screenshots (tst_face_swap_screens.qml) go here when set.
+        engine->rootContext()->setContextProperty(QStringLiteral("faceSwapScreenDirectory"), qEnvironmentVariable("VEYRA_FACE_SWAP_SCREENS"));
         engine->rootContext()->setContextProperty(QStringLiteral("exportTestOutputDirectory"),qEnvironmentVariable("VEYRA_EXPORT_TEST_ARTIFACTS"));
         engine->addImportPath(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("qml")));
         // The registered inline NR card has the engine's creation context,
@@ -267,6 +382,32 @@ QtObject {
     property var rifeDownload: ({ready: false, downloading: false, progress: 0, status: ""})
     function downloadRife() {}
     function cancelRifeDownload() {}
+    // The targeted face swap (bridge/FaceSwap.cpp): lists, status line, builder.
+    property var faceSwapTargets: [{id:"", label:"无"}, {id:"lucia", label:"Lucia", builtin:true}, {id:"stage-actor", label:"stage-actor", builtin:false}]
+    property var faceSwapPacks: [{id:"", label:"无"}, {id:"donor-a", label:"donor-a"}]
+    property var faceSwapStatus: ({})
+    property var faceSwapCalls: []
+    property var faceSwapPickResult: []
+    property string faceSwapFolderResult: ""
+    property bool faceSwapBuildAccepts: true
+    function faceSwapCall(name, args) { faceSwapCalls = faceSwapCalls.concat([{name:name, args:args}]) }
+    function setFaceSwapTarget(id) { faceSwapCall("setFaceSwapTarget", [id]); return true }
+    function setFaceSwapPack(id) { faceSwapCall("setFaceSwapPack", [id]); return true }
+    function pickFaceSwapPhotos(title) { faceSwapCall("pickFaceSwapPhotos", [title]); return faceSwapPickResult }
+    function pickFaceSwapFolder(title) { faceSwapCall("pickFaceSwapFolder", [title]); return faceSwapFolderResult }
+    // The bridge's naming: the folder's or first file's base name, cleaned.
+    function suggestFaceSwapName(photos, target) {
+        const first = String(photos[0] ?? "").replace(/\/+$/, "")
+        const leaf = first.substring(first.lastIndexOf("/") + 1)
+        const base = leaf.replace(/\.(jpe?g|png|bmp|webp|tiff?)$/i, "")
+        return base.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || (target ? "target" : "face")
+    }
+    function buildFaceSwapFace(photos, name, replace) { faceSwapCall("buildFaceSwapFace", [photos, name, replace === true]); return faceSwapBuildAccepts }
+    function buildFaceSwapTarget(photos, name, replace) { faceSwapCall("buildFaceSwapTarget", [photos, name, replace === true]); return faceSwapBuildAccepts }
+    function cancelFaceSwapBuild() { faceSwapCall("cancelFaceSwapBuild", []) }
+    function downloadFaceSwapModels() { faceSwapCall("downloadFaceSwapModels", []) }
+    function cancelFaceSwapModelDownload() { faceSwapCall("cancelFaceSwapModelDownload", []) }
+    function openFaceSwapModelGuide() { faceSwapCall("openFaceSwapModelGuide", []); return true }
 })qml", QUrl());
         auto* model = snapshot.create(engine->rootContext());
         if (!model) qFatal("Cannot create explicit component snapshot: %s", qPrintable(snapshot.errorString()));

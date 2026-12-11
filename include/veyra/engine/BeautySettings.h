@@ -56,7 +56,7 @@ struct BeautySettings {
     float minConfidence = 0.6f;            // 0.3 .. 0.95: faces below it do not count for this node
     bool showMask = false;                 // tint the restore (blue) and smoothing (magenta) areas
     // Targeted face swap (preset library v35 / chain session v30): replace the
-    // enrolled target face only (see beauty/FaceSwapGate.h) with the matching
+    // chosen target face only (see beauty/FaceSwapTarget.h) with the matching
     // enrolled source face. Off by default; the pack itself is chain-level
     // (BeautyDetection::swapPack), the values here are this node's.
     bool swap = false;
@@ -103,6 +103,14 @@ struct BeautySettings {
         return {};
     }
 };
+
+// What the targeted swap is doing, for the interface (engine snapshot; the
+// bridge words it). Off: no beauty node swaps or no graph runs. NoPack: no face
+// to put on loaded. NoTarget: nobody to replace. NoFaces: no face in the
+// picture. Searching: faces, no lock. Locked: the target is locked and the swap
+// drawn. Hidden: locked, but the swap faded out (head turned, side view,
+// alignment invalid).
+enum class BeautySwapState : uint8_t { Off, NoPack, NoTarget, NoFaces, Searching, Locked, Hidden };
 
 // One face detector serves every beauty node of a chain: these values are the
 // chain's (list and node mode keep their own), saved with it and frozen for export.

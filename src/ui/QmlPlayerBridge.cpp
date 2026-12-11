@@ -167,6 +167,9 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
     connect(this, &QmlPlayerBridge::mediaStateChanged, this, publishRifePreviewCapability);
     connect(this, &QmlPlayerBridge::settingsChanged, this, publishRifePreviewCapability);
     connect(this, &QmlPlayerBridge::perfChanged, this, publishRifePreviewCapability);
+    // The swap's status line follows the snapshot, the selection and the builder.
+    connect(this, &QmlPlayerBridge::mediaStateChanged, this, &QmlPlayerBridge::faceSwapStatusChanged);
+    connect(this, &QmlPlayerBridge::beautyChanged, this, &QmlPlayerBridge::faceSwapStatusChanged);
     // Every 2 s: retry a Pending GPU priority until a D3D12 session exists, and refresh
     // effect availability. Runtime components, asynchronous probes, the HIP self-test and
     // downloads change it without a dedicated notification; the 2.2.3 overhaul dropped
@@ -840,6 +843,8 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
                 prevSnap.status != s.status || prevSnap.backendWarning != s.backendWarning ||
                 prevSnap.beautyActive != s.beautyActive || prevSnap.beautyFaces != s.beautyFaces ||
                 prevSnap.beautySwapLocked != s.beautySwapLocked || prevSnap.beautySwapScore != s.beautySwapScore ||
+                prevSnap.beautySwapState != s.beautySwapState || prevSnap.beautySwapStatusScore != s.beautySwapStatusScore ||
+                prevSnap.beautySwapGuardOff != s.beautySwapGuardOff || prevSnap.beautySwapMatchApplies != s.beautySwapMatchApplies ||
                 prevSnap.beautyNotice != s.beautyNotice ||
                 prevSnap.colorStatus != s.colorStatus || prevSnap.videoHdrStatus != s.videoHdrStatus ||
                 prevSnap.posterWidth != s.posterWidth || prevSnap.posterHeight != s.posterHeight ||
@@ -1062,6 +1067,8 @@ QmlPlayerBridge::~QmlPlayerBridge() {
     // The child owns the local matcher. Prevent a repaint during bridge teardown.
     gameSub_->disconnect(this);
     gameSub_->setEnabled(false);
+    // The face swap model installer views impl_'s queue: it goes before impl_.
+    delete std::exchange(impl_->faceSwapModelInstaller, nullptr);
     // Tear down offscreen HUD renderers and clear GPU overlay mailboxes before engine stops.
     impl_->displayHud.reset();
     impl_->recordingHud.reset();

@@ -228,8 +228,35 @@ const SwapModelContract* pickFaceSwapModel(std::string_view preferred, std::file
     return nullptr;
 }
 
+const std::vector<const wchar_t*>& faceRecognitionModelNames() {
+    // arcface_w600k_r50.onnx is the publisher's current name of the same network
+    // (same embeddings; its input tensor is named differently, the sessions read
+    // the names from the model).
+    static const std::vector<const wchar_t*> names{L"face_recognition_w600k_r50.onnx", L"arcface_w600k_r50.onnx", L"w600k_r50.onnx",
+                                                   L"face_recognition_w600k_mbf.onnx", L"w600k_mbf.onnx"};
+    return names;
+}
+
+const std::vector<const wchar_t*>& faceOccluderModelNames() {
+    static const std::vector<const wchar_t*> names{L"xseg_3.onnx", L"xseg_2.onnx", L"xseg_1.onnx"};
+    return names;
+}
+
+const std::vector<const wchar_t*>& faceParserModelNames() {
+    static const std::vector<const wchar_t*> names{L"bisenet_resnet_34.onnx", L"bisenet_resnet_18.onnx"};
+    return names;
+}
+
 std::filesystem::path findFaceRecognitionModel() {
-    return firstPresent({L"face_recognition_w600k_r50.onnx", L"w600k_r50.onnx", L"face_recognition_w600k_mbf.onnx", L"w600k_mbf.onnx"});
+    for (const auto& folder : faceSwapModelFolders())
+        for (const auto* name : faceRecognitionModelNames())
+            if (isFile(folder / name)) return folder / name;
+    return {};
+}
+
+std::filesystem::path faceSwapModelDownloadFolder() {
+    if (auto env = faceSwapEnvPath(L"VEYRA_FACE_SWAP_MODELS"); !env.empty()) return env;
+    return runtime::userDataDirectory() / "models";
 }
 
 std::filesystem::path findSimSwapConverterModel() {

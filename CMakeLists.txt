@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(veyra VERSION 2.3.1 LANGUAGES C CXX)
+project(veyra VERSION 2.4.0 LANGUAGES C CXX)
 
 # The Windows runtime needs the resource compiler; Linux does not have one.
 if(WIN32)
@@ -1642,6 +1642,8 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
     src/ui/AsrWorker.cpp src/ui/AsrWorker.h
     src/ui/TranslationAssets.cpp src/ui/TranslationAssets.h
     src/ui/WinCaptionReader.cpp src/ui/WinCaptionReader.h
+    src/ui/FaceSwapStatus.cpp src/ui/FaceSwapStatus.h
+    src/ui/FaceSwapModelAssets.cpp src/ui/FaceSwapModelAssets.h
     include/veyra/ui/QmlPlayerBridge.h include/veyra/ui/ThumbnailProvider.h
     # Custom: the start-up format badge, same layered-window construction.
     src/media/FormatBadgeWindow.cpp
@@ -1669,6 +1671,7 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
     src/ui/bridge/Subtitles.cpp
     src/ui/bridge/Playback.cpp
     src/ui/bridge/Enhancement.cpp
+    src/ui/bridge/FaceSwap.cpp
     src/ui/bridge/Chain.cpp
     src/ui/bridge/Recording.cpp
     src/ui/RecordingHudRenderer.cpp
@@ -1772,6 +1775,16 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
     target_compile_features(veyra_live_translation_tests PRIVATE cxx_std_20)
     target_compile_options(veyra_live_translation_tests PRIVATE /utf-8)
     target_link_libraries(veyra_live_translation_tests PRIVATE veyra_qml_bridge Qt6::Test)
+    # The face swap model fetch against the publisher (network, ~900 MB): manual only.
+    # Only the downloader, so it runs from the build folder without the player's runtime.
+    add_executable(veyra_face_swap_fetch_tests tests/integration/FaceSwapModelFetchTests.cpp
+      src/ui/FaceSwapModelAssets.cpp src/ui/TranslationAssets.cpp src/ui/WinCaptionReader.cpp)
+    set_target_properties(veyra_face_swap_fetch_tests PROPERTIES AUTOMOC ON)
+    target_compile_features(veyra_face_swap_fetch_tests PRIVATE cxx_std_20)
+    target_compile_options(veyra_face_swap_fetch_tests PRIVATE /utf-8)
+    target_compile_definitions(veyra_face_swap_fetch_tests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(veyra_face_swap_fetch_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(veyra_face_swap_fetch_tests PRIVATE veyra_base Qt6::Core Qt6::Network Qt6::Test ole32 oleaut32)
     add_executable(veyra_audio_volume_bridge_tests tests/integration/AudioVolumeBridgeTests.cpp)
     target_compile_features(veyra_audio_volume_bridge_tests PRIVATE cxx_std_20)
     target_compile_options(veyra_audio_volume_bridge_tests PRIVATE /utf-8)
@@ -1947,13 +1960,30 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   # G1.6: component smoke tests (Qt Quick Test), tests/qml/quick/tst_*.qml.
   find_package(Qt6 COMPONENTS QuickTest)
   if(TARGET Qt6::QuickTest)
-    add_executable(veyra_qml_quick_tests tests/qml/QuickSmokeTests.cpp)
+    # The face swap's status wording is the bridge's own (Qt Core only).
+    add_executable(veyra_qml_quick_tests tests/qml/QuickSmokeTests.cpp
+      src/ui/FaceSwapStatus.cpp src/ui/FaceSwapStatus.h)
     set_target_properties(veyra_qml_quick_tests PROPERTIES AUTOMOC ON)
     target_compile_features(veyra_qml_quick_tests PRIVATE cxx_std_20)
+    target_include_directories(veyra_qml_quick_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ui)
     target_compile_definitions(veyra_qml_quick_tests PRIVATE
       VEYRA_QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml"
+      VEYRA_I18N_CATALOG="${CMAKE_CURRENT_SOURCE_DIR}/i18n/catalog.json"
       QUICK_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/qml/quick")
     target_link_libraries(veyra_qml_quick_tests PRIVATE Qt6::Qml Qt6::Quick Qt6::QuickTest)
+    # The executable reads its staged copies (qml/ and qml-tests/ beside it).
+    add_custom_target(veyra_qml_quick_test_files ALL
+      COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml/quick ${CMAKE_CURRENT_BINARY_DIR}/qml-tests
+      COMMENT "Copying Qt Quick tests")
+    add_dependencies(veyra_qml_quick_tests veyra_qml_quick_test_files)
+    if(TARGET veyra_qml_files)
+      add_dependencies(veyra_qml_quick_tests veyra_qml_files)
+    endif()
+    # Offscreen, with the Qt runtime first on PATH (another Qt on PATH aborts the run).
+    add_test(NAME veyra_qml_quick_tests COMMAND veyra_qml_quick_tests)
+    set_tests_properties(veyra_qml_quick_tests PROPERTIES TIMEOUT 600
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
   endif()
 endif()
 

@@ -12,7 +12,6 @@
 #include "veyra/beauty/FaceTracker.h"
 #include "veyra/beauty/FaceSwapGate.h"
 #include "veyra/beauty/FaceSwapPack.h"
-#include "veyra/beauty/FaceSwapScorer.h"
 #include "veyra/beauty/FaceSwapLooks.h"
 #include "veyra/beauty/FaceSwapEngine.h"
 #include "veyra/beauty/FaceSwapTarget.h"
@@ -1039,10 +1038,21 @@ public:
     bool beautyNodesActive() const { return beautyNodesActive_; }
     bool beautySwapLocked() const { return swapLockedSlot_ >= 0; }
     float beautySwapScore() const { return swapLockedSlot_ >= 0 ? swapLockedIdentity_ : swapBestIdentity_; }
-    // Gate diagnostics (tests): learned looks of the pack, handoff unlocks,
-    // recognizer results, and whether the recognizer runs on the GPU.
-    size_t beautySwapLearnedLooks() const { return swapLooks_.size(); }
-    uint32_t beautySwapHandoffs() const { return swapHandoffs_; }
+    // The swap's state for the interface (engine snapshot): what it is doing,
+    // the score that goes with it (the lock's, else the best among the faces on
+    // screen; -1 when none), whether the appearance guard switched itself off,
+    // and whether the identity-match slider acts (the target reference is the
+    // donor pack's own data). "Hidden" comes from the swap state read back with
+    // the network's visibility data (a few frames old): no extra readback.
+    struct BeautySwapStatus {
+        engine::BeautySwapState state = engine::BeautySwapState::Off;
+        float score = -1.0f;
+        bool guardOff = false;
+        bool matchApplies = false;
+    };
+    BeautySwapStatus beautySwapStatus() const;
+    // Swap diagnostics (tests): recognizer results, and whether the recognizer
+    // runs on the GPU.
     uint64_t beautySwapIdentityResults() const { return swapIdentityResults_; }
     bool beautySwapIdentityGpu() const { return swapEngine_.identityReady(); }
     // Head-shape transfer: a strength override for every node (tests; < 0
@@ -1480,59 +1490,25 @@ private:
     void bindSlotPassInput(const SlotPass& pass,ID3D12Resource* input);
     std::unique_ptr<beauty::FaceTracker> faceTracker_;
     ComPtr<ID3D12Resource> beautyOriginal_,beautyFacesFallback_,beautyShapesFallback_;
-    // Targeted face swap (opt-in): the enrolled pack, the identity gate (which
-    // track is the target: ArcFace scores from small, sparse readbacks) and the
+    // Targeted face swap (opt-in): the donor pack, the target decision (which
+    // track is the target: updateSwapTarget, GPU recognizer requests) and the
     // GPU swap engine (FaceSwapEngine: same-frame alignment, the network on the
     // graph queue, relight, temporal smoothing). The engine's face texture and
     // state buffer exist for the graph's lifetime, so the beauty passes bind
     // them once and a pack picked later needs no view rebinding.
     beauty::FaceSwapPack swapPack_{};
-    beauty::FaceSwapGate swapGate_{};
-    beauty::FaceSwapScorer swapScorer_{};
     beauty::FaceSwapEngine swapEngine_{};
     bool swapEngineCreated_ = false;
     std::string swapPackLoaded_;
     bool swapPackOk_ = false;
-    double swapLastEvalPtsMs_ = -1e9;
     int swapLockedSlot_ = -1;
     uint32_t swapLockedId_ = 0;
     uint32_t swapEngineLockedId_ = 0;   // last id handed to the engine (a change resets it)
+    uint64_t swapLockTag_ = 0;          // frame id handed to the engine when that id changed (older swap states are another lock's)
     float swapLockedIdentity_ = -1.0f;
-    float swapBestIdentity_ = -1.0f;  // best known identity cosine this eval (for status/diagnostics when unlocked)
+    float swapBestIdentity_ = -1.0f;  // best score among the faces on screen (status / diagnostics while unlocked)
     bool swapEngineOn_ = false;        // the engine ran for this frame (the passes blend its face)
-    struct SwapIdentityScore {
-        float score = -1.0f;    // what the gate sees (sticky upward while the track is locked)
-        double ptsMs = 0.0;     // media time of the last result
-        beauty::FaceSwapIdentityTrack evidence;
-    };
-    std::map<uint32_t, SwapIdentityScore> swapIdentityCache_;
-    // One recognizer result (GPU or CPU scorer) for a track: scores, template
-    // aggregation, look learning and the locked track's handoff guard.
-    void applySwapIdentity(uint32_t trackId, const std::array<float, 512>& raw, double ptsMs);
-    void flushSwapLooks(bool force);
-    beauty::FaceSwapLooks swapLooks_{};
-    std::filesystem::path swapLooksFile_;
-    bool swapLearnEnabled_ = true;
-    std::chrono::steady_clock::time_point swapLooksSaved_{};
-    double swapLockedSincePts_ = 0.0;
-    uint32_t swapLockedSinceId_ = 0;
-    uint32_t swapHandoffs_ = 0;
     uint64_t swapIdentityResults_ = 0;
-    // Handoff evidence from the tracker between identity results: the locked
-    // box jumped or resized like a cut, or another face came close to it.
-    beauty::FaceSwapTrack swapPrevLocked_{};
-    bool swapSceneChange_ = false;
-    bool swapOtherFaces_ = false;   // another face besides the locked one is in the picture (handoff possible)
-    int swapSceneChangeLeft_ = 0;   // identity results that still count as after a scene change
-    struct SwapRoiPending {
-        ComPtr<ID3D12Resource> readback;
-        uint32_t left = 0, top = 0, width = 0, height = 0, rowPitch = 0, bytesPerPixel = 8;
-        uint32_t trackId = 0;
-        std::array<float, 6> invM{};   // crop112 px -> frame px (inverse template fit)
-        bool hdr = false, pending = false;
-    };
-    std::array<SwapRoiPending, 2> swapRois_{};
-    int swapRoiNext_ = 0;
     bool swapAnyActive() const {
         for (const auto& b : desc_.beauty) if (b.swapActive()) return true;
         return false;
@@ -1542,9 +1518,8 @@ private:
         return nullptr;
     }
     bool ensureSwapPack();
-    void updateSwapGate(ID3D12GraphicsCommandList* list, ID3D12Resource* source, uint32_t srcW, uint32_t srcH, double ptsMs, uint32_t slot);
-    // Who to swap, from a target profile (FaceSwapTarget): replaces the gate
-    // above while a profile is loaded and the recognizer runs on the GPU.
+    // Who to swap, from a target profile (FaceSwapTarget), once a profile is
+    // loaded and the recognizer runs on the GPU (until then nobody is locked).
     // Recognizer requests name track ids; the GPU cuts and aligns the crops in
     // the frame itself from the mesh's or the detector's points (FaceSwapEngine
     // track requests), and results come back describing themselves.
@@ -1557,9 +1532,6 @@ private:
     std::shared_ptr<const beauty::FaceSwapProfile> swapProfile_;
     uint64_t swapPackGeneration_ = 0;    // beauty::faceSwapContentGeneration() at the last pack load
     bool swapProfileFromPack_ = false;   // the profile is the donor pack's own target data: the match slider applies
-    // The legacy gate's identity reference (the pack's target embeddings, else
-    // the profile's positives); empty: the gate never locks.
-    std::vector<beauty::FaceSwapEmbedding> swapIdentityRef_;
     beauty::FaceSwapTarget swapTarget_{};
     const beauty::FaceSwapProfile* swapTargetProfile_ = nullptr;    // profile swapTarget_ was last given
     uint64_t swapTargetEpoch_ = 0;            // bumped by every reset; requests of an older epoch are dropped

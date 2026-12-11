@@ -86,7 +86,8 @@ REQUIRED = {'veyra_qml_ui.exe', 'qml/Veyra/Main.qml', 'platforms/qwindows.dll',
             'licenses/AMD-FIDELITYFX-LICENSE.txt', 'licenses/moonlight/LICENSE.txt',
             'licenses/xbox/libdatachannel.txt', 'licenses/magewell/MWCapture-SDK-NOTICE.txt',
             'licenses/DLSSG-Transfusion-MIT.txt', 'licenses/SoundTouch-LGPL-2.1.txt',
-            'licenses/SoundTouch-origin.md', 'qml/Veyra/PlaybackRateButton.qml', 'release-runtime-manifest.json',
+            'licenses/SoundTouch-origin.md', 'licenses/face-swap-models.md',
+            'qml/Veyra/PlaybackRateButton.qml', 'release-runtime-manifest.json',
             'runtime/experimental/release-runtime-manifest.json'}
 
 
