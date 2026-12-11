@@ -26,7 +26,7 @@ Download addresses, tried in this order:
 Models you already have are used instead of a download when Veyra finds them:
 any of `hyperswap_1a_256.onnx` (or `1b` / `1c`), `inswapper_128.onnx`,
 `simswap_256.onnx` or `uniface_256.onnx` as the swap network; `face_recognition_w600k_r50.onnx`,
-`arcface_w600k_r50.onnx` or `w600k_r50.onnx` as the recogniser; `xseg_3.onnx`,
+`arcface_w600k_r50.onnx`, `w600k_r50.onnx`, `face_recognition_w600k_mbf.onnx` or `w600k_mbf.onnx` as the recogniser; `xseg_3.onnx`,
 `xseg_2.onnx` or `xseg_1.onnx`; `bisenet_resnet_34.onnx` or
 `bisenet_resnet_18.onnx`. The folder named by the `VEYRA_FACE_SWAP_MODELS`
 environment variable is searched first and is also where a download goes.
