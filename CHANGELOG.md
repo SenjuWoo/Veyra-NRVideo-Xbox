@@ -1,5 +1,9 @@
 # Xbox/NVIDIA fork changelog
 
+## 2.4.1
+
+- **Fixed: picking another face kept the previous one.** A face chosen while the previous one was still loading (for example right after **Add face from photo…**) was skipped, so the old face stayed on screen until a restart. The new face is now loaded as soon as the previous load finishes.
+
 ## 2.4.0
 
 Face swap tracking rebuilt around identity: the swap goes on the chosen character only, comes back within a tenth of a second after she leaves and re-enters the picture, holds through hats, sunglasses, bandanas and new hairstyles, and any face can be put on from a single photo. Measured through the real pipeline on game clips: on the four clips 2.3.1 was measured on, the swap is drawn on 93 % of the frames in which the target can be swapped (2.3.1: 62 %) and on no other character in any frame (2.3.1: 1,257 frames); on four further clips with new hairstyles, eyewear and clothes, 99 % and again no other character.

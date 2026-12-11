@@ -747,7 +747,15 @@ bool EnhanceGraph::ensureSwapPack()
     // rebuilt under the name in use is loaded again.
     const uint64_t generation = beauty::faceSwapContentGeneration();
     const std::string key = name + "|" + target;
-    if (swapPackLoaded_ == key && swapPackGeneration_ == generation) return swapPackOk_;
+    if (swapPackLoaded_ == key && swapPackGeneration_ == generation) {
+        // The engine refuses a new configuration while it is still loading the
+        // previous one (a face picked right after another, or right after a face
+        // build reloaded the current one): ask again until it takes this one.
+        // configure() returns at once when the key is already current.
+        if (swapPackOk_ && swapEngineCreated_)
+            swapEngine_.configure(swapEngineKey_, swapPack_, swapModelPreference(swapPack_));
+        return swapPackOk_;
+    }
     swapPackLoaded_ = key;
     swapPackGeneration_ = generation;
     swapPackOk_ = false;
@@ -783,7 +791,8 @@ bool EnhanceGraph::ensureSwapPack()
     swapPackOk_ = true;
     // The engine loads the network and the source identity on its worker; the
     // swap starts on the first frame after that finishes.
-    if (swapEngineCreated_) swapEngine_.configure(std::format("{}#{}", name, generation), swapPack_, swapModelPreference(swapPack_));
+    swapEngineKey_ = std::format("{}#{}", name, generation);
+    if (swapEngineCreated_) swapEngine_.configure(swapEngineKey_, swapPack_, swapModelPreference(swapPack_));
     swapTargetProfile_ = nullptr;   // the target decision restarts on the new profile (updateSwapTarget)
     swapLockedSlot_ = -1; swapLockedId_ = 0; swapEngineLockedId_ = 0; swapLockedIdentity_ = -1;
     log::info("beauty-swap", "pack '" + name + "' ready: " + std::to_string(swapPack_.entries.size()) + " entries, " +

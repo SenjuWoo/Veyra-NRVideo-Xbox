@@ -1531,6 +1531,7 @@ private:
     // swap never locks.
     std::shared_ptr<const beauty::FaceSwapProfile> swapProfile_;
     uint64_t swapPackGeneration_ = 0;    // beauty::faceSwapContentGeneration() at the last pack load
+    std::string swapEngineKey_;          // the engine configuration the loaded pack asks for (re-sent until the engine takes it)
     bool swapProfileFromPack_ = false;   // the profile is the donor pack's own target data: the match slider applies
     beauty::FaceSwapTarget swapTarget_{};
     const beauty::FaceSwapProfile* swapTargetProfile_ = nullptr;    // profile swapTarget_ was last given
