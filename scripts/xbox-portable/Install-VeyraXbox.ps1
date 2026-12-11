@@ -98,8 +98,14 @@ try {
         if ($entry.path -notlike 'app/*') { continue }
         $rel = $entry.path.Substring(4)
         $hit = @($pkg.files | Where-Object { $_.path -eq $rel })
-        if ($hit.Count -ne 1) { throw "Package manifest has no single entry for $rel." }
-        $hit[0].size = (Get-Item -LiteralPath (Join-Path $stableRoot $rel)).Length
+        $size = (Get-Item -LiteralPath (Join-Path $stableRoot $rel)).Length
+        if ($hit.Count -gt 1) { throw "Package manifest has more than one entry for $rel." }
+        if ($hit.Count -eq 0) {
+            # A file the official package does not have (fork shaders, target profiles, notes).
+            $pkg.files = @($pkg.files) + [pscustomobject]@{ path = $rel; size = $size; sha256 = $entry.sha256.ToLowerInvariant() }
+            continue
+        }
+        $hit[0].size = $size
         $hit[0].sha256 = $entry.sha256.ToLowerInvariant()
     }
     $pkg | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding utf8
